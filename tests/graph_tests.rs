@@ -2,8 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,7 +15,8 @@ use crew_graph::graph::{
 use crew_graph::json::{parse_json, JsonVal};
 use crew_graph::lang::scan_source;
 use crew_graph::query::{
-    execute_request, parse_cli_args, CliAction, CliError, MAX_OUTPUT_BYTES, QUERY_SCHEMA,
+    execute_request, parse_cli_args, read_paths_from_reader, CliAction, CliError, MAX_OUTPUT_BYTES,
+    QUERY_SCHEMA,
 };
 use crew_graph::walk::{is_test_path, Language, WalkError, WalkLimits};
 
@@ -67,6 +69,45 @@ fn run_cli(args: &[&str]) -> std::process::Output {
         .args(args)
         .output()
         .expect("spawn crew-graph binary")
+}
+
+fn run_cli_with_stdin(args: &[&str], stdin_data: &[u8]) -> std::process::Output {
+    let mut child = Command::new(bin_path())
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn crew-graph binary with stdin");
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(stdin_data).expect("write stdin");
+    }
+    child.wait_with_output().expect("wait crew-graph binary")
+}
+
+fn parse_cli_json_with_stdin(args: &[&str], stdin_data: &[u8]) -> (JsonVal, usize) {
+    let out = run_cli_with_stdin(args, stdin_data);
+    assert!(
+        out.status.success(),
+        "CLI failed for {:?}\nstdout: {}\nstderr: {}",
+        args,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let byte_len = out.stdout.len();
+    assert!(
+        byte_len <= MAX_OUTPUT_BYTES,
+        "CLI stdout exceeded {MAX_OUTPUT_BYTES} bytes ({byte_len} bytes) for {:?}",
+        args
+    );
+    let text = String::from_utf8(out.stdout).expect("stdout must be valid UTF-8");
+    let parsed = parse_json(text.trim()).expect("stdout must be valid JSON");
+    assert_eq!(
+        parsed.get("ok").and_then(JsonVal::as_bool),
+        Some(true),
+        "expected ok=true in JSON response: {text}"
+    );
+    (parsed, byte_len)
 }
 
 fn parse_cli_json(args: &[&str]) -> (JsonVal, usize) {
@@ -1914,4 +1955,664 @@ fn backward_compatible_deserialization_of_v1_graph_missing_built_at_and_is_test(
     }
     assert_eq!(is_test_by_file.get("src/app.ts"), Some(&false));
     assert_eq!(is_test_by_file.get("tests/app.test.ts"), Some(&true));
+}
+
+#[test]
+fn edge_symbols_and_lines_across_ts_rust_python_and_v1_compat() {
+    let ws = TempWorkspace::new("phase2-edge-symbols");
+
+    // TypeScript: multiple imports from the same target with duplicate symbols.
+    ws.write(
+        "ts/math.ts",
+        "export function add(a: number, b: number) { return a + b; }\nexport function mul(a: number, b: number) { return a * b; }\n",
+    );
+    ws.write(
+        "ts/app.ts",
+        "import { mul, add } from './math';\nimport { add as plus } from './math';\nexport const res = add(1, mul(2, plus(3, 4)));\n",
+    );
+
+    // Rust: `mod` + `use` tree targeting the same file.
+    ws.write(
+        "rust/util.rs",
+        "pub fn alpha() -> usize { 1 }\npub fn beta() -> usize { 2 }\n",
+    );
+    ws.write(
+        "rust/lib.rs",
+        "pub mod util;\nuse crate::util::{beta, alpha};\npub fn run() -> usize { alpha() + beta() }\n",
+    );
+
+    // Python: relative `from .helpers import ...`
+    ws.write("py/pkg/__init__.py", "");
+    ws.write(
+        "py/pkg/helpers.py",
+        "def zeta():\n    return 1\ndef eta():\n    return 2\n",
+    );
+    ws.write(
+        "py/pkg/main.py",
+        "from .helpers import zeta, eta\ndef run():\n    return zeta() + eta()\n",
+    );
+
+    let root = ws.path().to_str().unwrap();
+    let (_build_json, _) = parse_cli_json(&["build", "--json", "--root", root]);
+
+    let graph_text = fs::read_to_string(ws.path().join(GRAPH_REL_PATH)).expect("read graph.json");
+    let graph_val = parse_json(&graph_text).expect("parse graph.json");
+    let graph = CodeGraph::from_json_val(&graph_val).expect("load CodeGraph");
+
+    let find_edge = |from: &str, to: &str| {
+        graph
+            .edges
+            .iter()
+            .find(|e| e.from == from && e.to == to)
+            .unwrap_or_else(|| panic!("expected edge {from} -> {to}"))
+    };
+
+    // TypeScript edge
+    let ts_edge = find_edge("ts/app.ts", "ts/math.ts");
+    assert_eq!(ts_edge.symbols, vec!["add", "mul"]);
+    assert_eq!(ts_edge.lines, vec![1, 2]);
+
+    // Rust edge
+    let rs_edge = find_edge("rust/lib.rs", "rust/util.rs");
+    assert!(
+        rs_edge.symbols.contains(&"alpha".to_string())
+            && rs_edge.symbols.contains(&"beta".to_string()),
+        "expected Rust edge symbols to include alpha & beta, got {:?}",
+        rs_edge.symbols
+    );
+    assert!(
+        rs_edge.lines.contains(&1) && rs_edge.lines.contains(&2),
+        "expected Rust edge lines to include 1 & 2, got {:?}",
+        rs_edge.lines
+    );
+
+    // Python edge
+    let py_edge = find_edge("py/pkg/main.py", "py/pkg/helpers.py");
+    assert_eq!(py_edge.symbols, vec!["eta", "zeta"]);
+    assert_eq!(py_edge.lines, vec![1]);
+
+    // Verify CLI `deps` and `rdeps` expose `"symbols"` and `"lines"` on edge entries.
+    let (deps_json, _) = parse_cli_json(&["deps", "ts/app.ts", "--json", "--root", root]);
+    assert_eq!(
+        deps_json.get("target").and_then(JsonVal::as_str),
+        Some("ts/app.ts")
+    );
+    let dep_entry = &deps_json
+        .get("dependencies")
+        .and_then(JsonVal::as_arr)
+        .unwrap()[0];
+    assert_eq!(
+        dep_entry.get("file").and_then(JsonVal::as_str),
+        Some("ts/math.ts")
+    );
+    let dep_syms: Vec<&str> = dep_entry
+        .get("symbols")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert_eq!(dep_syms, vec!["add", "mul"]);
+    let dep_lines: Vec<usize> = dep_entry
+        .get("lines")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_usize)
+        .collect();
+    assert_eq!(dep_lines, vec![1, 2]);
+
+    let (rdeps_json, _) = parse_cli_json(&["rdeps", "py/pkg/helpers.py", "--json", "--root", root]);
+    let rdep_entry = &rdeps_json
+        .get("dependents")
+        .and_then(JsonVal::as_arr)
+        .unwrap()[0];
+    assert_eq!(
+        rdep_entry.get("file").and_then(JsonVal::as_str),
+        Some("py/pkg/main.py")
+    );
+    let rdep_syms: Vec<&str> = rdep_entry
+        .get("symbols")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert_eq!(rdep_syms, vec!["eta", "zeta"]);
+
+    // Verify backward-compatible load of legacy v1 graph.json omitting edge `symbols` and `lines`.
+    let legacy_ws = TempWorkspace::new("phase2-legacy-v1-edges");
+    legacy_ws.write("src/a.ts", "import { b } from './b';\n");
+    legacy_ws.write("src/b.ts", "export const b = 1;\n");
+    let legacy_json = r#"{
+  "schema": "crew.code-graph.v1",
+  "version": "0.1.0",
+  "owner": "crew-graph",
+  "nodes": [
+    {
+      "id": "src/a.ts",
+      "file": "src/a.ts",
+      "language": "typescript",
+      "sizeBytes": 25,
+      "mtimeSecs": 1700000000,
+      "fanIn": 0,
+      "fanOut": 1,
+      "instability": 1.0,
+      "exports": [],
+      "definitions": 0
+    },
+    {
+      "id": "src/b.ts",
+      "file": "src/b.ts",
+      "language": "typescript",
+      "sizeBytes": 20,
+      "mtimeSecs": 1700000000,
+      "fanIn": 1,
+      "fanOut": 0,
+      "instability": 0.0,
+      "exports": ["b"],
+      "definitions": 1
+    }
+  ],
+  "edges": [
+    {
+      "from": "src/a.ts",
+      "to": "src/b.ts",
+      "relation": "imports",
+      "weight": 1
+    }
+  ],
+  "fileCache": {},
+  "symbols": {},
+  "stats": {
+    "nodeCount": 2,
+    "edgeCount": 1,
+    "cycleCount": 0,
+    "symbolCount": 0,
+    "cacheHits": 0,
+    "rescanned": 2,
+    "byLanguage": { "typescript": 2 }
+  }
+}"#;
+    let legacy_parsed = parse_json(legacy_json).expect("parse legacy json");
+    let legacy_graph = CodeGraph::from_json_val(&legacy_parsed).expect("load legacy graph");
+    assert_eq!(legacy_graph.edges.len(), 1);
+    assert!(legacy_graph.edges[0].symbols.is_empty());
+    assert!(legacy_graph.edges[0].lines.is_empty());
+
+    legacy_ws.write(GRAPH_REL_PATH, legacy_json);
+    let legacy_root = legacy_ws.path().to_str().unwrap();
+    let (legacy_deps, _) = parse_cli_json(&["deps", "src/a.ts", "--json", "--root", legacy_root]);
+    let legacy_dep = &legacy_deps
+        .get("dependencies")
+        .and_then(JsonVal::as_arr)
+        .unwrap()[0];
+    assert_eq!(
+        legacy_dep
+            .get("symbols")
+            .and_then(JsonVal::as_arr)
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        legacy_dep
+            .get("lines")
+            .and_then(JsonVal::as_arr)
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn multi_file_deps_rdeps_blast_radius_positional_and_stdin() {
+    let ws = TempWorkspace::new("phase2-multi-file");
+    // Graph topology:
+    //   leaf -> top_a -> mid_a -> base
+    //                \-> mid_b -> base
+    //           top_b -> mid_b
+    ws.write("src/base.ts", "export const BASE = 1;\n");
+    ws.write(
+        "src/mid_a.ts",
+        "import { BASE } from './base';\nexport const MID_A = BASE + 1;\n",
+    );
+    ws.write(
+        "src/mid_b.ts",
+        "import { BASE } from './base';\nexport const MID_B = BASE + 2;\n",
+    );
+    ws.write(
+        "src/top_a.ts",
+        "import { MID_A } from './mid_a';\nimport { MID_B } from './mid_b';\nexport const TOP_A = MID_A + MID_B;\n",
+    );
+    ws.write(
+        "src/top_b.ts",
+        "import { MID_B } from './mid_b';\nexport const TOP_B = MID_B;\n",
+    );
+    ws.write(
+        "src/leaf.ts",
+        "import { TOP_A } from './top_a';\nexport const LEAF = TOP_A;\n",
+    );
+
+    let root = ws.path().to_str().unwrap();
+    let _ = parse_cli_json(&["build", "--json", "--root", root]);
+
+    // 1. Single-file backward compatibility keeps `"target"` and omits `"targets"`.
+    let (single_deps, _) = parse_cli_json(&["deps", "src/top_a.ts", "--json", "--root", root]);
+    assert_eq!(
+        single_deps.get("target").and_then(JsonVal::as_str),
+        Some("src/top_a.ts")
+    );
+    assert!(single_deps.get("targets").is_none());
+
+    // 2. Positional multi-file `deps`: union deduplication + aggregated weight.
+    let (multi_deps, _) = parse_cli_json(&[
+        "deps",
+        "src/top_a.ts",
+        "src/top_b.ts",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert!(multi_deps.get("target").is_none());
+    let targets: Vec<&str> = multi_deps
+        .get("targets")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert_eq!(targets, vec!["src/top_a.ts", "src/top_b.ts"]);
+    let deps_arr = multi_deps
+        .get("dependencies")
+        .and_then(JsonVal::as_arr)
+        .unwrap();
+    let dep_files: Vec<&str> = deps_arr
+        .iter()
+        .filter_map(|v| v.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert_eq!(dep_files, vec!["src/mid_a.ts", "src/mid_b.ts"]);
+    let mid_b_dep = deps_arr
+        .iter()
+        .find(|v| v.get("file").and_then(JsonVal::as_str) == Some("src/mid_b.ts"))
+        .unwrap();
+    assert_eq!(mid_b_dep.get("weight").and_then(JsonVal::as_usize), Some(2));
+
+    // 3. Positional multi-file `rdeps`: union deduplication.
+    let (multi_rdeps, _) = parse_cli_json(&[
+        "rdeps",
+        "src/mid_a.ts",
+        "src/mid_b.ts",
+        "--json",
+        "--root",
+        root,
+    ]);
+    let rdep_files: Vec<&str> = multi_rdeps
+        .get("dependents")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert_eq!(rdep_files, vec!["src/top_a.ts", "src/top_b.ts"]);
+
+    // 4. Multi-file `blast-radius`: union deduplication, min hop distances, and `via` chain.
+    let (multi_blast, _) = parse_cli_json(&[
+        "blast-radius",
+        "src/mid_a.ts",
+        "src/top_b.ts",
+        "--depth",
+        "3",
+        "--json",
+        "--root",
+        root,
+    ]);
+    let upstream: BTreeMap<String, (usize, String)> = multi_blast
+        .get("upstream")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .map(|h| {
+            (
+                h.get("file").and_then(JsonVal::as_str).unwrap().to_string(),
+                (
+                    h.get("hop").and_then(JsonVal::as_usize).unwrap(),
+                    h.get("via").and_then(JsonVal::as_str).unwrap().to_string(),
+                ),
+            )
+        })
+        .collect();
+    assert_eq!(
+        upstream.get("src/top_a.ts"),
+        Some(&(1, "src/mid_a.ts".to_string()))
+    );
+    assert_eq!(
+        upstream.get("src/leaf.ts"),
+        Some(&(2, "src/top_a.ts".to_string()))
+    );
+
+    let downstream: BTreeMap<String, (usize, String)> = multi_blast
+        .get("downstream")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .map(|h| {
+            (
+                h.get("file").and_then(JsonVal::as_str).unwrap().to_string(),
+                (
+                    h.get("hop").and_then(JsonVal::as_usize).unwrap(),
+                    h.get("via").and_then(JsonVal::as_str).unwrap().to_string(),
+                ),
+            )
+        })
+        .collect();
+    // `base.ts` is hop 1 from `mid_a.ts` (min distance beats hop 2 via `top_b -> mid_b -> base`).
+    assert_eq!(
+        downstream.get("src/base.ts"),
+        Some(&(1, "src/mid_a.ts".to_string()))
+    );
+    assert_eq!(
+        downstream.get("src/mid_b.ts"),
+        Some(&(1, "src/top_b.ts".to_string()))
+    );
+
+    // 5. `--stdin` parsing for `deps`, `rdeps`, and `blast-radius` (with blank lines & duplicates).
+    let (stdin_deps, _) = parse_cli_json_with_stdin(
+        &["deps", "--stdin", "--json", "--root", root],
+        b"\n  src/top_a.ts \nsrc/top_b.ts\nsrc/top_a.ts\n\n",
+    );
+    let stdin_dep_files: Vec<&str> = stdin_deps
+        .get("dependencies")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert_eq!(stdin_dep_files, vec!["src/mid_a.ts", "src/mid_b.ts"]);
+
+    let (stdin_rdeps, _) = parse_cli_json_with_stdin(
+        &["rdeps", "--stdin", "--json", "--root", root],
+        b"src/mid_a.ts\nsrc/mid_b.ts\n",
+    );
+    let stdin_rdep_files: Vec<&str> = stdin_rdeps
+        .get("dependents")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert_eq!(stdin_rdep_files, vec!["src/top_a.ts", "src/top_b.ts"]);
+
+    let (stdin_blast, _) = parse_cli_json_with_stdin(
+        &["blast-radius", "--stdin", "--depth", "3", "--json", "--root", root],
+        b"src/mid_a.ts\nsrc/top_b.ts\n",
+    );
+    assert_eq!(
+        stdin_blast.get("impactedCount").and_then(JsonVal::as_usize),
+        multi_blast.get("impactedCount").and_then(JsonVal::as_usize)
+    );
+
+    // 6. Bounded reader rejects payloads exceeding `max_bytes`.
+    let oversized = vec![b'a'; 64];
+    let err = read_paths_from_reader(&oversized[..], 32).expect_err("should reject oversized stdin");
+    assert!(matches!(err, CliError::Usage(_)));
+}
+
+#[test]
+fn path_subcommand_direct_multihop_disconnected_and_cyclic() {
+    let ws = TempWorkspace::new("phase2-path");
+    // Diamond: a -> b -> d and a -> c -> d
+    ws.write("src/d.ts", "export const D = 4;\n");
+    ws.write(
+        "src/b.ts",
+        "import { D } from './d';\nexport const B = D + 1;\n",
+    );
+    ws.write(
+        "src/c.ts",
+        "import { D } from './d';\nexport const C = D + 2;\n",
+    );
+    ws.write(
+        "src/a.ts",
+        "import { B } from './b';\nimport { C } from './c';\nexport const A = B + C;\n",
+    );
+
+    // Cycle: cyc1 <-> cyc2 -> cyc3
+    ws.write("src/cyc3.ts", "export const C3 = 3;\n");
+    ws.write(
+        "src/cyc1.ts",
+        "import { C2 } from './cyc2';\nexport const C1 = C2;\n",
+    );
+    ws.write(
+        "src/cyc2.ts",
+        "import { C1 } from './cyc1';\nimport { C3 } from './cyc3';\nexport const C2 = C1 + C3;\n",
+    );
+
+    // Disconnected node
+    ws.write("src/isolated.ts", "export const ISO = 0;\n");
+
+    let root = ws.path().to_str().unwrap();
+    let _ = parse_cli_json(&["build", "--json", "--root", root]);
+
+    // 1. Direct edge
+    let (direct, _) = parse_cli_json(&["path", "src/a.ts", "src/b.ts", "--json", "--root", root]);
+    assert_eq!(direct.get("found").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(direct.get("hopCount").and_then(JsonVal::as_usize), Some(1));
+    let direct_path: Vec<&str> = direct
+        .get("path")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert_eq!(direct_path, vec!["src/a.ts", "src/b.ts"]);
+    let steps = direct.get("steps").and_then(JsonVal::as_arr).unwrap();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].get("from").and_then(JsonVal::as_str), Some("src/a.ts"));
+    assert_eq!(steps[0].get("to").and_then(JsonVal::as_str), Some("src/b.ts"));
+    let step_syms: Vec<&str> = steps[0]
+        .get("symbols")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert_eq!(step_syms, vec!["B"]);
+
+    // 2. Multi-hop chain with `--top 5` returning both shortest diamond paths
+    let (diamond, _) = parse_cli_json(&[
+        "path",
+        "src/a.ts",
+        "src/d.ts",
+        "--top",
+        "5",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(diamond.get("found").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(diamond.get("hopCount").and_then(JsonVal::as_usize), Some(2));
+    assert_eq!(diamond.get("pathCount").and_then(JsonVal::as_usize), Some(2));
+    let all_paths: Vec<Vec<&str>> = diamond
+        .get("paths")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .map(|p| {
+            p.get("path")
+                .and_then(JsonVal::as_arr)
+                .unwrap()
+                .iter()
+                .filter_map(JsonVal::as_str)
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        all_paths,
+        vec![
+            vec!["src/a.ts", "src/b.ts", "src/d.ts"],
+            vec!["src/a.ts", "src/c.ts", "src/d.ts"],
+        ]
+    );
+
+    // 3. Disconnected files
+    let (disc, _) =
+        parse_cli_json(&["path", "src/a.ts", "src/isolated.ts", "--json", "--root", root]);
+    assert_eq!(disc.get("found").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(disc.get("fromFound").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(disc.get("toFound").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(disc.get("hopCount").and_then(JsonVal::as_usize), Some(0));
+    assert!(disc.get("path").and_then(JsonVal::as_arr).unwrap().is_empty());
+    assert!(disc.get("steps").and_then(JsonVal::as_arr).unwrap().is_empty());
+
+    // 4. Cyclic graph (both reachable and unreachable targets terminate cleanly)
+    let (cyc_hit, _) =
+        parse_cli_json(&["path", "src/cyc1.ts", "src/cyc3.ts", "--json", "--root", root]);
+    assert_eq!(cyc_hit.get("found").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(cyc_hit.get("hopCount").and_then(JsonVal::as_usize), Some(2));
+    let cyc_chain: Vec<&str> = cyc_hit
+        .get("path")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert_eq!(cyc_chain, vec!["src/cyc1.ts", "src/cyc2.ts", "src/cyc3.ts"]);
+
+    let (cyc_miss, _) = parse_cli_json(&[
+        "path",
+        "src/cyc1.ts",
+        "src/isolated.ts",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(cyc_miss.get("found").and_then(JsonVal::as_bool), Some(false));
+
+    // 5. Human summary mode
+    let human = run_cli(&["path", "src/a.ts", "src/d.ts", "--root", root]);
+    assert!(human.status.success());
+    let human_stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(human_stdout.contains("path (src/a.ts -> src/d.ts): 2 hops"));
+}
+
+#[test]
+fn outline_subcommand_existing_missing_and_traversal() {
+    let ws = TempWorkspace::new("phase2-outline");
+    ws.write("src/helper.ts", "export function assist() { return 42; }\n");
+    ws.write(
+        "src/service.ts",
+        concat!(
+            "import { assist } from './helper';\n",
+            "export interface ServiceConfig { retries: number; }\n",
+            "function internalCheck() { return true; }\n",
+            "export function runService(cfg: ServiceConfig) {\n",
+            "  return internalCheck() ? assist() + cfg.retries : 0;\n",
+            "}\n",
+        ),
+    );
+    ws.write(
+        "src/consumer.ts",
+        "import { runService } from './service';\nexport const out = runService({ retries: 1 });\n",
+    );
+
+    let root = ws.path().to_str().unwrap();
+    let _ = parse_cli_json(&["build", "--json", "--root", root]);
+
+    // 1. Existing file outline
+    let (outline, _) = parse_cli_json(&["outline", "src/service.ts", "--json", "--root", root]);
+    assert_eq!(outline.get("found").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(
+        outline.get("file").and_then(JsonVal::as_str),
+        Some("src/service.ts")
+    );
+    assert_eq!(
+        outline.get("language").and_then(JsonVal::as_str),
+        Some("typescript")
+    );
+    assert_eq!(outline.get("isTest").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(outline.get("fanIn").and_then(JsonVal::as_usize), Some(1));
+    assert_eq!(outline.get("fanOut").and_then(JsonVal::as_usize), Some(1));
+    assert!(outline.get("instability").and_then(JsonVal::as_f64).is_some());
+
+    let exports: BTreeSet<&str> = outline
+        .get("exports")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert!(exports.contains("runService"));
+    assert!(exports.contains("ServiceConfig"));
+
+    let defs = outline.get("definitions").and_then(JsonVal::as_arr).unwrap();
+    let def_names: BTreeSet<&str> = defs
+        .iter()
+        .filter_map(|d| d.get("name").and_then(JsonVal::as_str))
+        .collect();
+    assert!(def_names.contains("ServiceConfig"));
+    assert!(def_names.contains("internalCheck"));
+    assert!(def_names.contains("runService"));
+    let run_def = defs
+        .iter()
+        .find(|d| d.get("name").and_then(JsonVal::as_str) == Some("runService"))
+        .unwrap();
+    assert_eq!(run_def.get("exported").and_then(JsonVal::as_bool), Some(true));
+    assert!(run_def.get("line").and_then(JsonVal::as_usize).unwrap() >= 1);
+    assert!(run_def.get("kind").and_then(JsonVal::as_str).is_some());
+
+    let imports = outline.get("imports").and_then(JsonVal::as_arr).unwrap();
+    assert_eq!(imports.len(), 1);
+    assert_eq!(
+        imports[0].get("raw").and_then(JsonVal::as_str),
+        Some("./helper")
+    );
+    assert_eq!(
+        imports[0].get("resolved").and_then(JsonVal::as_str),
+        Some("src/helper.ts")
+    );
+    let imp_syms: Vec<&str> = imports[0]
+        .get("symbols")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert_eq!(imp_syms, vec!["assist"]);
+
+    // 2. Missing file returns `found: false`
+    let (missing, _) =
+        parse_cli_json(&["outline", "src/does_not_exist.ts", "--json", "--root", root]);
+    assert_eq!(missing.get("found").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        missing.get("file").and_then(JsonVal::as_str),
+        Some("src/does_not_exist.ts")
+    );
+    assert_eq!(missing.get("language"), Some(&JsonVal::Null));
+    assert!(missing.get("exports").and_then(JsonVal::as_arr).unwrap().is_empty());
+    assert!(missing
+        .get("definitions")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .is_empty());
+    assert!(missing.get("imports").and_then(JsonVal::as_arr).unwrap().is_empty());
+
+    // 3. Path traversal rejection
+    let trav = run_cli(&["outline", "../escape.ts", "--json", "--root", root]);
+    assert_eq!(trav.status.code(), Some(1));
+    let trav_text = String::from_utf8(trav.stdout).expect("utf8 error json");
+    let trav_json = parse_json(trav_text.trim()).expect("valid error json");
+    assert_eq!(trav_json.get("ok").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        trav_json
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonVal::as_str),
+        Some("path_traversal")
+    );
+
+    // 4. Human summary mode
+    let human = run_cli(&["outline", "src/service.ts", "--root", root]);
+    assert!(human.status.success());
+    let human_stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(human_stdout.contains("outline (src/service.ts): typescript"));
 }
