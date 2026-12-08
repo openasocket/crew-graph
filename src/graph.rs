@@ -14,9 +14,9 @@ use crate::lang::{
     SymbolDef, SymbolKind,
 };
 use crate::walk::{
-    normalize_lexical_abs, normalize_rel_path, read_regular_file_bounded, validate_root_dir,
-    verify_no_symlink_from_root, walk_project_with_limits, DiscoveredFile, Language, WalkError,
-    WalkLimits, WalkStats,
+    is_test_path, normalize_lexical_abs, normalize_rel_path, read_regular_file_bounded,
+    validate_root_dir, verify_no_symlink_from_root, walk_project_with_limits, DiscoveredFile,
+    Language, WalkError, WalkLimits, WalkStats,
 };
 
 /// Default per-worktree directory storing persisted graph artifacts.
@@ -207,6 +207,7 @@ pub struct NodeRecord {
     pub instability: f64,
     pub exports: Vec<String>,
     pub definitions: usize,
+    pub is_test: bool,
 }
 
 /// Directed file dependency edge (`from` imports/depends on `to`).
@@ -250,6 +251,7 @@ pub struct BlastHop {
     pub hop: usize,
     pub language: String,
     pub instability: f64,
+    pub is_test: bool,
 }
 
 /// Bounded N-hop upstream (`rdeps` callers/importers) and downstream (`deps` callees) impact set.
@@ -943,6 +945,7 @@ impl CodeGraph {
                 instability,
                 exports,
                 definitions,
+                is_test: is_test_path(&file.rel_path),
             });
         }
 
@@ -1115,6 +1118,7 @@ impl CodeGraph {
                     JsonVal::Arr(n.exports.iter().map(|s| JsonVal::from(s.as_str())).collect()),
                 );
                 m.insert("definitions".to_string(), JsonVal::from(n.definitions));
+                m.insert("isTest".to_string(), JsonVal::from(n.is_test));
                 JsonVal::Obj(m)
             })
             .collect();
@@ -1282,6 +1286,11 @@ impl CodeGraph {
                 })
                 .unwrap_or_default();
 
+            let is_test = nobj
+                .get("isTest")
+                .and_then(JsonVal::as_bool)
+                .unwrap_or_else(|| is_test_path(&clean_file));
+
             nodes.push(NodeRecord {
                 id: clean_file.clone(),
                 file: clean_file,
@@ -1299,6 +1308,7 @@ impl CodeGraph {
                     .get("definitions")
                     .and_then(JsonVal::as_usize)
                     .unwrap_or(0),
+                is_test,
             });
         }
         nodes.sort_by(|a, b| a.file.cmp(&b.file));
@@ -1503,15 +1513,16 @@ fn bfs_hops<'a>(
         for &next in neighbors {
             if visited.insert(next) {
                 let next_hop = depth + 1;
-                let (lang, instab) = match node_map.get(next) {
-                    Some(n) => (n.language.as_str().to_string(), n.instability),
-                    None => ("unknown".to_string(), 0.0),
+                let (lang, instab, is_test) = match node_map.get(next) {
+                    Some(n) => (n.language.as_str().to_string(), n.instability, n.is_test),
+                    None => ("unknown".to_string(), 0.0, is_test_path(next)),
                 };
                 hops.push(BlastHop {
                     file: next.to_string(),
                     hop: next_hop,
                     language: lang,
                     instability: instab,
+                    is_test,
                 });
                 queue.push_back((next, next_hop));
             }
@@ -1890,6 +1901,7 @@ mod tests {
                 instability: 0.0,
                 exports: vec![],
                 definitions: 0,
+                is_test: is_test_path(f),
             })
             .collect();
 

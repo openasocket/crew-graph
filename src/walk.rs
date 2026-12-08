@@ -283,6 +283,60 @@ impl WalkResult {
     }
 }
 
+/// Deterministic multi-language test-file classifier based on normalized project-relative path.
+///
+/// Matches standard test directory conventions (`tests/`, `__tests__/`, `spec/`, `specs/`, `test/`)
+/// and filename conventions (`*_test.*`, `*.test.*`, `*.spec.*`, `test_*.*`, `*Test.java`,
+/// `*Tests.java`, `*Test.kt`, `*Tests.cs`, `*Test.cs`, `*Spec.scala`, `*Test.scala`,
+/// `*Tests.swift`, `*Test.php`, `*_spec.rb`).
+pub fn is_test_path(rel_path: &str) -> bool {
+    let normalized = rel_path.replace('\\', "/");
+    let segments: Vec<&str> = normalized
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    let Some((&file_name, dir_segments)) = segments.split_last() else {
+        return false;
+    };
+
+    for &seg in dir_segments {
+        let lower = seg.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "tests" | "__tests__" | "spec" | "specs" | "test"
+        ) {
+            return true;
+        }
+    }
+
+    let (stem, ext) = match file_name.rsplit_once('.') {
+        Some((s, e)) => (s, e),
+        None => (file_name, ""),
+    };
+    let stem_lower = stem.to_ascii_lowercase();
+    let ext_lower = ext.to_ascii_lowercase();
+
+    if stem_lower.ends_with("_test")
+        || stem_lower.ends_with(".test")
+        || stem_lower.ends_with(".spec")
+        || stem_lower.starts_with("test_")
+        || (stem_lower.ends_with("_spec") && ext_lower == "rb")
+        || stem_lower.ends_with("_spec")
+    {
+        return true;
+    }
+
+    match ext_lower.as_str() {
+        "java" => stem.ends_with("Test") || stem.ends_with("Tests"),
+        "kt" | "kts" => stem.ends_with("Test") || stem.ends_with("Tests"),
+        "cs" => stem.ends_with("Tests") || stem.ends_with("Test"),
+        "scala" => stem.ends_with("Spec") || stem.ends_with("Test"),
+        "swift" => stem.ends_with("Tests") || stem.ends_with("Test"),
+        "php" => stem.ends_with("Test"),
+        _ => false,
+    }
+}
+
 /// Resolve a path to an absolute lexical path without calling `canonicalize()` (preserving symlinks
 /// so ancestor checks detect and refuse them).
 pub fn normalize_lexical_abs(path: &Path) -> Result<PathBuf, WalkError> {

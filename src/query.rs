@@ -596,6 +596,7 @@ pub fn deps_payload(graph: &CodeGraph, target_rel: &str) -> JsonVal {
                     "instability".to_string(),
                     JsonVal::from(target_node.instability),
                 );
+                em.insert("isTest".to_string(), JsonVal::from(target_node.is_test));
             }
             JsonVal::Obj(em)
         })
@@ -640,6 +641,7 @@ pub fn rdeps_payload(graph: &CodeGraph, target_rel: &str) -> JsonVal {
                     "instability".to_string(),
                     JsonVal::from(src_node.instability),
                 );
+                em.insert("isTest".to_string(), JsonVal::from(src_node.is_test));
             }
             JsonVal::Obj(em)
         })
@@ -684,6 +686,7 @@ pub fn blast_radius_payload(graph: &CodeGraph, target_rel: &str, max_depth: usiz
             hm.insert("hop".to_string(), JsonVal::from(h.hop));
             hm.insert("language".to_string(), JsonVal::from(h.language.as_str()));
             hm.insert("instability".to_string(), JsonVal::from(h.instability));
+            hm.insert("isTest".to_string(), JsonVal::from(h.is_test));
             JsonVal::Obj(hm)
         })
         .collect();
@@ -697,6 +700,7 @@ pub fn blast_radius_payload(graph: &CodeGraph, target_rel: &str, max_depth: usiz
             hm.insert("hop".to_string(), JsonVal::from(h.hop));
             hm.insert("language".to_string(), JsonVal::from(h.language.as_str()));
             hm.insert("instability".to_string(), JsonVal::from(h.instability));
+            hm.insert("isTest".to_string(), JsonVal::from(h.is_test));
             JsonVal::Obj(hm)
         })
         .collect();
@@ -858,6 +862,7 @@ pub fn stats_payload(graph: &CodeGraph) -> JsonVal {
             hm.insert("fanOut".to_string(), JsonVal::from(n.fan_out));
             hm.insert("degree".to_string(), JsonVal::from(n.fan_in + n.fan_out));
             hm.insert("instability".to_string(), JsonVal::from(n.instability));
+            hm.insert("isTest".to_string(), JsonVal::from(n.is_test));
             JsonVal::Obj(hm)
         })
         .collect();
