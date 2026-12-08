@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crew_graph::graph::{
-    build_and_persist, check_staleness, resolve_path_within_root, BuildOptions, CodeGraph,
-    GraphError, GRAPH_DIR_NAME, GRAPH_FILE_NAME, GRAPH_REL_PATH,
+    build_and_persist, check_staleness, is_entrypoint_path, module_prefix_for_path,
+    resolve_path_within_root, BuildOptions, CodeGraph, GraphError, GRAPH_DIR_NAME, GRAPH_FILE_NAME,
+    GRAPH_REL_PATH,
 };
 use crew_graph::json::{parse_json, JsonVal};
 use crew_graph::lang::scan_source;
@@ -2615,4 +2616,675 @@ fn outline_subcommand_existing_missing_and_traversal() {
     assert!(human.status.success());
     let human_stdout = String::from_utf8_lossy(&human.stdout);
     assert!(human_stdout.contains("outline (src/service.ts): typescript"));
+}
+
+#[test]
+fn symbol_strict_distinguishes_edge_confirmed_and_reexported_refs_from_lexical_noise() {
+    let ws = TempWorkspace::new("phase3-symbol-strict");
+
+    // Two independent modules defining `parse` and `Config`.
+    ws.write(
+        "src/json/parser.ts",
+        concat!(
+            "export interface Config { strict: boolean; }\n",
+            "export function parse(raw: string, cfg?: Config) { return raw; }\n",
+        ),
+    );
+    ws.write(
+        "src/yaml/parser.ts",
+        concat!(
+            "export interface Config { indent: number; }\n",
+            "export function parse(raw: string) { return raw; }\n",
+        ),
+    );
+
+    // Barrel re-exporter (1-hop re-export of `parse` and `Config`).
+    ws.write(
+        "src/json/barrel.ts",
+        "export { parse, type Config } from './parser';\n",
+    );
+
+    // Direct 1-hop importer of `src/yaml/parser.ts`.
+    ws.write(
+        "src/services/direct.ts",
+        "import { parse } from '../yaml/parser';\nexport function loadYaml(s: string) { return parse(s); }\n",
+    );
+
+    // 2-hop caller reaching `src/json/parser.ts` via `src/json/barrel.ts`.
+    ws.write(
+        "src/services/via_barrel.ts",
+        "import { parse, type Config } from '../json/barrel';\nexport function loadJson(s: string, c: Config) { return parse(s, c); }\n",
+    );
+
+    // Unrelated file with a non-parser dependency edge that happens to use `JSON.parse` and `Config` lexically.
+    ws.write("src/unrelated/helper.ts", "export const TAG = 'ok';\n");
+    ws.write(
+        "src/unrelated/noise.ts",
+        concat!(
+            "import { TAG } from './helper';\n",
+            "export function decodeNative(s: string) {\n",
+            "  const meta = { Config: TAG };\n",
+            "  return JSON.parse(s) || meta.Config;\n",
+            "}\n",
+        ),
+    );
+
+    let graph = build_and_persist(ws.path(), BuildOptions::default()).expect("build graph");
+    let parse_refs = graph.classify_symbol_references("parse");
+    assert_eq!(
+        parse_refs.confirmed,
+        vec![
+            "src/json/barrel.ts",
+            "src/services/direct.ts",
+            "src/services/via_barrel.ts",
+        ]
+    );
+    assert_eq!(parse_refs.lexical, vec!["src/unrelated/noise.ts"]);
+
+    let root = ws.path().to_str().unwrap();
+
+    // 1. Default `symbol parse --json` keeps all references in `referencedIn` while exposing both lists.
+    let (default_sym, _) = parse_cli_json(&["symbol", "parse", "--json", "--root", root]);
+    assert_eq!(default_sym.get("strict").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        default_sym.get("definitionCount").and_then(JsonVal::as_usize),
+        Some(2)
+    );
+    let default_confirmed: Vec<&str> = default_sym
+        .get("confirmedReferences")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    let default_lexical: Vec<&str> = default_sym
+        .get("lexicalReferences")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    let default_all: Vec<&str> = default_sym
+        .get("referencedIn")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert_eq!(
+        default_confirmed,
+        vec![
+            "src/json/barrel.ts",
+            "src/services/direct.ts",
+            "src/services/via_barrel.ts",
+        ]
+    );
+    assert_eq!(default_lexical, vec!["src/unrelated/noise.ts"]);
+    assert_eq!(
+        default_all,
+        vec![
+            "src/json/barrel.ts",
+            "src/services/direct.ts",
+            "src/services/via_barrel.ts",
+            "src/unrelated/noise.ts",
+        ]
+    );
+
+    // 2. Strict `symbol parse --strict --json` narrows `referencedIn` to `confirmedReferences`.
+    let (strict_sym, _) =
+        parse_cli_json(&["symbol", "parse", "--strict", "--json", "--root", root]);
+    assert_eq!(strict_sym.get("strict").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(
+        strict_sym.get("referenceFileCount").and_then(JsonVal::as_usize),
+        Some(3)
+    );
+    let strict_refs: Vec<&str> = strict_sym
+        .get("referencedIn")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert_eq!(strict_refs, default_confirmed);
+
+    // 3. `symbol Config --kind interface --strict --json` confirms barrel + 2-hop caller and isolates lexical noise.
+    let (cfg_sym, _) = parse_cli_json(&[
+        "symbol",
+        "Config",
+        "--kind",
+        "interface",
+        "--strict",
+        "--json",
+        "--root",
+        root,
+    ]);
+    let cfg_refs: Vec<&str> = cfg_sym
+        .get("referencedIn")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    let cfg_lex: Vec<&str> = cfg_sym
+        .get("lexicalReferences")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert_eq!(
+        cfg_refs,
+        vec!["src/json/barrel.ts", "src/services/via_barrel.ts"]
+    );
+    assert_eq!(cfg_lex, vec!["src/unrelated/noise.ts"]);
+}
+
+#[test]
+fn symbols_search_prefix_file_kind_exported_only_offset_and_validation() {
+    let ws = TempWorkspace::new("phase3-symbols-search");
+    ws.write(
+        "src/config.ts",
+        concat!(
+            "export interface ConfigOptions { retries: number; }\n",
+            "export class ConfigLoader {}\n",
+            "export function parseConfig() { return 1; }\n",
+            "function parseInternal() { return 2; }\n",
+            "export const DEFAULT_TIMEOUT = 30;\n",
+        ),
+    );
+    ws.write(
+        "src/engine.rs",
+        concat!(
+            "pub struct EngineState;\n",
+            "pub fn parse_engine() {}\n",
+            "fn helper_private() {}\n",
+        ),
+    );
+
+    let root = ws.path().to_str().unwrap();
+    let _ = parse_cli_json(&["build", "--json", "--root", root]);
+
+    let extract_names = |val: &JsonVal| -> Vec<String> {
+        val.get("symbols")
+            .and_then(JsonVal::as_arr)
+            .unwrap()
+            .iter()
+            .filter_map(|s| s.get("name").and_then(JsonVal::as_str).map(String::from))
+            .collect()
+    };
+
+    // 1. `--prefix parse` matches both exported and internal `parse*` symbols across TS & Rust.
+    let (by_prefix, _) = parse_cli_json(&["symbols", "--prefix", "parse", "--json", "--root", root]);
+    assert_eq!(
+        extract_names(&by_prefix),
+        vec!["parseConfig", "parseInternal", "parse_engine"]
+    );
+
+    // 2. `--prefix parse --exported-only` excludes `parseInternal`.
+    let (exp_only, _) = parse_cli_json(&[
+        "symbols",
+        "--prefix",
+        "parse",
+        "--exported-only",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(
+        extract_names(&exp_only),
+        vec!["parseConfig", "parse_engine"]
+    );
+
+    // 3. `--file src/engine.rs` scopes to definitions in `src/engine.rs`.
+    let (by_file, _) = parse_cli_json(&[
+        "symbols",
+        "--file",
+        "./src/engine.rs",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(
+        extract_names(&by_file),
+        vec!["EngineState", "helper_private", "parse_engine"]
+    );
+
+    // 4. `--kind interface` and `--kind struct` filter accurately.
+    let (ifaces, _) =
+        parse_cli_json(&["symbols", "--kind", "interface", "--json", "--root", root]);
+    assert_eq!(extract_names(&ifaces), vec!["ConfigOptions"]);
+
+    let (structs, _) = parse_cli_json(&["symbols", "--kind", "struct", "--json", "--root", root]);
+    assert_eq!(extract_names(&structs), vec!["EngineState"]);
+
+    // 5. `--offset` + `--top` pagination over full sorted symbol list.
+    let (all_syms, _) = parse_cli_json(&["symbols", "--json", "--root", root]);
+    let all_names = extract_names(&all_syms);
+    assert!(all_names.len() >= 5);
+
+    let (paged, _) = parse_cli_json(&[
+        "symbols",
+        "--offset",
+        "1",
+        "--top",
+        "2",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(paged.get("offset").and_then(JsonVal::as_usize), Some(1));
+    assert_eq!(paged.get("truncated").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(
+        extract_names(&paged),
+        vec![all_names[1].clone(), all_names[2].clone()]
+    );
+
+    // 6. Invalid `--kind` fails closed with structured JSON usage error (exit code 2),
+    // and `--file ../escape.ts` fails closed with `path_traversal` (exit code 1).
+    let bad_kind = run_cli(&["symbols", "--kind", "not_a_kind", "--json", "--root", root]);
+    assert_eq!(bad_kind.status.code(), Some(2));
+    let bad_json = parse_json(std::str::from_utf8(&bad_kind.stdout).unwrap().trim()).unwrap();
+    assert_eq!(bad_json.get("ok").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        bad_json
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonVal::as_str),
+        Some("usage")
+    );
+
+    let bad_file = run_cli(&["symbols", "--file", "../escape.ts", "--json", "--root", root]);
+    assert_eq!(bad_file.status.code(), Some(1));
+    let bad_file_json =
+        parse_json(std::str::from_utf8(&bad_file.stdout).unwrap().trim()).unwrap();
+    assert_eq!(
+        bad_file_json
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonVal::as_str),
+        Some("path_traversal")
+    );
+
+    // 7. Human summary mode.
+    let human = run_cli(&["symbols", "--prefix", "Config", "--root", root]);
+    assert!(human.status.success());
+    let human_text = String::from_utf8_lossy(&human.stdout);
+    assert!(human_text.contains("symbols: 2 shown (2 matched)"));
+    assert!(human_text.contains("ConfigLoader"));
+}
+
+#[test]
+fn modules_rollup_level1_and_level2_weights_instability_and_module_cycles() {
+    let ws = TempWorkspace::new("phase3-modules-rollup");
+
+    // Leaf module `packages/core`
+    ws.write("packages/core/db.ts", "export const DB_URL = 'sqlite://';\n");
+
+    // `packages/auth` and `packages/billing` form a module-level cycle WITHOUT any file-level cycle:
+    // - `packages/auth/login.ts` -> `packages/auth/session.ts` (internal) and `packages/billing/plan.ts`
+    // - `packages/billing/checkout.ts` -> `packages/auth/token.ts` and `packages/core/db.ts`
+    ws.write("packages/auth/session.ts", "export const SESSION_TTL = 60;\n");
+    ws.write("packages/auth/token.ts", "export const TOKEN_KEY = 'k';\n");
+    ws.write("packages/billing/plan.ts", "export const PLAN = 'pro';\n");
+    ws.write(
+        "packages/auth/login.ts",
+        concat!(
+            "import { SESSION_TTL } from './session';\n",
+            "import { PLAN } from '../billing/plan';\n",
+            "export function login() { return `${PLAN}:${SESSION_TTL}`; }\n",
+        ),
+    );
+    ws.write(
+        "packages/billing/checkout.ts",
+        concat!(
+            "import { TOKEN_KEY } from '../auth/token';\n",
+            "import { DB_URL } from '../core/db';\n",
+            "export function checkout() { return `${TOKEN_KEY}@${DB_URL}`; }\n",
+        ),
+    );
+
+    // `packages/web` has 1 internal edge (`page -> ui`), 2 edges to `packages/auth` (weight 2),
+    // and 1 edge to `packages/billing` (weight 1).
+    ws.write(
+        "packages/web/ui.ts",
+        concat!(
+            "import { login } from '../auth/login';\n",
+            "import { SESSION_TTL } from '../auth/session';\n",
+            "export function renderUi() { return `${login()}-${SESSION_TTL}`; }\n",
+        ),
+    );
+    ws.write(
+        "packages/web/page.ts",
+        concat!(
+            "import { renderUi } from './ui';\n",
+            "import { checkout } from '../billing/checkout';\n",
+            "export function renderPage() { return `${renderUi()}:${checkout()}`; }\n",
+        ),
+    );
+
+    // Independent `scripts` Python module
+    ws.write("scripts/seed.py", "def seed_data():\n    return True\n");
+
+    let root = ws.path().to_str().unwrap();
+    let _ = parse_cli_json(&["build", "--json", "--root", root]);
+
+    // Confirm file-level graph has 0 file cycles so the module cycle is strictly architectural.
+    let (file_cycles, _) = parse_cli_json(&["cycles", "--json", "--root", root]);
+    assert_eq!(file_cycles.get("cycleCount").and_then(JsonVal::as_usize), Some(0));
+
+    // 1. `--level 1` rolls all `packages/**` into `"packages"` and `scripts/**` into `"scripts"`.
+    let (lvl1, _) = parse_cli_json(&["modules", "--level", "1", "--json", "--root", root]);
+    assert_eq!(lvl1.get("level").and_then(JsonVal::as_usize), Some(1));
+    assert_eq!(lvl1.get("moduleCount").and_then(JsonVal::as_usize), Some(2));
+    assert_eq!(lvl1.get("edgeCount").and_then(JsonVal::as_usize), Some(0));
+    assert_eq!(lvl1.get("cycleCount").and_then(JsonVal::as_usize), Some(0));
+    let lvl1_mods = lvl1.get("modules").and_then(JsonVal::as_arr).unwrap();
+    let pkg_mod = lvl1_mods
+        .iter()
+        .find(|m| m.get("module").and_then(JsonVal::as_str) == Some("packages"))
+        .unwrap();
+    assert_eq!(pkg_mod.get("fileCount").and_then(JsonVal::as_usize), Some(8));
+    assert_eq!(
+        pkg_mod.get("internalEdges").and_then(JsonVal::as_usize),
+        Some(8)
+    );
+    assert_eq!(pkg_mod.get("instability").and_then(JsonVal::as_f64), Some(0.0));
+
+    // 2. `--level 2` (also default) separates `packages/auth`, `packages/billing`, `packages/core`, `packages/web`, `scripts`.
+    let (lvl2, _) = parse_cli_json(&["modules", "--level", "2", "--json", "--root", root]);
+    assert_eq!(lvl2.get("level").and_then(JsonVal::as_usize), Some(2));
+    assert_eq!(lvl2.get("moduleCount").and_then(JsonVal::as_usize), Some(5));
+
+    let edge_weights: BTreeMap<(String, String), usize> = lvl2
+        .get("edges")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                (
+                    e.get("from").and_then(JsonVal::as_str).unwrap().to_string(),
+                    e.get("to").and_then(JsonVal::as_str).unwrap().to_string(),
+                ),
+                e.get("weight").and_then(JsonVal::as_usize).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        edge_weights.get(&("packages/web".to_string(), "packages/auth".to_string())),
+        Some(&2)
+    );
+    assert_eq!(
+        edge_weights.get(&("packages/web".to_string(), "packages/billing".to_string())),
+        Some(&1)
+    );
+    assert_eq!(
+        edge_weights.get(&("packages/auth".to_string(), "packages/billing".to_string())),
+        Some(&1)
+    );
+    assert_eq!(
+        edge_weights.get(&("packages/billing".to_string(), "packages/auth".to_string())),
+        Some(&1)
+    );
+    assert_eq!(
+        edge_weights.get(&("packages/billing".to_string(), "packages/core".to_string())),
+        Some(&1)
+    );
+
+    let mod_by_name: BTreeMap<&str, &JsonVal> = lvl2
+        .get("modules")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .map(|m| (m.get("module").and_then(JsonVal::as_str).unwrap(), m))
+        .collect();
+
+    // `packages/web`: fanIn=0, fanOut=2 -> I = 1.0
+    assert_eq!(
+        mod_by_name["packages/web"].get("fanIn").and_then(JsonVal::as_usize),
+        Some(0)
+    );
+    assert_eq!(
+        mod_by_name["packages/web"].get("fanOut").and_then(JsonVal::as_usize),
+        Some(2)
+    );
+    assert_eq!(
+        mod_by_name["packages/web"].get("instability").and_then(JsonVal::as_f64),
+        Some(1.0)
+    );
+    assert_eq!(
+        mod_by_name["packages/web"]
+            .get("internalEdges")
+            .and_then(JsonVal::as_usize),
+        Some(1)
+    );
+
+    // `packages/auth`: fanIn=2 (web, billing), fanOut=1 (billing) -> I = 0.333
+    assert_eq!(
+        mod_by_name["packages/auth"]
+            .get("instability")
+            .and_then(JsonVal::as_f64),
+        Some(0.333)
+    );
+
+    // `packages/billing`: fanIn=2 (web, auth), fanOut=2 (auth, core) -> I = 0.5
+    assert_eq!(
+        mod_by_name["packages/billing"]
+            .get("instability")
+            .and_then(JsonVal::as_f64),
+        Some(0.5)
+    );
+
+    // `packages/core`: fanIn=1, fanOut=0 -> I = 0.0
+    assert_eq!(
+        mod_by_name["packages/core"]
+            .get("instability")
+            .and_then(JsonVal::as_f64),
+        Some(0.0)
+    );
+
+    // Module-level Tarjan SCC cycle between `packages/auth` and `packages/billing`.
+    assert_eq!(lvl2.get("cycleCount").and_then(JsonVal::as_usize), Some(1));
+    let mod_cycles = lvl2.get("cycles").and_then(JsonVal::as_arr).unwrap();
+    let cyc_nodes: Vec<&str> = mod_cycles[0]
+        .get("nodes")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert_eq!(cyc_nodes, vec!["packages/auth", "packages/billing"]);
+
+    // Human summary output
+    let human = run_cli(&["modules", "--root", root]);
+    assert!(human.status.success());
+    let human_stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(human_stdout.contains("modules (level=2): 5 modules, 5 inter-module edges, 1 module cycles"));
+}
+
+#[test]
+fn orphans_and_dead_exports_audit_entrypoints_tests_and_reexports() {
+    let ws = TempWorkspace::new("phase3-orphans-dead-exports");
+
+    // Known entrypoints (`fan_in == 0`, non-test)
+    ws.write(
+        "src/main.ts",
+        concat!(
+            "import { usedHelper } from './utils/math';\n",
+            "export function main() { return usedHelper(1); }\n",
+            "export function cliEntryOnly() { return main(); }\n",
+        ),
+    );
+    ws.write(
+        "src/index.ts",
+        concat!(
+            "export { reexportedFn } from './utils/reexp';\n",
+            "export * from './utils/wildcard';\n",
+        ),
+    );
+    ws.write(
+        "cmd/worker/worker.go",
+        "package main\nfunc RunWorker() {}\n",
+    );
+    ws.write(
+        "src/pages/about.tsx",
+        "export function getStaticProps() { return { props: {} }; }\n",
+    );
+
+    // Non-entrypoint modules with used, re-exported, internal, `default`, and genuinely dead exports
+    ws.write(
+        "src/utils/math.ts",
+        concat!(
+            "function internalCalc(x: number) { return x * 2; }\n",
+            "export function usedHelper(x: number) { return internalCalc(x); }\n",
+            "export function unusedMathExport() { return 0; }\n",
+        ),
+    );
+    ws.write(
+        "src/utils/reexp.ts",
+        concat!(
+            "export function reexportedFn() { return 42; }\n",
+            "export function forgottenReexpSibling() { return 99; }\n",
+        ),
+    );
+    ws.write(
+        "src/utils/wildcard.ts",
+        "export function barrelWildcardFn() { return 7; }\n",
+    );
+
+    // True orphans (`fan_in == 0`, non-entrypoint, non-test)
+    ws.write(
+        "src/legacy/abandoned.ts",
+        "export function deadLegacyFn() { return 'old'; }\n",
+    );
+    ws.write(
+        "src/utils/dangling.ts",
+        "export const UNUSED_CONST = 123;\n",
+    );
+
+    // Test files (`fan_in == 0`, `is_test == true`) — must be excluded from both orphans and dead-exports
+    ws.write(
+        "tests/math.test.ts",
+        "import { usedHelper } from '../src/utils/math';\nexport function testHelperOnly() { return usedHelper(3); }\n",
+    );
+    ws.write(
+        "src/utils/math.spec.ts",
+        "export function specHelperOnly() { return 1; }\n",
+    );
+
+    let root = ws.path().to_str().unwrap();
+    let _ = parse_cli_json(&["build", "--json", "--root", root]);
+
+    // 1. Verify `orphans` partitions `fan_in == 0` non-test files cleanly and excludes test files.
+    let (orphans_json, _) = parse_cli_json(&["orphans", "--json", "--root", root]);
+    let entrypoints: Vec<&str> = orphans_json
+        .get("entrypoints")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("file").and_then(JsonVal::as_str))
+        .collect();
+    let orphans: Vec<&str> = orphans_json
+        .get("orphans")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("file").and_then(JsonVal::as_str))
+        .collect();
+
+    assert_eq!(
+        entrypoints,
+        vec![
+            "cmd/worker/worker.go",
+            "src/index.ts",
+            "src/main.ts",
+            "src/pages/about.tsx",
+        ]
+    );
+    assert_eq!(
+        orphans,
+        vec!["src/legacy/abandoned.ts", "src/utils/dangling.ts"]
+    );
+    assert!(!entrypoints.contains(&"tests/math.test.ts"));
+    assert!(!orphans.contains(&"tests/math.test.ts"));
+    assert!(!orphans.contains(&"src/utils/math.spec.ts"));
+
+    // 2. Verify `dead-exports` flags unused exported symbols while ignoring used exports,
+    // named re-exports, wildcard barrel re-exports, entrypoints, unexported symbols, and tests.
+    let (dead_json, _) = parse_cli_json(&["dead-exports", "--json", "--root", root]);
+    let dead_items: Vec<(&str, &str)> = dead_json
+        .get("deadExports")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .map(|d| {
+            (
+                d.get("file").and_then(JsonVal::as_str).unwrap(),
+                d.get("name").and_then(JsonVal::as_str).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        dead_items,
+        vec![
+            ("src/legacy/abandoned.ts", "deadLegacyFn"),
+            ("src/utils/dangling.ts", "UNUSED_CONST"),
+            ("src/utils/math.ts", "unusedMathExport"),
+            ("src/utils/reexp.ts", "forgottenReexpSibling"),
+        ]
+    );
+
+    // 3. Verify `dead-exports --prefix src/legacy --json` directory scoping.
+    let (scoped_dead, _) =
+        parse_cli_json(&["dead-exports", "--prefix", "src/legacy", "--json", "--root", root]);
+    let scoped_names: Vec<&str> = scoped_dead
+        .get("deadExports")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|d| d.get("name").and_then(JsonVal::as_str))
+        .collect();
+    assert_eq!(scoped_names, vec!["deadLegacyFn"]);
+
+    // 4. Verify human summary mode for `orphans` and `dead-exports`.
+    let human_orphans = run_cli(&["orphans", "--root", root]);
+    assert!(human_orphans.status.success());
+    assert!(String::from_utf8_lossy(&human_orphans.stdout)
+        .contains("orphans: 2 orphans, 4 entrypoints"));
+
+    let human_dead = run_cli(&["dead-exports", "--root", root]);
+    assert!(human_dead.status.success());
+    assert!(String::from_utf8_lossy(&human_dead.stdout)
+        .contains("dead-exports: 4 unused exported symbols"));
+
+    // 5. Direct unit checks on `module_prefix_for_path`, `is_entrypoint_path`, clamping, and `main`/`default` exclusion.
+    assert_eq!(module_prefix_for_path("root_only.ts", 2), ".");
+    assert_eq!(module_prefix_for_path("a/b/c/d.ts", 0), "a");
+    assert_eq!(module_prefix_for_path("a/b/c/d.ts", 2), "a/b");
+    assert_eq!(
+        module_prefix_for_path("a/b/c/d/e/f/g/h/i/j.ts", 99),
+        "a/b/c/d/e/f/g/h"
+    );
+
+    assert!(is_entrypoint_path("src/lib.rs"));
+    assert!(is_entrypoint_path("src/lang/mod.rs"));
+    assert!(is_entrypoint_path("src/cli.rs"));
+    assert!(is_entrypoint_path("bin/runner.ts"));
+    assert!(is_entrypoint_path("app/dashboard/page.tsx"));
+    assert!(is_entrypoint_path("src/routes/users.ts"));
+    assert!(!is_entrypoint_path("src/utils/helper.ts"));
+
+    ws.write(
+        "src/utils/special_names.ts",
+        "export function main() { return 0; }\nexport default function defaultFn() { return 1; }\n",
+    );
+    let g_direct = build_and_persist(ws.path(), BuildOptions { force: true, ..BuildOptions::default() })
+        .expect("rebuild direct");
+    let dead_direct = g_direct.find_dead_exports();
+    assert!(
+        !dead_direct.iter().any(|d| d.name == "main" || d.name == "default"),
+        "`main` and `default` symbols must never be flagged in dead-exports"
+    );
+    assert_eq!(g_direct.module_rollup(0).level, 1);
+    assert_eq!(g_direct.module_rollup(42).level, 8);
 }
