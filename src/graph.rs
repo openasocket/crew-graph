@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::json::{parse_json, JsonError, JsonVal};
 use crate::lang::{
-    count_nodes_by_language, scan_source, ImportKind, ImportSpec, LocalResolver, ScannedFile,
-    SymbolDef, SymbolKind,
+    classify_unresolved_import, count_nodes_by_language, scan_source, ImportKind, ImportSpec,
+    LocalResolver, ScannedFile, SymbolDef, SymbolKind, UnresolvedKind,
 };
 use crate::walk::{
     is_test_path, normalize_lexical_abs, normalize_rel_path, read_regular_file_bounded,
@@ -486,6 +486,15 @@ impl GraphDiff {
     }
 }
 
+/// A local/relative import specifier that failed to resolve to any discovered project file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnresolvedImportRecord {
+    pub file: String,
+    pub line: usize,
+    pub raw: String,
+    pub kind: String,
+}
+
 /// Complete code dependency and symbol graph persisted to `.crew/graph.json`.
 #[derive(Debug, Clone)]
 pub struct CodeGraph {
@@ -497,6 +506,8 @@ pub struct CodeGraph {
     pub edges: Vec<EdgeRecord>,
     pub file_cache: BTreeMap<String, CachedFileEntry>,
     pub symbols: BTreeMap<String, SymbolEntry>,
+    pub externals: BTreeMap<String, Vec<String>>,
+    pub unresolved: Vec<UnresolvedImportRecord>,
     pub stats: GraphStats,
 }
 
@@ -1166,6 +1177,8 @@ impl CodeGraph {
         let mut edge_accums: BTreeMap<(String, String), EdgeAccum> = BTreeMap::new();
         let mut outgoing: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut incoming: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut external_accums: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut unresolved_set: BTreeSet<(String, usize, String, String)> = BTreeSet::new();
 
         for file in files {
             outgoing.entry(file.rel_path.clone()).or_default();
@@ -1179,6 +1192,27 @@ impl CodeGraph {
             for spec in &cached.scanned.imports {
                 let resolved_targets =
                     resolver.resolve_import(&file.rel_path, file.language, spec);
+                if resolved_targets.is_empty() {
+                    match classify_unresolved_import(file.language, spec) {
+                        UnresolvedKind::External { package } => {
+                            if !package.is_empty() {
+                                external_accums
+                                    .entry(file.rel_path.clone())
+                                    .or_default()
+                                    .insert(package);
+                            }
+                        }
+                        UnresolvedKind::UnresolvedLocal => {
+                            unresolved_set.insert((
+                                file.rel_path.clone(),
+                                spec.line,
+                                spec.raw.clone(),
+                                spec.kind.as_str().to_string(),
+                            ));
+                        }
+                    }
+                    continue;
+                }
                 for target in resolved_targets {
                     let accum = edge_accums
                         .entry((file.rel_path.clone(), target.clone()))
@@ -1306,6 +1340,21 @@ impl CodeGraph {
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
+        let externals: BTreeMap<String, Vec<String>> = external_accums
+            .into_iter()
+            .filter(|(_, pkgs)| !pkgs.is_empty())
+            .map(|(file, pkgs)| (file, pkgs.into_iter().collect()))
+            .collect();
+        let unresolved: Vec<UnresolvedImportRecord> = unresolved_set
+            .into_iter()
+            .map(|(file, line, raw, kind)| UnresolvedImportRecord {
+                file,
+                line,
+                raw,
+                kind,
+            })
+            .collect();
+
         CodeGraph {
             schema: GRAPH_SCHEMA.to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1315,6 +1364,8 @@ impl CodeGraph {
             edges,
             file_cache,
             symbols,
+            externals,
+            unresolved,
             stats,
         }
     }
@@ -2416,6 +2467,30 @@ impl CodeGraph {
             JsonVal::from(self.stats.walk.truncated_by_max_files),
         );
 
+        let mut ext_map = BTreeMap::new();
+        for (rel_path, pkgs) in &self.externals {
+            if pkgs.is_empty() {
+                continue;
+            }
+            ext_map.insert(
+                rel_path.clone(),
+                JsonVal::Arr(pkgs.iter().map(|p| JsonVal::from(p.as_str())).collect()),
+            );
+        }
+
+        let unresolved_arr: Vec<JsonVal> = self
+            .unresolved
+            .iter()
+            .map(|u| {
+                let mut um = BTreeMap::new();
+                um.insert("file".to_string(), JsonVal::from(u.file.as_str()));
+                um.insert("line".to_string(), JsonVal::from(u.line));
+                um.insert("raw".to_string(), JsonVal::from(u.raw.as_str()));
+                um.insert("kind".to_string(), JsonVal::from(u.kind.as_str()));
+                JsonVal::Obj(um)
+            })
+            .collect();
+
         let mut root_map = BTreeMap::new();
         root_map.insert("schema".to_string(), JsonVal::from(self.schema.as_str()));
         root_map.insert("version".to_string(), JsonVal::from(self.version.as_str()));
@@ -2425,6 +2500,8 @@ impl CodeGraph {
         root_map.insert("edges".to_string(), JsonVal::Arr(edges_arr));
         root_map.insert("fileCache".to_string(), JsonVal::Obj(cache_map));
         root_map.insert("symbols".to_string(), JsonVal::Obj(sym_map));
+        root_map.insert("externals".to_string(), JsonVal::Obj(ext_map));
+        root_map.insert("unresolved".to_string(), JsonVal::Arr(unresolved_arr));
         root_map.insert("stats".to_string(), JsonVal::Obj(stats_map));
         JsonVal::Obj(root_map)
     }
@@ -2708,6 +2785,64 @@ impl CodeGraph {
             walk,
         };
 
+        let mut externals: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if let Some(ext_obj) = obj.get("externals").and_then(JsonVal::as_obj) {
+            for (rel, pkgs_val) in ext_obj {
+                let Ok(clean) = normalize_rel_path(rel) else {
+                    continue;
+                };
+                if let Some(arr) = pkgs_val.as_arr() {
+                    let mut pkgs: Vec<String> = arr
+                        .iter()
+                        .filter_map(JsonVal::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    pkgs.sort();
+                    pkgs.dedup();
+                    if !pkgs.is_empty() {
+                        externals.insert(clean, pkgs);
+                    }
+                }
+            }
+        }
+
+        let mut unresolved_set: BTreeSet<(String, usize, String, String)> = BTreeSet::new();
+        if let Some(unres_arr) = obj.get("unresolved").and_then(JsonVal::as_arr) {
+            for uval in unres_arr {
+                let Some(uobj) = uval.as_obj() else {
+                    continue;
+                };
+                let Some(raw_file) = uobj.get("file").and_then(JsonVal::as_str) else {
+                    continue;
+                };
+                let Ok(clean_file) = normalize_rel_path(raw_file) else {
+                    continue;
+                };
+                let line = uobj.get("line").and_then(JsonVal::as_usize).unwrap_or(0);
+                let raw = uobj
+                    .get("raw")
+                    .and_then(JsonVal::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let kind = uobj
+                    .get("kind")
+                    .and_then(JsonVal::as_str)
+                    .unwrap_or("unknown")
+                    .to_string();
+                unresolved_set.insert((clean_file, line, raw, kind));
+            }
+        }
+        let unresolved: Vec<UnresolvedImportRecord> = unresolved_set
+            .into_iter()
+            .map(|(file, line, raw, kind)| UnresolvedImportRecord {
+                file,
+                line,
+                raw,
+                kind,
+            })
+            .collect();
+
         Ok(CodeGraph {
             schema: schema.to_string(),
             version,
@@ -2717,6 +2852,8 @@ impl CodeGraph {
             edges,
             file_cache,
             symbols,
+            externals,
+            unresolved,
             stats,
         })
     }

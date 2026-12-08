@@ -102,6 +102,13 @@ pub enum Subcommand {
         format: ExportFormat,
         target: Option<String>,
     },
+    Externals {
+        file: Option<String>,
+        package: Option<String>,
+    },
+    Unresolved {
+        file: Option<String>,
+    },
 }
 
 impl Subcommand {
@@ -125,6 +132,8 @@ impl Subcommand {
             Subcommand::Diff { .. } => "diff",
             Subcommand::Batch => "batch",
             Subcommand::Export { .. } => "export",
+            Subcommand::Externals { .. } => "externals",
+            Subcommand::Unresolved { .. } => "unresolved",
         }
     }
 }
@@ -341,7 +350,9 @@ pub fn help_text() -> &'static str {
         "  subgraph <file>...           Extract bounded neighborhood nodes and inbound/outbound boundary edges\n",
         "  diff --against <path>        Diff current graph against a baseline graph.json snapshot\n",
         "  batch                        Execute up to 256 newline-delimited JSON queries from stdin\n",
-        "  export --format <fmt> [tgt]  Export bounded Mermaid flowchart or Graphviz DOT diagram\n\n",
+        "  export --format <fmt> [tgt]  Export bounded Mermaid flowchart or Graphviz DOT diagram\n",
+        "  externals [file]             List external/stdlib package dependencies and importing files\n",
+        "  unresolved [file]            List unresolved local/relative import specifiers\n\n",
         "OPTIONS:\n",
         "  --root <dir>                 Project root directory (default: .)\n",
         "  --depth <n>                  Max hop depth for blast-radius/overlap/subgraph/export (default: 3)\n",
@@ -349,6 +360,7 @@ pub fn help_text() -> &'static str {
         "  --vs                         Separator between file set A and set B for overlap\n",
         "  --against <path>             Relative path to baseline graph.json for diff\n",
         "  --format <mermaid|dot>       Output diagram format for export\n",
+        "  --package <name>             Filter externals to a single package name (e.g. serde, react)\n",
         "  --direction <dir>            blast-radius direction: upstream, downstream, or both\n",
         "  --lang <id>                  Filter results to a single language id (e.g. rust, typescript)\n",
         "  --prefix <dir|str>           Filter by relative directory prefix (or symbol prefix for symbols)\n",
@@ -480,7 +492,7 @@ where
 
     if raw_args.is_empty() {
         return Err(CliError::Usage(
-            "missing command (expected: build, deps, rdeps, blast-radius, path, outline, cycles, symbol, symbols, modules, orphans, dead-exports, stats, overlap, subgraph, diff, batch, export; pass --help for usage)".into(),
+            "missing command (expected: build, deps, rdeps, blast-radius, path, outline, cycles, symbol, symbols, modules, orphans, dead-exports, stats, overlap, subgraph, diff, batch, export, externals, unresolved; pass --help for usage)".into(),
         ));
     }
 
@@ -508,6 +520,7 @@ where
     let mut vs_split_pos: Option<usize> = None;
     let mut against: Option<String> = None;
     let mut format: Option<ExportFormat> = None;
+    let mut package: Option<String> = None;
     let mut positionals: Vec<String> = Vec::new();
 
     let mut idx = 0usize;
@@ -601,6 +614,28 @@ where
                 return Err(CliError::Usage("--file requires a file path".into()));
             }
             file = Some(val.clone());
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--package=") {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::Usage("--package requires a package name".into()));
+            }
+            package = Some(trimmed.to_string());
+            idx += 1;
+            continue;
+        }
+        if arg == "--package" {
+            idx += 1;
+            let val = raw_args
+                .get(idx)
+                .ok_or_else(|| CliError::Usage("--package requires a package name".into()))?;
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::Usage("--package requires a package name".into()));
+            }
+            package = Some(trimmed.to_string());
             idx += 1;
             continue;
         }
@@ -958,9 +993,32 @@ where
                 target,
             }
         }
+        "externals" => {
+            if positionals.len() > 2 {
+                return Err(CliError::Usage(format!(
+                    "unexpected extra argument '{}' for 'externals'",
+                    positionals[2]
+                )));
+            }
+            Subcommand::Externals {
+                file: positionals.get(1).cloned(),
+                package: package.take(),
+            }
+        }
+        "unresolved" => {
+            if positionals.len() > 2 {
+                return Err(CliError::Usage(format!(
+                    "unexpected extra argument '{}' for 'unresolved'",
+                    positionals[2]
+                )));
+            }
+            Subcommand::Unresolved {
+                file: positionals.get(1).cloned(),
+            }
+        }
         other => {
             return Err(CliError::Usage(format!(
-                "unknown subcommand '{other}' (expected: build, deps, rdeps, blast-radius, path, outline, cycles, symbol, symbols, modules, orphans, dead-exports, stats, overlap, subgraph, diff, batch, export)"
+                "unknown subcommand '{other}' (expected: build, deps, rdeps, blast-radius, path, outline, cycles, symbol, symbols, modules, orphans, dead-exports, stats, overlap, subgraph, diff, batch, export, externals, unresolved)"
             )));
         }
     };
@@ -986,6 +1044,11 @@ where
     if format.is_some() {
         return Err(CliError::Usage(
             "--format is only supported with the 'export' subcommand".into(),
+        ));
+    }
+    if package.is_some() {
+        return Err(CliError::Usage(
+            "--package is only supported with the 'externals' subcommand".into(),
         ));
     }
     if file.is_some() && !matches!(command, Subcommand::Symbols) {
@@ -1554,6 +1617,45 @@ pub fn execute_request_with_stdin<R: Read>(
             }
             (g, stale, p)
         }
+        Subcommand::Externals { file, package } => {
+            let file_rel = match file {
+                Some(raw) => Some(
+                    resolve_path_within_root(&resolved_root, raw).map_err(GraphError::from)?,
+                ),
+                None => None,
+            };
+            let (g, stale) = load_or_refresh_with_options(
+                &resolved_root,
+                req.refresh,
+                req.force,
+                req.owner.clone(),
+                query_read_only,
+            )?;
+            let p = externals_payload_filtered(
+                &g,
+                file_rel.as_deref(),
+                package.as_deref(),
+                &filters,
+            );
+            (g, stale, p)
+        }
+        Subcommand::Unresolved { file } => {
+            let file_rel = match file {
+                Some(raw) => Some(
+                    resolve_path_within_root(&resolved_root, raw).map_err(GraphError::from)?,
+                ),
+                None => None,
+            };
+            let (g, stale) = load_or_refresh_with_options(
+                &resolved_root,
+                req.refresh,
+                req.force,
+                req.owner.clone(),
+                query_read_only,
+            )?;
+            let p = unresolved_payload_filtered(&g, file_rel.as_deref(), &filters);
+            (g, stale, p)
+        }
     };
 
     attach_freshness_meta(&mut payload, &graph, staleness_opt.as_ref());
@@ -1679,16 +1781,7 @@ fn path_step_json(step: &PathEdgeStep) -> JsonVal {
 }
 
 fn import_kind_as_str(kind: &ImportKind) -> &'static str {
-    match kind {
-        ImportKind::JsModule => "js_module",
-        ImportKind::RustMod { .. } => "rust_mod",
-        ImportKind::RustUse => "rust_use",
-        ImportKind::PythonImport => "python_import",
-        ImportKind::PythonFrom { .. } => "python_from",
-        ImportKind::GoImport => "go_import",
-        ImportKind::RelativeOrPath => "relative_or_path",
-        ImportKind::Namespace => "namespace",
-    }
+    kind.as_str()
 }
 
 pub fn deps_payload(graph: &CodeGraph, target_rel: &str) -> JsonVal {
@@ -2783,6 +2876,138 @@ pub fn dead_exports_payload_filtered(graph: &CodeGraph, filters: &QueryFilters) 
     JsonVal::Obj(m)
 }
 
+pub fn externals_payload(
+    graph: &CodeGraph,
+    file: Option<&str>,
+    package: Option<&str>,
+) -> JsonVal {
+    externals_payload_filtered(graph, file, package, &QueryFilters::default())
+}
+
+pub fn externals_payload_filtered(
+    graph: &CodeGraph,
+    file: Option<&str>,
+    package: Option<&str>,
+    filters: &QueryFilters,
+) -> JsonVal {
+    let mut pkg_to_files: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (file_path, pkgs) in &graph.externals {
+        if let Some(target_file) = file {
+            if file_path.as_str() != target_file {
+                continue;
+            }
+        }
+        if !filters.matches_graph_file(graph, file_path) {
+            continue;
+        }
+        for pkg in pkgs {
+            if let Some(want_pkg) = package {
+                if pkg.as_str() != want_pkg {
+                    continue;
+                }
+            }
+            pkg_to_files
+                .entry(pkg.as_str())
+                .or_default()
+                .insert(file_path.as_str());
+        }
+    }
+
+    let mut ranked: Vec<(&str, Vec<&str>)> = pkg_to_files
+        .into_iter()
+        .map(|(pkg, files)| (pkg, files.into_iter().collect()))
+        .collect();
+    ranked.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(b.0)));
+
+    let total_usages: usize = ranked.iter().map(|(_, files)| files.len()).sum();
+    let packages_arr: Vec<JsonVal> = ranked
+        .into_iter()
+        .skip(filters.offset)
+        .map(|(pkg, files)| {
+            let mut pm = BTreeMap::new();
+            pm.insert("package".to_string(), JsonVal::from(pkg));
+            pm.insert("count".to_string(), JsonVal::from(files.len()));
+            pm.insert(
+                "files".to_string(),
+                JsonVal::Arr(files.into_iter().map(JsonVal::from).collect()),
+            );
+            JsonVal::Obj(pm)
+        })
+        .collect();
+
+    let mut m = base_envelope("externals");
+    if let Some(target_file) = file {
+        m.insert("file".to_string(), JsonVal::from(target_file));
+        m.insert(
+            "found".to_string(),
+            JsonVal::from(graph.node(target_file).is_some()),
+        );
+    }
+    if let Some(want_pkg) = package {
+        m.insert("package".to_string(), JsonVal::from(want_pkg));
+    }
+    if let Some(ref pref) = filters.prefix {
+        m.insert("prefix".to_string(), JsonVal::from(pref.as_str()));
+    }
+    if filters.offset > 0 {
+        m.insert("offset".to_string(), JsonVal::from(filters.offset));
+    }
+    m.insert("packageCount".to_string(), JsonVal::from(packages_arr.len()));
+    m.insert("usageCount".to_string(), JsonVal::from(total_usages));
+    m.insert("packages".to_string(), JsonVal::Arr(packages_arr));
+    JsonVal::Obj(m)
+}
+
+pub fn unresolved_payload(graph: &CodeGraph, file: Option<&str>) -> JsonVal {
+    unresolved_payload_filtered(graph, file, &QueryFilters::default())
+}
+
+pub fn unresolved_payload_filtered(
+    graph: &CodeGraph,
+    file: Option<&str>,
+    filters: &QueryFilters,
+) -> JsonVal {
+    let items: Vec<JsonVal> = graph
+        .unresolved
+        .iter()
+        .filter(|u| {
+            if let Some(target_file) = file {
+                if u.file.as_str() != target_file {
+                    return false;
+                }
+            }
+            filters.matches_graph_file(graph, &u.file)
+        })
+        .skip(filters.offset)
+        .map(|u| {
+            let mut um = BTreeMap::new();
+            um.insert("file".to_string(), JsonVal::from(u.file.as_str()));
+            um.insert("line".to_string(), JsonVal::from(u.line));
+            um.insert("raw".to_string(), JsonVal::from(u.raw.as_str()));
+            um.insert("kind".to_string(), JsonVal::from(u.kind.as_str()));
+            JsonVal::Obj(um)
+        })
+        .collect();
+
+    let mut m = base_envelope("unresolved");
+    if let Some(target_file) = file {
+        m.insert("file".to_string(), JsonVal::from(target_file));
+        m.insert(
+            "found".to_string(),
+            JsonVal::from(graph.node(target_file).is_some()),
+        );
+    }
+    if let Some(ref pref) = filters.prefix {
+        m.insert("prefix".to_string(), JsonVal::from(pref.as_str()));
+    }
+    if filters.offset > 0 {
+        m.insert("offset".to_string(), JsonVal::from(filters.offset));
+    }
+    m.insert("count".to_string(), JsonVal::from(items.len()));
+    m.insert("unresolved".to_string(), JsonVal::Arr(items));
+    JsonVal::Obj(m)
+}
+
 pub fn stats_payload(graph: &CodeGraph) -> JsonVal {
     stats_payload_filtered(graph, &QueryFilters::default())
 }
@@ -3610,6 +3835,35 @@ fn execute_batch_line(
                     &filters,
                 ),
                 None,
+            )
+        }
+        "externals" => {
+            let file_rel = match obj.get("file").and_then(JsonVal::as_str) {
+                Some(raw_f) => {
+                    Some(resolve_path_within_root(resolved_root, raw_f).map_err(GraphError::from)?)
+                }
+                None => None,
+            };
+            let pkg = obj
+                .get("package")
+                .and_then(JsonVal::as_str)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            (
+                externals_payload_filtered(graph, file_rel.as_deref(), pkg, &filters),
+                item_top,
+            )
+        }
+        "unresolved" => {
+            let file_rel = match obj.get("file").and_then(JsonVal::as_str) {
+                Some(raw_f) => {
+                    Some(resolve_path_within_root(resolved_root, raw_f).map_err(GraphError::from)?)
+                }
+                None => None,
+            };
+            (
+                unresolved_payload_filtered(graph, file_rel.as_deref(), &filters),
+                item_top,
             )
         }
         other => {
@@ -4736,6 +4990,60 @@ fn format_human_summary(
                 lines.push(diagram.to_string());
             } else {
                 lines.push("export: empty diagram".to_string());
+            }
+        }
+        Subcommand::Externals { .. } => {
+            let pkg_count = payload
+                .get("packageCount")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            let usage_count = payload
+                .get("usageCount")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            lines.push(format!(
+                "externals: {pkg_count} packages ({usage_count} file imports)"
+            ));
+            if let Some(parr) = payload.get("packages").and_then(JsonVal::as_arr) {
+                for p in parr.iter().take(40) {
+                    let pkg = p.get("package").and_then(JsonVal::as_str).unwrap_or("?");
+                    let cnt = p.get("count").and_then(JsonVal::as_usize).unwrap_or(0);
+                    let files_preview: Vec<&str> = p
+                        .get("files")
+                        .and_then(JsonVal::as_arr)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(JsonVal::as_str)
+                                .take(5)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let suffix = if cnt > files_preview.len() {
+                        format!(", +{} more", cnt - files_preview.len())
+                    } else {
+                        String::new()
+                    };
+                    lines.push(format!(
+                        "  {pkg} ({cnt}): {}{suffix}",
+                        files_preview.join(", ")
+                    ));
+                }
+            }
+        }
+        Subcommand::Unresolved { .. } => {
+            let count = payload
+                .get("count")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            lines.push(format!("unresolved: {count} unresolved local imports"));
+            if let Some(uarr) = payload.get("unresolved").and_then(JsonVal::as_arr) {
+                for u in uarr.iter().take(40) {
+                    let file = u.get("file").and_then(JsonVal::as_str).unwrap_or("?");
+                    let line = u.get("line").and_then(JsonVal::as_usize).unwrap_or(0);
+                    let raw = u.get("raw").and_then(JsonVal::as_str).unwrap_or("?");
+                    let kind = u.get("kind").and_then(JsonVal::as_str).unwrap_or("?");
+                    lines.push(format!("  {file}:{line} {raw} ({kind})"));
+                }
             }
         }
     }

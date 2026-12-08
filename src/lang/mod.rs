@@ -24,7 +24,10 @@ use std::collections::BTreeMap;
 
 use crate::walk::{DiscoveredFile, Language};
 
-pub use resolve::{join_and_normalize_within_root, strip_jsonc, LocalResolver};
+pub use resolve::{
+    classify_unresolved_import, join_and_normalize_within_root, strip_jsonc, LocalResolver,
+    UnresolvedKind,
+};
 pub use strip::{
     build_line_starts, collect_identifier_references, is_plain_ident, is_string_tok, lex_tokens,
     line_for_offset, strip_comments_and_strings, CommentStyle, StringLit, StrippedSource, Token,
@@ -49,6 +52,21 @@ pub enum ImportKind {
     RelativeOrPath,
     /// Symbolic package/namespace import (used by JVM, C#, PHP `use`, Swift, Elixir).
     Namespace,
+}
+
+impl ImportKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ImportKind::JsModule => "js_module",
+            ImportKind::RustMod { .. } => "rust_mod",
+            ImportKind::RustUse => "rust_use",
+            ImportKind::PythonImport => "python_import",
+            ImportKind::PythonFrom { .. } => "python_from",
+            ImportKind::GoImport => "go_import",
+            ImportKind::RelativeOrPath => "relative_or_path",
+            ImportKind::Namespace => "namespace",
+        }
+    }
 }
 
 /// A single extracted import/dependency specifier inside a source file.

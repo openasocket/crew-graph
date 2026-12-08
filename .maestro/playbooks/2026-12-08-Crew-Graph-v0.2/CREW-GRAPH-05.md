@@ -14,7 +14,7 @@
 
 <!-- MAESTRO:MODEL tier="medium" effort="medium" reason="Recording external vs unresolved imports during graph assembly and surfacing two new read-only queries is straightforward plumbing." -->
 
-- [ ] Track external and unresolved imports in `src/graph.rs` and expose `externals` and `unresolved` commands in `src/query.rs`:
+- [x] Track external and unresolved imports in `src/graph.rs` and expose `externals` and `unresolved` commands in `src/query.rs`:
   - Add a deterministic classifier `pub fn classify_unresolved_import(language: Language, spec: &ImportSpec) -> UnresolvedKind` (`External { package: String }` vs. `UnresolvedLocal`) in `src/lang/resolve.rs`:
     - Relative paths (`./`, `../`, Rust `crate::`/`super::`/`self::`/`mod`, Python relative `level > 0`, C/C++ quoted `#include "..."`, local `@/` alias) that fail to resolve are classified as `UnresolvedLocal`.
     - Bare third-party/stdlib specifiers (`react`, `node:fs`, `serde::Serialize`, `net/http`, `requests`, etc.) are normalized to their top-level package name (`@scope/pkg` for scoped npm packages, crate root for Rust, top-level module for Python, Go module prefix) and classified as `External`.

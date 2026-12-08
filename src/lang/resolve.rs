@@ -2971,6 +2971,279 @@ fn read_go_module_name(resolved_root: &Path) -> Result<Option<String>, WalkError
     Ok(None)
 }
 
+/// Classification of an [`ImportSpec`] that did not resolve to a local project file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnresolvedKind {
+    /// Third-party package or standard library import normalized to its top-level package name.
+    External { package: String },
+    /// Local/relative/alias import that failed to resolve to any discovered project file.
+    UnresolvedLocal,
+}
+
+/// Deterministically classify an unresolved [`ImportSpec`] as either an external/stdlib package
+/// dependency (normalized to its top-level package name) or a broken/unresolved local import.
+pub fn classify_unresolved_import(language: Language, spec: &ImportSpec) -> UnresolvedKind {
+    let raw = spec.raw.trim();
+    match &spec.kind {
+        ImportKind::JsModule => {
+            if raw.is_empty()
+                || raw == "."
+                || raw == ".."
+                || raw.starts_with("./")
+                || raw.starts_with("../")
+                || raw.starts_with('/')
+                || raw.starts_with("@/")
+                || raw.starts_with("~/")
+                || raw.starts_with('#')
+            {
+                return UnresolvedKind::UnresolvedLocal;
+            }
+            let clean = raw.split(['?', '#']).next().unwrap_or("").trim();
+            if clean.is_empty() {
+                return UnresolvedKind::UnresolvedLocal;
+            }
+            if clean.starts_with("node:")
+                || clean.starts_with("bun:")
+                || clean.starts_with("deno:")
+            {
+                let pkg = clean.split('/').next().unwrap_or(clean);
+                return UnresolvedKind::External {
+                    package: pkg.to_string(),
+                };
+            }
+            if clean.starts_with('@') {
+                let mut parts = clean.split('/');
+                let scope = parts.next().unwrap_or("");
+                let name = parts.next().unwrap_or("");
+                if !scope.is_empty() && !name.is_empty() {
+                    return UnresolvedKind::External {
+                        package: format!("{scope}/{name}"),
+                    };
+                }
+                return UnresolvedKind::UnresolvedLocal;
+            }
+            let pkg = clean.split('/').next().unwrap_or(clean);
+            if pkg.is_empty() {
+                UnresolvedKind::UnresolvedLocal
+            } else {
+                UnresolvedKind::External {
+                    package: pkg.to_string(),
+                }
+            }
+        }
+        ImportKind::RustMod { .. } => UnresolvedKind::UnresolvedLocal,
+        ImportKind::RustUse => {
+            let cleaned = raw.trim_start_matches("::");
+            let root = cleaned.split("::").next().unwrap_or("");
+            if root.is_empty() || matches!(root, "crate" | "super" | "self") {
+                UnresolvedKind::UnresolvedLocal
+            } else {
+                UnresolvedKind::External {
+                    package: root.to_string(),
+                }
+            }
+        }
+        ImportKind::PythonFrom { level } => {
+            if *level > 0 {
+                UnresolvedKind::UnresolvedLocal
+            } else {
+                classify_python_external(raw)
+            }
+        }
+        ImportKind::PythonImport => classify_python_external(raw),
+        ImportKind::GoImport => {
+            if raw.is_empty()
+                || raw == "."
+                || raw == ".."
+                || raw.starts_with("./")
+                || raw.starts_with("../")
+                || raw.starts_with('/')
+            {
+                return UnresolvedKind::UnresolvedLocal;
+            }
+            UnresolvedKind::External {
+                package: normalize_go_external_package(raw),
+            }
+        }
+        ImportKind::RelativeOrPath => {
+            if matches!(language, Language::C | Language::Cpp | Language::ObjC) {
+                return UnresolvedKind::UnresolvedLocal;
+            }
+            if raw.is_empty()
+                || raw == "."
+                || raw == ".."
+                || raw.starts_with("./")
+                || raw.starts_with("../")
+                || raw.starts_with('/')
+            {
+                return UnresolvedKind::UnresolvedLocal;
+            }
+            match language {
+                Language::Dart => {
+                    if raw.starts_with("dart:") {
+                        UnresolvedKind::External {
+                            package: raw.to_string(),
+                        }
+                    } else if let Some(rest) = raw.strip_prefix("package:") {
+                        let pkg = rest.split('/').next().unwrap_or("");
+                        if pkg.is_empty() {
+                            UnresolvedKind::UnresolvedLocal
+                        } else {
+                            UnresolvedKind::External {
+                                package: pkg.to_string(),
+                            }
+                        }
+                    } else {
+                        UnresolvedKind::UnresolvedLocal
+                    }
+                }
+                Language::Zig => {
+                    if !raw.contains('/') && !raw.ends_with(".zig") {
+                        UnresolvedKind::External {
+                            package: raw.to_string(),
+                        }
+                    } else {
+                        UnresolvedKind::UnresolvedLocal
+                    }
+                }
+                Language::Ruby => {
+                    if raw.ends_with(".rb") {
+                        UnresolvedKind::UnresolvedLocal
+                    } else {
+                        let pkg = raw.split('/').next().unwrap_or("");
+                        if pkg.is_empty() {
+                            UnresolvedKind::UnresolvedLocal
+                        } else {
+                            UnresolvedKind::External {
+                                package: pkg.to_string(),
+                            }
+                        }
+                    }
+                }
+                Language::Lua => {
+                    if raw.ends_with(".lua") || raw.contains('/') {
+                        UnresolvedKind::UnresolvedLocal
+                    } else {
+                        let pkg = raw.split('.').next().unwrap_or("");
+                        if pkg.is_empty() {
+                            UnresolvedKind::UnresolvedLocal
+                        } else {
+                            UnresolvedKind::External {
+                                package: pkg.to_string(),
+                            }
+                        }
+                    }
+                }
+                Language::Terraform => {
+                    if raw.contains("://") || raw.starts_with("git::") || raw.contains('/') {
+                        UnresolvedKind::External {
+                            package: raw.to_string(),
+                        }
+                    } else {
+                        UnresolvedKind::UnresolvedLocal
+                    }
+                }
+                _ => UnresolvedKind::UnresolvedLocal,
+            }
+        }
+        ImportKind::Namespace => {
+            if raw.is_empty() {
+                return UnresolvedKind::UnresolvedLocal;
+            }
+            match language {
+                Language::Php => {
+                    let pkg = raw.trim_start_matches('\\').split('\\').next().unwrap_or("");
+                    if pkg.is_empty() {
+                        UnresolvedKind::UnresolvedLocal
+                    } else {
+                        UnresolvedKind::External {
+                            package: pkg.to_string(),
+                        }
+                    }
+                }
+                Language::Java | Language::Kotlin | Language::Scala => {
+                    let segs: Vec<&str> = raw.split('.').filter(|s| !s.is_empty()).collect();
+                    if segs.is_empty() {
+                        UnresolvedKind::UnresolvedLocal
+                    } else if segs.len() >= 2
+                        && matches!(
+                            segs[0],
+                            "com"
+                                | "org"
+                                | "io"
+                                | "net"
+                                | "dev"
+                                | "me"
+                                | "co"
+                                | "edu"
+                                | "gov"
+                                | "java"
+                                | "javax"
+                                | "jakarta"
+                                | "kotlin"
+                                | "scala"
+                        )
+                    {
+                        UnresolvedKind::External {
+                            package: format!("{}.{}", segs[0], segs[1]),
+                        }
+                    } else {
+                        UnresolvedKind::External {
+                            package: segs[0].to_string(),
+                        }
+                    }
+                }
+                _ => {
+                    let pkg = raw.split('.').next().unwrap_or("");
+                    if pkg.is_empty() {
+                        UnresolvedKind::UnresolvedLocal
+                    } else {
+                        UnresolvedKind::External {
+                            package: pkg.to_string(),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn classify_python_external(raw: &str) -> UnresolvedKind {
+    if raw.is_empty() || raw.starts_with('.') {
+        return UnresolvedKind::UnresolvedLocal;
+    }
+    let top = raw.split('.').next().unwrap_or("");
+    if top.is_empty() {
+        UnresolvedKind::UnresolvedLocal
+    } else {
+        UnresolvedKind::External {
+            package: top.to_string(),
+        }
+    }
+}
+
+fn normalize_go_external_package(raw: &str) -> String {
+    let segs: Vec<&str> = raw.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return raw.to_string();
+    }
+    if segs[0].contains('.') {
+        let take_n = if matches!(
+            segs[0],
+            "github.com" | "gitlab.com" | "bitbucket.org" | "codeberg.org" | "sr.ht"
+        ) || (segs[0] == "golang.org" && segs.get(1) == Some(&"x"))
+        {
+            segs.len().min(3)
+        } else {
+            segs.len().min(2)
+        };
+        segs[..take_n].join("/")
+    } else {
+        // Go stdlib packages (e.g. `fmt`, `net/http`, `encoding/json`) retain their canonical path.
+        segs.join("/")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
