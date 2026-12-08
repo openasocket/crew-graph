@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -217,6 +217,8 @@ pub struct EdgeRecord {
     pub to: String,
     pub relation: String,
     pub weight: usize,
+    pub symbols: Vec<String>,
+    pub lines: Vec<usize>,
 }
 
 /// Concrete location of a symbol definition inside a file.
@@ -249,6 +251,7 @@ pub struct CycleRecord {
 pub struct BlastHop {
     pub file: String,
     pub hop: usize,
+    pub via: String,
     pub language: String,
     pub instability: f64,
     pub is_test: bool,
@@ -262,6 +265,50 @@ pub struct BlastRadius {
     pub max_depth: usize,
     pub upstream: Vec<BlastHop>,
     pub downstream: Vec<BlastHop>,
+}
+
+/// Bounded N-hop deduplicated union upstream and downstream impact set across multiple target files.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultiBlastRadius {
+    pub targets: Vec<String>,
+    pub found_targets: Vec<String>,
+    pub missing_targets: Vec<String>,
+    pub found: bool,
+    pub max_depth: usize,
+    pub upstream: Vec<BlastHop>,
+    pub downstream: Vec<BlastHop>,
+}
+
+/// Single directed dependency step along a shortest-path chain (`from -> to`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathEdgeStep {
+    pub from: String,
+    pub to: String,
+    pub relation: String,
+    pub weight: usize,
+    pub symbols: Vec<String>,
+    pub lines: Vec<usize>,
+}
+
+/// A single simple shortest dependency path from `from` to `to`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependencyPath {
+    pub nodes: Vec<String>,
+    pub steps: Vec<PathEdgeStep>,
+}
+
+/// Result of a shortest-path query over outgoing dependency edges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathQueryResult {
+    pub from: String,
+    pub to: String,
+    pub from_found: bool,
+    pub to_found: bool,
+    pub found: bool,
+    pub hop_count: usize,
+    pub path: Vec<String>,
+    pub steps: Vec<PathEdgeStep>,
+    pub paths: Vec<DependencyPath>,
 }
 
 /// Aggregate graph and incremental-build statistics.
@@ -874,7 +921,14 @@ impl CodeGraph {
         cache_hits: usize,
         rescanned: usize,
     ) -> Self {
-        let mut edge_weights: BTreeMap<(String, String), usize> = BTreeMap::new();
+        #[derive(Default)]
+        struct EdgeAccum {
+            weight: usize,
+            symbols: BTreeSet<String>,
+            lines: BTreeSet<usize>,
+        }
+
+        let mut edge_accums: BTreeMap<(String, String), EdgeAccum> = BTreeMap::new();
         let mut outgoing: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut incoming: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
@@ -891,9 +945,18 @@ impl CodeGraph {
                 let resolved_targets =
                     resolver.resolve_import(&file.rel_path, file.language, spec);
                 for target in resolved_targets {
-                    *edge_weights
+                    let accum = edge_accums
                         .entry((file.rel_path.clone(), target.clone()))
-                        .or_insert(0) += 1;
+                        .or_default();
+                    accum.weight += 1;
+                    for sym in &spec.symbols {
+                        if !sym.is_empty() {
+                            accum.symbols.insert(sym.clone());
+                        }
+                    }
+                    if spec.line > 0 {
+                        accum.lines.insert(spec.line);
+                    }
                     if file.rel_path != target {
                         outgoing
                             .entry(file.rel_path.clone())
@@ -908,13 +971,15 @@ impl CodeGraph {
             }
         }
 
-        let mut edges = Vec::with_capacity(edge_weights.len());
-        for ((from, to), weight) in edge_weights {
+        let mut edges = Vec::with_capacity(edge_accums.len());
+        for ((from, to), accum) in edge_accums {
             edges.push(EdgeRecord {
                 from,
                 to,
                 relation: "imports".to_string(),
-                weight,
+                weight: accum.weight,
+                symbols: accum.symbols.into_iter().collect(),
+                lines: accum.lines.into_iter().collect(),
             });
         }
 
@@ -1059,6 +1124,281 @@ impl CodeGraph {
     /// Bounded N-hop upstream (`rdeps` callers/importers) and downstream (`deps` callees) blast radius.
     pub fn blast_radius(&self, target_rel: &str, max_depth: usize) -> BlastRadius {
         let found = self.node(target_rel).is_some();
+        let (node_map, out_adj, in_adj) = self.build_adjacency_maps();
+
+        let upstream = bfs_hops(target_rel, max_depth, &in_adj, &node_map);
+        let downstream = bfs_hops(target_rel, max_depth, &out_adj, &node_map);
+
+        BlastRadius {
+            target: target_rel.to_string(),
+            found,
+            max_depth,
+            upstream,
+            downstream,
+        }
+    }
+
+    /// Bounded N-hop deduplicated union of upstream and downstream hops across `targets`,
+    /// preserving minimum hop distance and lexical tie-breaking on `via`.
+    pub fn multi_blast_radius(&self, targets: &[String], max_depth: usize) -> MultiBlastRadius {
+        let mut unique_targets: Vec<String> = Vec::with_capacity(targets.len());
+        let mut seen_targets: BTreeSet<&str> = BTreeSet::new();
+        for t in targets {
+            if seen_targets.insert(t.as_str()) {
+                unique_targets.push(t.clone());
+            }
+        }
+
+        let mut found_targets = Vec::new();
+        let mut missing_targets = Vec::new();
+        for t in &unique_targets {
+            if self.node(t).is_some() {
+                found_targets.push(t.clone());
+            } else {
+                missing_targets.push(t.clone());
+            }
+        }
+        let found = !found_targets.is_empty();
+
+        let (node_map, out_adj, in_adj) = self.build_adjacency_maps();
+        let seed_refs: Vec<&str> = unique_targets.iter().map(String::as_str).collect();
+        let upstream = bfs_hops_multi(&seed_refs, max_depth, &in_adj, &node_map);
+        let downstream = bfs_hops_multi(&seed_refs, max_depth, &out_adj, &node_map);
+
+        MultiBlastRadius {
+            targets: unique_targets,
+            found_targets,
+            missing_targets,
+            found,
+            max_depth,
+            upstream,
+            downstream,
+        }
+    }
+
+    /// Find up to `max_paths` simple shortest dependency paths from `from` to `to` using BFS over
+    /// outgoing dependency edges (`from -> ... -> to`), ordered deterministically in lexical order.
+    pub fn shortest_path(&self, from: &str, to: &str, max_paths: usize) -> PathQueryResult {
+        const MAX_ENUMERATED_PATHS: usize = 128;
+        let limit = max_paths.clamp(1, MAX_ENUMERATED_PATHS);
+        let from_found = self.node(from).is_some();
+        let to_found = self.node(to).is_some();
+
+        if from == to {
+            let exists = from_found
+                || self
+                    .edges
+                    .iter()
+                    .any(|e| e.from == from || e.to == from);
+            if exists {
+                let single = vec![from.to_string()];
+                return PathQueryResult {
+                    from: from.to_string(),
+                    to: to.to_string(),
+                    from_found,
+                    to_found,
+                    found: true,
+                    hop_count: 0,
+                    path: single.clone(),
+                    steps: Vec::new(),
+                    paths: vec![DependencyPath {
+                        nodes: single,
+                        steps: Vec::new(),
+                    }],
+                };
+            }
+            return PathQueryResult {
+                from: from.to_string(),
+                to: to.to_string(),
+                from_found,
+                to_found,
+                found: false,
+                hop_count: 0,
+                path: Vec::new(),
+                steps: Vec::new(),
+                paths: Vec::new(),
+            };
+        }
+
+        let mut out_adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        let mut edge_map: BTreeMap<(&str, &str), &EdgeRecord> = BTreeMap::new();
+        for edge in &self.edges {
+            if edge.from == edge.to {
+                continue;
+            }
+            out_adj
+                .entry(edge.from.as_str())
+                .or_default()
+                .push(edge.to.as_str());
+            edge_map
+                .entry((edge.from.as_str(), edge.to.as_str()))
+                .or_insert(edge);
+        }
+        for neighbors in out_adj.values_mut() {
+            neighbors.sort();
+            neighbors.dedup();
+        }
+
+        // Level-by-level BFS up to the depth where `to` is first discovered.
+        let mut dist: BTreeMap<&str, usize> = BTreeMap::new();
+        dist.insert(from, 0);
+        let mut levels: Vec<Vec<&str>> = vec![vec![from]];
+        let mut target_dist: Option<usize> = None;
+
+        while target_dist.is_none() {
+            let cur_depth = levels.len() - 1;
+            let frontier = &levels[cur_depth];
+            if frontier.is_empty() {
+                break;
+            }
+            let mut next_set: BTreeSet<&str> = BTreeSet::new();
+            for &u in frontier {
+                let Some(neighbors) = out_adj.get(u) else {
+                    continue;
+                };
+                for &v in neighbors {
+                    if !dist.contains_key(v) {
+                        next_set.insert(v);
+                    }
+                }
+            }
+            if next_set.is_empty() {
+                break;
+            }
+            let next_depth = cur_depth + 1;
+            for &v in &next_set {
+                dist.insert(v, next_depth);
+            }
+            if next_set.contains(to) {
+                target_dist = Some(next_depth);
+            }
+            levels.push(next_set.into_iter().collect());
+        }
+
+        let Some(hop_count) = target_dist else {
+            return PathQueryResult {
+                from: from.to_string(),
+                to: to.to_string(),
+                from_found,
+                to_found,
+                found: false,
+                hop_count: 0,
+                path: Vec::new(),
+                steps: Vec::new(),
+                paths: Vec::new(),
+            };
+        };
+
+        // Prune shortest-path DAG backward from `to` so every remaining branch reaches `to` in `hop_count` steps.
+        let mut can_reach_to: BTreeSet<&str> = BTreeSet::new();
+        can_reach_to.insert(to);
+        let mut dag_next: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+
+        for depth in (0..hop_count).rev() {
+            for &u in &levels[depth] {
+                let Some(neighbors) = out_adj.get(u) else {
+                    continue;
+                };
+                let mut valid_children = Vec::new();
+                for &v in neighbors {
+                    if dist.get(v) == Some(&(depth + 1)) && can_reach_to.contains(v) {
+                        valid_children.push(v);
+                    }
+                }
+                if !valid_children.is_empty() {
+                    can_reach_to.insert(u);
+                    dag_next.insert(u, valid_children);
+                }
+            }
+        }
+
+        struct DagFrame<'a> {
+            node: &'a str,
+            valid_next: Vec<&'a str>,
+            idx: usize,
+        }
+
+        let make_step = |u: &str, v: &str| -> PathEdgeStep {
+            match edge_map.get(&(u, v)) {
+                Some(edge) => PathEdgeStep {
+                    from: u.to_string(),
+                    to: v.to_string(),
+                    relation: edge.relation.clone(),
+                    weight: edge.weight,
+                    symbols: edge.symbols.clone(),
+                    lines: edge.lines.clone(),
+                },
+                None => PathEdgeStep {
+                    from: u.to_string(),
+                    to: v.to_string(),
+                    relation: "imports".to_string(),
+                    weight: 1,
+                    symbols: Vec::new(),
+                    lines: Vec::new(),
+                },
+            }
+        };
+
+        let mut stack = vec![DagFrame {
+            node: from,
+            valid_next: dag_next.get(from).cloned().unwrap_or_default(),
+            idx: 0,
+        }];
+        let mut paths: Vec<DependencyPath> = Vec::new();
+
+        while let Some(top) = stack.last_mut() {
+            if top.node == to {
+                let nodes: Vec<String> = stack.iter().map(|f| f.node.to_string()).collect();
+                let mut steps = Vec::with_capacity(nodes.len().saturating_sub(1));
+                for pair in stack.windows(2) {
+                    steps.push(make_step(pair[0].node, pair[1].node));
+                }
+                paths.push(DependencyPath { nodes, steps });
+                if paths.len() >= limit {
+                    break;
+                }
+                stack.pop();
+                continue;
+            }
+            if top.idx < top.valid_next.len() {
+                let next_node = top.valid_next[top.idx];
+                top.idx += 1;
+                let next_choices = dag_next.get(next_node).cloned().unwrap_or_default();
+                stack.push(DagFrame {
+                    node: next_node,
+                    valid_next: next_choices,
+                    idx: 0,
+                });
+            } else {
+                stack.pop();
+            }
+        }
+
+        let (primary_path, primary_steps) = match paths.first() {
+            Some(first) => (first.nodes.clone(), first.steps.clone()),
+            None => (Vec::new(), Vec::new()),
+        };
+
+        PathQueryResult {
+            from: from.to_string(),
+            to: to.to_string(),
+            from_found,
+            to_found,
+            found: !primary_path.is_empty(),
+            hop_count,
+            path: primary_path,
+            steps: primary_steps,
+            paths,
+        }
+    }
+
+    fn build_adjacency_maps(
+        &self,
+    ) -> (
+        BTreeMap<&str, &NodeRecord>,
+        BTreeMap<&str, Vec<&str>>,
+        BTreeMap<&str, Vec<&str>>,
+    ) {
         let node_map: BTreeMap<&str, &NodeRecord> =
             self.nodes.iter().map(|n| (n.file.as_str(), n)).collect();
 
@@ -1085,17 +1425,7 @@ impl CodeGraph {
             list.sort();
             list.dedup();
         }
-
-        let upstream = bfs_hops(target_rel, max_depth, &in_adj, &node_map);
-        let downstream = bfs_hops(target_rel, max_depth, &out_adj, &node_map);
-
-        BlastRadius {
-            target: target_rel.to_string(),
-            found,
-            max_depth,
-            upstream,
-            downstream,
-        }
+        (node_map, out_adj, in_adj)
     }
 
     /// Serialize [`CodeGraph`] to a deterministic [`JsonVal`] object for `.crew/graph.json`.
@@ -1132,6 +1462,19 @@ impl CodeGraph {
                 m.insert("to".to_string(), JsonVal::from(e.to.as_str()));
                 m.insert("relation".to_string(), JsonVal::from(e.relation.as_str()));
                 m.insert("weight".to_string(), JsonVal::from(e.weight));
+                m.insert(
+                    "symbols".to_string(),
+                    JsonVal::Arr(
+                        e.symbols
+                            .iter()
+                            .map(|s| JsonVal::from(s.as_str()))
+                            .collect(),
+                    ),
+                );
+                m.insert(
+                    "lines".to_string(),
+                    JsonVal::Arr(e.lines.iter().map(|&l| JsonVal::from(l)).collect()),
+                );
                 JsonVal::Obj(m)
             })
             .collect();
@@ -1332,6 +1675,33 @@ impl CodeGraph {
                 .or_else(|| eobj.get("target"))
                 .and_then(JsonVal::as_str)
                 .ok_or_else(|| GraphError::InvalidSchema("edge missing to".into()))?;
+            let mut edge_symbols: Vec<String> = eobj
+                .get("symbols")
+                .and_then(JsonVal::as_arr)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(JsonVal::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            edge_symbols.sort();
+            edge_symbols.dedup();
+
+            let mut edge_lines: Vec<usize> = eobj
+                .get("lines")
+                .and_then(JsonVal::as_arr)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(JsonVal::as_usize)
+                        .filter(|&l| l > 0)
+                        .collect()
+                })
+                .unwrap_or_default();
+            edge_lines.sort();
+            edge_lines.dedup();
+
             edges.push(EdgeRecord {
                 from: normalize_rel_path(raw_from)?,
                 to: normalize_rel_path(raw_to)?,
@@ -1341,6 +1711,8 @@ impl CodeGraph {
                     .unwrap_or("imports")
                     .to_string(),
                 weight: eobj.get("weight").and_then(JsonVal::as_usize).unwrap_or(1),
+                symbols: edge_symbols,
+                lines: edge_lines,
             });
         }
         edges.sort_by(|a, b| a.from.cmp(&b.from).then_with(|| a.to.cmp(&b.to)));
@@ -1494,39 +1866,68 @@ fn bfs_hops<'a>(
     adj: &BTreeMap<&'a str, Vec<&'a str>>,
     node_map: &BTreeMap<&'a str, &'a NodeRecord>,
 ) -> Vec<BlastHop> {
-    if max_depth == 0 {
+    bfs_hops_multi(&[start], max_depth, adj, node_map)
+}
+
+fn bfs_hops_multi<'a>(
+    starts: &[&'a str],
+    max_depth: usize,
+    adj: &BTreeMap<&'a str, Vec<&'a str>>,
+    node_map: &BTreeMap<&'a str, &'a NodeRecord>,
+) -> Vec<BlastHop> {
+    if max_depth == 0 || starts.is_empty() {
         return Vec::new();
     }
-    let mut visited: BTreeSet<&str> = BTreeSet::new();
-    visited.insert(start);
-    let mut queue: VecDeque<(&str, usize)> = VecDeque::new();
-    queue.push_back((start, 0));
+
+    let mut visited: BTreeSet<&'a str> = BTreeSet::new();
+    let mut frontier: Vec<&'a str> = Vec::with_capacity(starts.len());
+    for &s in starts {
+        if visited.insert(s) {
+            frontier.push(s);
+        }
+    }
+    frontier.sort();
 
     let mut hops = Vec::new();
-    while let Some((cur, depth)) = queue.pop_front() {
-        if depth >= max_depth {
-            continue;
+    for depth in 0..max_depth {
+        if frontier.is_empty() {
+            break;
         }
-        let Some(neighbors) = adj.get(cur) else {
-            continue;
-        };
-        for &next in neighbors {
-            if visited.insert(next) {
-                let next_hop = depth + 1;
-                let (lang, instab, is_test) = match node_map.get(next) {
-                    Some(n) => (n.language.as_str().to_string(), n.instability, n.is_test),
-                    None => ("unknown".to_string(), 0.0, is_test_path(next)),
-                };
-                hops.push(BlastHop {
-                    file: next.to_string(),
-                    hop: next_hop,
-                    language: lang,
-                    instability: instab,
-                    is_test,
-                });
-                queue.push_back((next, next_hop));
+        // `frontier` is sorted lexically, so `.or_insert(cur)` deterministically breaks ties
+        // among minimum-hop parents by picking the lexicographically smallest `via`.
+        let mut next_discovered: BTreeMap<&'a str, &'a str> = BTreeMap::new();
+        for &cur in &frontier {
+            let Some(neighbors) = adj.get(cur) else {
+                continue;
+            };
+            for &next in neighbors {
+                if !visited.contains(next) {
+                    next_discovered.entry(next).or_insert(cur);
+                }
             }
         }
+        if next_discovered.is_empty() {
+            break;
+        }
+        let next_hop = depth + 1;
+        let mut next_frontier = Vec::with_capacity(next_discovered.len());
+        for (&next, &via) in &next_discovered {
+            visited.insert(next);
+            let (lang, instab, is_test) = match node_map.get(next) {
+                Some(n) => (n.language.as_str().to_string(), n.instability, n.is_test),
+                None => ("unknown".to_string(), 0.0, is_test_path(next)),
+            };
+            hops.push(BlastHop {
+                file: next.to_string(),
+                hop: next_hop,
+                via: via.to_string(),
+                language: lang,
+                instability: instab,
+                is_test,
+            });
+            next_frontier.push(next);
+        }
+        frontier = next_frontier;
     }
 
     hops.sort_by(|a, b| a.hop.cmp(&b.hop).then_with(|| a.file.cmp(&b.file)));
@@ -1922,6 +2323,8 @@ mod tests {
                 to: (*to).to_string(),
                 relation: "imports".to_string(),
                 weight: 1,
+                symbols: Vec::new(),
+                lines: Vec::new(),
             })
             .collect();
 
@@ -2081,5 +2484,155 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn edge_symbols_lines_multi_blast_via_tiebreak_and_shortest_path() {
+        let tmp = make_unique_temp_dir("phase2-graph");
+        let src_dir = tmp.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        // Two target seeds `a.ts` and `z.ts`:
+        // - `a.ts` imports `{ runP, zetaSym }` (line 1) and `{ alphaSym, runP }` (line 3) from `p.ts`
+        //   AND imports `{ runC }` (line 4) from `c.ts`
+        // - `z.ts` imports `{ runB }` (line 2) from `b.ts`
+        // - `p.ts` and `b.ts` and `c.ts` all import `shared.ts`
+        //   - For `multi_blast_radius(["src/a.ts", "src/z.ts"], 2)`:
+        //     `shared.ts` is reachable at hop=2 from both `src/b.ts` and `src/p.ts` (and `src/c.ts`);
+        //     lexical tie-breaking on `via` must pick `"src/b.ts"`.
+        //   - For `shortest_path("src/a.ts", "src/shared.ts", 2)`:
+        //     two 2-hop paths exist (`a -> c -> shared` and `a -> p -> shared`), ordered lexically!
+        //   - Add cycle `shared.ts -> a.ts` to verify cycle termination.
+        fs::write(
+            src_dir.join("a.ts"),
+            "import { runP, zetaSym } from './p';\n// comment line 2\nimport { alphaSym, runP as aliasP } from './p';\nimport { runC } from './c';\nexport function runA() { return runP() + runC(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("z.ts"),
+            "// header\nimport { runB } from './b';\nexport function runZ() { return runB(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("b.ts"),
+            "import { leafShared } from './shared';\nexport function runB() { return leafShared; }\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("c.ts"),
+            "import { leafShared } from './shared';\nexport function runC() { return leafShared; }\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("p.ts"),
+            "import { leafShared } from './shared';\nexport const zetaSym = 1;\nexport const alphaSym = 2;\nexport function runP() { return leafShared; }\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("shared.ts"),
+            "import { runA } from './a';\nexport const leafShared = 7;\nexport function cycleBack() { return runA(); }\n",
+        )
+        .unwrap();
+        fs::write(src_dir.join("island.ts"), "export const lonely = true;\n").unwrap();
+
+        let g = build_and_persist(&tmp, BuildOptions::default()).expect("build graph");
+
+        // 1. EdgeRecord symbols & lines (sorted, deduplicated) + JSON round-trip
+        let ap_edge = g
+            .edges
+            .iter()
+            .find(|e| e.from == "src/a.ts" && e.to == "src/p.ts")
+            .expect("edge src/a.ts -> src/p.ts");
+        assert_eq!(ap_edge.weight, 2);
+        assert_eq!(ap_edge.symbols, vec!["alphaSym", "runP", "zetaSym"]);
+        assert_eq!(ap_edge.lines, vec![1, 3]);
+
+        let roundtrip = CodeGraph::from_json_val(&g.to_json_val()).expect("roundtrip graph json");
+        let rt_edge = roundtrip
+            .edges
+            .iter()
+            .find(|e| e.from == "src/a.ts" && e.to == "src/p.ts")
+            .expect("roundtrip edge");
+        assert_eq!(rt_edge.symbols, vec!["alphaSym", "runP", "zetaSym"]);
+        assert_eq!(rt_edge.lines, vec![1, 3]);
+
+        // Legacy v1 edge without `symbols` or `lines` defaults to empty vectors
+        let legacy_val = parse_json(
+            r#"{"schema":"crew.code-graph.v1","nodes":[],"edges":[{"from":"src/a.ts","to":"src/p.ts","relation":"imports","weight":1}]}"#,
+        )
+        .unwrap();
+        let legacy_g = CodeGraph::from_json_val(&legacy_val).expect("parse legacy v1");
+        assert!(legacy_g.edges[0].symbols.is_empty());
+        assert!(legacy_g.edges[0].lines.is_empty());
+
+        // 2. Single-target & multi-target blast radius with `via` lexical tie-breaking
+        let single_br = g.blast_radius("src/a.ts", 2);
+        let shared_single = single_br
+            .downstream
+            .iter()
+            .find(|h| h.file == "src/shared.ts")
+            .expect("shared in single downstream");
+        assert_eq!(shared_single.hop, 2);
+        assert_eq!(shared_single.via, "src/c.ts");
+
+        let multi_br = g.multi_blast_radius(
+            &["src/z.ts".to_string(), "src/a.ts".to_string()],
+            2,
+        );
+        assert!(multi_br.found);
+        assert_eq!(multi_br.found_targets.len(), 2);
+        assert!(multi_br.missing_targets.is_empty());
+        let shared_multi = multi_br
+            .downstream
+            .iter()
+            .find(|h| h.file == "src/shared.ts")
+            .expect("shared in multi downstream");
+        assert_eq!(shared_multi.hop, 2);
+        assert_eq!(
+            shared_multi.via, "src/b.ts",
+            "lexical tie-break across equal-depth parents must pick src/b.ts"
+        );
+
+        // 3. Shortest path (direct, multi-path diamond, cyclic termination, disconnected)
+        let sp_direct = g.shortest_path("src/a.ts", "src/p.ts", 1);
+        assert!(sp_direct.found);
+        assert_eq!(sp_direct.hop_count, 1);
+        assert_eq!(sp_direct.path, vec!["src/a.ts", "src/p.ts"]);
+        assert_eq!(sp_direct.steps.len(), 1);
+        assert_eq!(
+            sp_direct.steps[0].symbols,
+            vec!["alphaSym", "runP", "zetaSym"]
+        );
+        assert_eq!(sp_direct.steps[0].lines, vec![1, 3]);
+
+        let sp_multi = g.shortest_path("src/a.ts", "src/shared.ts", 5);
+        assert!(sp_multi.found);
+        assert_eq!(sp_multi.hop_count, 2);
+        assert_eq!(
+            sp_multi.path,
+            vec!["src/a.ts", "src/c.ts", "src/shared.ts"]
+        );
+        assert_eq!(sp_multi.paths.len(), 2);
+        assert_eq!(
+            sp_multi.paths[0].nodes,
+            vec!["src/a.ts", "src/c.ts", "src/shared.ts"]
+        );
+        assert_eq!(
+            sp_multi.paths[1].nodes,
+            vec!["src/a.ts", "src/p.ts", "src/shared.ts"]
+        );
+
+        let sp_disconnected = g.shortest_path("src/a.ts", "src/island.ts", 2);
+        assert!(!sp_disconnected.found);
+        assert_eq!(sp_disconnected.hop_count, 0);
+        assert!(sp_disconnected.path.is_empty());
+        assert!(sp_disconnected.steps.is_empty());
+
+        let sp_same = g.shortest_path("src/a.ts", "src/a.ts", 1);
+        assert!(sp_same.found);
+        assert_eq!(sp_same.hop_count, 0);
+        assert_eq!(sp_same.path, vec!["src/a.ts"]);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
