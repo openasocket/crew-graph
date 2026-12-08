@@ -31,6 +31,15 @@ pub const DEFAULT_BLAST_DEPTH: usize = 3;
 /// Maximum allowed N-hop traversal depth for `blast-radius`.
 pub const MAX_BLAST_DEPTH: usize = 64;
 
+/// Default directory prefix depth for `modules` rollups.
+pub const DEFAULT_MODULE_LEVEL: usize = 2;
+
+/// Minimum allowed directory prefix depth for `modules` rollups.
+pub const MIN_MODULE_LEVEL: usize = 1;
+
+/// Maximum allowed directory prefix depth for `modules` rollups.
+pub const MAX_MODULE_LEVEL: usize = 8;
+
 /// Parsed CLI command variants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Subcommand {
@@ -43,6 +52,9 @@ pub enum Subcommand {
     Cycles,
     Symbol { name: String },
     Symbols,
+    Modules,
+    Orphans,
+    DeadExports,
     Stats,
 }
 
@@ -58,6 +70,9 @@ impl Subcommand {
             Subcommand::Cycles => "cycles",
             Subcommand::Symbol { .. } => "symbol",
             Subcommand::Symbols => "symbols",
+            Subcommand::Modules => "modules",
+            Subcommand::Orphans => "orphans",
+            Subcommand::DeadExports => "dead-exports",
             Subcommand::Stats => "stats",
         }
     }
@@ -174,6 +189,7 @@ pub struct CliRequest {
     pub root: PathBuf,
     pub top: Option<usize>,
     pub depth: usize,
+    pub level: usize,
     pub direction: BlastDirection,
     pub lang: Option<Language>,
     pub prefix: Option<String>,
@@ -266,10 +282,14 @@ pub fn help_text() -> &'static str {
         "  cycles                       Detect circular dependencies (Tarjan SCC + self-loops)\n",
         "  symbol <name>                Locate definitions, exports, and references for <name>\n",
         "  symbols                      List/search symbols by prefix, file, kind, or export status\n",
+        "  modules                      Aggregate directory/module coupling, edges, and module cycles\n",
+        "  orphans                      Partition zero-fan-in non-test files into entrypoints and orphans\n",
+        "  dead-exports                 Find exported symbols with zero confirmed or cross-file references\n",
         "  stats                        Summarize nodes, edges, languages, cycles, and hotspots\n\n",
         "OPTIONS:\n",
         "  --root <dir>                 Project root directory (default: .)\n",
         "  --depth <n>                  Max hop depth for blast-radius (default: 3)\n",
+        "  --level <n>                  Directory prefix depth 1..=8 for modules (default: 2)\n",
         "  --direction <dir>            blast-radius direction: upstream, downstream, or both\n",
         "  --lang <id>                  Filter results to a single language id (e.g. rust, typescript)\n",
         "  --prefix <dir|str>           Filter by relative directory prefix (or symbol prefix for symbols)\n",
@@ -401,13 +421,14 @@ where
 
     if raw_args.is_empty() {
         return Err(CliError::Usage(
-            "missing command (expected: build, deps, rdeps, blast-radius, path, outline, cycles, symbol, symbols, stats; pass --help for usage)".into(),
+            "missing command (expected: build, deps, rdeps, blast-radius, path, outline, cycles, symbol, symbols, modules, orphans, dead-exports, stats; pass --help for usage)".into(),
         ));
     }
 
     let mut root = PathBuf::from(".");
     let mut top: Option<usize> = None;
     let mut depth: Option<usize> = None;
+    let mut level: Option<usize> = None;
     let mut direction: Option<BlastDirection> = None;
     let mut lang: Option<Language> = None;
     let mut raw_prefix: Option<String> = None;
@@ -639,6 +660,20 @@ where
             idx += 1;
             continue;
         }
+        if let Some(val) = arg.strip_prefix("--level=") {
+            level = Some(parse_usize_flag("--level", val)?);
+            idx += 1;
+            continue;
+        }
+        if arg == "--level" {
+            idx += 1;
+            let val = raw_args
+                .get(idx)
+                .ok_or_else(|| CliError::Usage("--level requires an integer 1..=8".into()))?;
+            level = Some(parse_usize_flag("--level", val)?);
+            idx += 1;
+            continue;
+        }
         if let Some(val) = arg.strip_prefix("--out=") {
             if val.trim().is_empty() {
                 return Err(CliError::Usage("--out requires a file path".into()));
@@ -739,13 +774,25 @@ where
             expect_arg_count("symbols", &positionals, 1)?;
             Subcommand::Symbols
         }
+        "modules" => {
+            expect_arg_count("modules", &positionals, 1)?;
+            Subcommand::Modules
+        }
+        "orphans" => {
+            expect_arg_count("orphans", &positionals, 1)?;
+            Subcommand::Orphans
+        }
+        "dead-exports" => {
+            expect_arg_count("dead-exports", &positionals, 1)?;
+            Subcommand::DeadExports
+        }
         "stats" => {
             expect_arg_count("stats", &positionals, 1)?;
             Subcommand::Stats
         }
         other => {
             return Err(CliError::Usage(format!(
-                "unknown subcommand '{other}' (expected: build, deps, rdeps, blast-radius, path, outline, cycles, symbol, symbols, stats)"
+                "unknown subcommand '{other}' (expected: build, deps, rdeps, blast-radius, path, outline, cycles, symbol, symbols, modules, orphans, dead-exports, stats)"
             )));
         }
     };
@@ -767,6 +814,11 @@ where
     if depth.is_some() && !matches!(command, Subcommand::BlastRadius { .. }) {
         return Err(CliError::Usage(
             "--depth is only supported with the 'blast-radius' subcommand".into(),
+        ));
+    }
+    if level.is_some() && !matches!(command, Subcommand::Modules) {
+        return Err(CliError::Usage(
+            "--level is only supported with the 'modules' subcommand".into(),
         ));
     }
     if direction.is_some() && !matches!(command, Subcommand::BlastRadius { .. }) {
@@ -793,12 +845,16 @@ where
     }
 
     let clamped_depth = depth.unwrap_or(DEFAULT_BLAST_DEPTH).min(MAX_BLAST_DEPTH);
+    let clamped_level = level
+        .unwrap_or(DEFAULT_MODULE_LEVEL)
+        .clamp(MIN_MODULE_LEVEL, MAX_MODULE_LEVEL);
 
     Ok(CliAction::Run(CliRequest {
         command,
         root,
         top,
         depth: clamped_depth,
+        level: clamped_level,
         direction: direction.unwrap_or(BlastDirection::Both),
         lang,
         prefix,
@@ -1150,6 +1206,39 @@ pub fn execute_request_with_stdin<R: Read>(
                 target_file.as_deref(),
                 &sym_filters,
             );
+            (g, stale, p)
+        }
+        Subcommand::Modules => {
+            let (g, stale) = load_or_refresh_with_options(
+                &resolved_root,
+                req.refresh,
+                req.force,
+                req.owner.clone(),
+                query_read_only,
+            )?;
+            let p = modules_payload_filtered(&g, req.level, &filters);
+            (g, stale, p)
+        }
+        Subcommand::Orphans => {
+            let (g, stale) = load_or_refresh_with_options(
+                &resolved_root,
+                req.refresh,
+                req.force,
+                req.owner.clone(),
+                query_read_only,
+            )?;
+            let p = orphans_payload_filtered(&g, &filters);
+            (g, stale, p)
+        }
+        Subcommand::DeadExports => {
+            let (g, stale) = load_or_refresh_with_options(
+                &resolved_root,
+                req.refresh,
+                req.force,
+                req.owner.clone(),
+                query_read_only,
+            )?;
+            let p = dead_exports_payload_filtered(&g, &filters);
             (g, stale, p)
         }
         Subcommand::Stats => {
@@ -2168,6 +2257,221 @@ pub fn symbols_payload_filtered(
     JsonVal::Obj(m)
 }
 
+pub fn modules_payload(graph: &CodeGraph, level: usize) -> JsonVal {
+    modules_payload_filtered(graph, level, &QueryFilters::default())
+}
+
+pub fn modules_payload_filtered(
+    graph: &CodeGraph,
+    level: usize,
+    filters: &QueryFilters,
+) -> JsonVal {
+    let rollup = graph.module_rollup(level);
+
+    let matches_module = |mod_name: &str, langs: &[String]| -> bool {
+        if let Some(want_lang) = filters.lang {
+            if !langs.iter().any(|l| l == want_lang.as_str()) {
+                return false;
+            }
+        }
+        if let Some(ref pref) = filters.prefix {
+            let matches_pref = mod_name == pref.as_str()
+                || (mod_name.len() > pref.len()
+                    && mod_name.starts_with(pref.as_str())
+                    && mod_name.as_bytes()[pref.len()] == b'/')
+                || (pref.len() > mod_name.len()
+                    && pref.starts_with(mod_name)
+                    && pref.as_bytes()[mod_name.len()] == b'/');
+            if !matches_pref {
+                return false;
+            }
+        }
+        true
+    };
+
+    let retained_modules: Vec<_> = rollup
+        .modules
+        .iter()
+        .filter(|m| matches_module(&m.module, &m.languages))
+        .collect();
+    let retained_set: BTreeSet<&str> = retained_modules.iter().map(|m| m.module.as_str()).collect();
+    let has_mod_filter = filters.lang.is_some() || filters.prefix.is_some();
+
+    let modules_arr: Vec<JsonVal> = retained_modules
+        .into_iter()
+        .skip(filters.offset)
+        .map(|mr| {
+            let mut mm = BTreeMap::new();
+            mm.insert("module".to_string(), JsonVal::from(mr.module.as_str()));
+            mm.insert("fileCount".to_string(), JsonVal::from(mr.file_count));
+            mm.insert(
+                "languages".to_string(),
+                JsonVal::Arr(
+                    mr.languages
+                        .iter()
+                        .map(|l| JsonVal::from(l.as_str()))
+                        .collect(),
+                ),
+            );
+            mm.insert(
+                "internalEdges".to_string(),
+                JsonVal::from(mr.internal_edges),
+            );
+            mm.insert("fanIn".to_string(), JsonVal::from(mr.fan_in));
+            mm.insert("fanOut".to_string(), JsonVal::from(mr.fan_out));
+            mm.insert("instability".to_string(), JsonVal::from(mr.instability));
+            JsonVal::Obj(mm)
+        })
+        .collect();
+
+    let edges_arr: Vec<JsonVal> = rollup
+        .edges
+        .iter()
+        .filter(|e| {
+            !has_mod_filter
+                || retained_set.contains(e.from.as_str())
+                || retained_set.contains(e.to.as_str())
+        })
+        .skip(filters.offset)
+        .map(|e| {
+            let mut em = BTreeMap::new();
+            em.insert("from".to_string(), JsonVal::from(e.from.as_str()));
+            em.insert("to".to_string(), JsonVal::from(e.to.as_str()));
+            em.insert("weight".to_string(), JsonVal::from(e.weight));
+            JsonVal::Obj(em)
+        })
+        .collect();
+
+    let cycles_arr: Vec<JsonVal> = rollup
+        .cycles
+        .iter()
+        .filter(|c| {
+            !has_mod_filter || c.nodes.iter().any(|n| retained_set.contains(n.as_str()))
+        })
+        .skip(filters.offset)
+        .map(|c| {
+            let mut cm = BTreeMap::new();
+            cm.insert("kind".to_string(), JsonVal::from(c.kind.as_str()));
+            cm.insert("size".to_string(), JsonVal::from(c.size));
+            cm.insert(
+                "nodes".to_string(),
+                JsonVal::Arr(c.nodes.iter().map(|n| JsonVal::from(n.as_str())).collect()),
+            );
+            JsonVal::Obj(cm)
+        })
+        .collect();
+
+    let mut m = base_envelope("modules");
+    m.insert("level".to_string(), JsonVal::from(rollup.level));
+    if filters.offset > 0 {
+        m.insert("offset".to_string(), JsonVal::from(filters.offset));
+    }
+    m.insert("moduleCount".to_string(), JsonVal::from(modules_arr.len()));
+    m.insert("edgeCount".to_string(), JsonVal::from(edges_arr.len()));
+    m.insert("cycleCount".to_string(), JsonVal::from(cycles_arr.len()));
+    m.insert("modules".to_string(), JsonVal::Arr(modules_arr));
+    m.insert("edges".to_string(), JsonVal::Arr(edges_arr));
+    m.insert("cycles".to_string(), JsonVal::Arr(cycles_arr));
+    JsonVal::Obj(m)
+}
+
+pub fn orphans_payload(graph: &CodeGraph) -> JsonVal {
+    orphans_payload_filtered(graph, &QueryFilters::default())
+}
+
+pub fn orphans_payload_filtered(graph: &CodeGraph, filters: &QueryFilters) -> JsonVal {
+    let report = graph.find_orphans_and_entrypoints();
+    let orphan_file_json = |item: &crate::graph::OrphanFile| -> JsonVal {
+        let mut om = BTreeMap::new();
+        om.insert("file".to_string(), JsonVal::from(item.file.as_str()));
+        om.insert(
+            "language".to_string(),
+            JsonVal::from(item.language.as_str()),
+        );
+        om.insert("fanOut".to_string(), JsonVal::from(item.fan_out));
+        om.insert("exports".to_string(), JsonVal::from(item.exports));
+        om.insert("definitions".to_string(), JsonVal::from(item.definitions));
+        JsonVal::Obj(om)
+    };
+
+    let entrypoints_arr: Vec<JsonVal> = report
+        .entrypoints
+        .iter()
+        .filter(|f| filters.matches_file(&f.file, Some(f.language.as_str()), false))
+        .skip(filters.offset)
+        .map(orphan_file_json)
+        .collect();
+
+    let orphans_arr: Vec<JsonVal> = report
+        .orphans
+        .iter()
+        .filter(|f| filters.matches_file(&f.file, Some(f.language.as_str()), false))
+        .skip(filters.offset)
+        .map(orphan_file_json)
+        .collect();
+
+    let mut m = base_envelope("orphans");
+    if filters.offset > 0 {
+        m.insert("offset".to_string(), JsonVal::from(filters.offset));
+    }
+    m.insert(
+        "entrypointCount".to_string(),
+        JsonVal::from(entrypoints_arr.len()),
+    );
+    m.insert("orphanCount".to_string(), JsonVal::from(orphans_arr.len()));
+    m.insert("entrypoints".to_string(), JsonVal::Arr(entrypoints_arr));
+    m.insert("orphans".to_string(), JsonVal::Arr(orphans_arr));
+    JsonVal::Obj(m)
+}
+
+pub fn dead_exports_payload(graph: &CodeGraph) -> JsonVal {
+    dead_exports_payload_filtered(graph, &QueryFilters::default())
+}
+
+pub fn dead_exports_payload_filtered(graph: &CodeGraph, filters: &QueryFilters) -> JsonVal {
+    let dead = graph.find_dead_exports();
+    let dead_arr: Vec<JsonVal> = dead
+        .iter()
+        .filter(|d| {
+            if let Some(want_kind) = filters.kind {
+                if d.kind != want_kind {
+                    return false;
+                }
+            }
+            filters.matches_graph_file(graph, &d.file)
+        })
+        .skip(filters.offset)
+        .map(|d| {
+            let mut dm = BTreeMap::new();
+            dm.insert("file".to_string(), JsonVal::from(d.file.as_str()));
+            dm.insert("name".to_string(), JsonVal::from(d.name.as_str()));
+            dm.insert("kind".to_string(), JsonVal::from(d.kind.as_str()));
+            dm.insert("line".to_string(), JsonVal::from(d.line));
+            if let Some(node) = graph.node(&d.file) {
+                dm.insert(
+                    "language".to_string(),
+                    JsonVal::from(node.language.as_str()),
+                );
+            }
+            JsonVal::Obj(dm)
+        })
+        .collect();
+
+    let mut m = base_envelope("dead-exports");
+    if let Some(ref pref) = filters.prefix {
+        m.insert("prefix".to_string(), JsonVal::from(pref.as_str()));
+    }
+    if let Some(want_kind) = filters.kind {
+        m.insert("kind".to_string(), JsonVal::from(want_kind.as_str()));
+    }
+    if filters.offset > 0 {
+        m.insert("offset".to_string(), JsonVal::from(filters.offset));
+    }
+    m.insert("count".to_string(), JsonVal::from(dead_arr.len()));
+    m.insert("deadExports".to_string(), JsonVal::Arr(dead_arr));
+    JsonVal::Obj(m)
+}
+
 pub fn stats_payload(graph: &CodeGraph) -> JsonVal {
     stats_payload_filtered(graph, &QueryFilters::default())
 }
@@ -2871,6 +3175,85 @@ fn format_human_summary(
                 }
             }
         }
+        Subcommand::Modules => {
+            let level = payload
+                .get("level")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(DEFAULT_MODULE_LEVEL);
+            let mod_count = payload
+                .get("moduleCount")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            let edge_count = payload
+                .get("edgeCount")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            let cyc_count = payload
+                .get("cycleCount")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            lines.push(format!(
+                "modules (level={level}): {mod_count} modules, {edge_count} inter-module edges, {cyc_count} module cycles"
+            ));
+            if let Some(marr) = payload.get("modules").and_then(JsonVal::as_arr) {
+                for mr in marr.iter().take(30) {
+                    let name = mr.get("module").and_then(JsonVal::as_str).unwrap_or("?");
+                    let files = mr.get("fileCount").and_then(JsonVal::as_usize).unwrap_or(0);
+                    let fan_in = mr.get("fanIn").and_then(JsonVal::as_usize).unwrap_or(0);
+                    let fan_out = mr.get("fanOut").and_then(JsonVal::as_usize).unwrap_or(0);
+                    let instab = mr
+                        .get("instability")
+                        .and_then(JsonVal::as_f64)
+                        .unwrap_or(0.0);
+                    lines.push(format!(
+                        "  {name}: {files} files, fanIn={fan_in}, fanOut={fan_out}, I={instab:.3}"
+                    ));
+                }
+            }
+        }
+        Subcommand::Orphans => {
+            let ep_count = payload
+                .get("entrypointCount")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            let or_count = payload
+                .get("orphanCount")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            lines.push(format!(
+                "orphans: {or_count} orphans, {ep_count} entrypoints"
+            ));
+            if let Some(oarr) = payload.get("orphans").and_then(JsonVal::as_arr) {
+                for o in oarr.iter().take(40) {
+                    if let Some(f) = o.get("file").and_then(JsonVal::as_str) {
+                        lines.push(format!("  orphan: {f}"));
+                    }
+                }
+            }
+            if let Some(earr) = payload.get("entrypoints").and_then(JsonVal::as_arr) {
+                for e in earr.iter().take(20) {
+                    if let Some(f) = e.get("file").and_then(JsonVal::as_str) {
+                        lines.push(format!("  entrypoint: {f}"));
+                    }
+                }
+            }
+        }
+        Subcommand::DeadExports => {
+            let count = payload
+                .get("count")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            lines.push(format!("dead-exports: {count} unused exported symbols"));
+            if let Some(darr) = payload.get("deadExports").and_then(JsonVal::as_arr) {
+                for d in darr.iter().take(40) {
+                    let file = d.get("file").and_then(JsonVal::as_str).unwrap_or("?");
+                    let line = d.get("line").and_then(JsonVal::as_usize).unwrap_or(0);
+                    let name = d.get("name").and_then(JsonVal::as_str).unwrap_or("?");
+                    let kind = d.get("kind").and_then(JsonVal::as_str).unwrap_or("symbol");
+                    lines.push(format!("  {file}:{line} {name} ({kind})"));
+                }
+            }
+        }
     }
 
     if let Some(ref out_rel) = compacted.full_report_path {
@@ -2947,6 +3330,7 @@ mod tests {
                 root: PathBuf::from("my-proj"),
                 top: Some(10),
                 depth: 4,
+                level: DEFAULT_MODULE_LEVEL,
                 direction: BlastDirection::Both,
                 lang: None,
                 prefix: None,
@@ -2999,6 +3383,9 @@ mod tests {
             vec!["symbol", "compute", "--json"],
             vec!["symbol", "compute", "--strict", "--json"],
             vec!["symbols", "--prefix", "comp", "--kind", "function", "--exported-only", "--json"],
+            vec!["modules", "--level", "2", "--json"],
+            vec!["orphans", "--json"],
+            vec!["dead-exports", "--json"],
             vec!["stats", "--json", "--out", "reports/full-stats.json"],
         ] {
             let mut full_args: Vec<String> = args.into_iter().map(String::from).collect();
@@ -3021,6 +3408,7 @@ mod tests {
             root: tmp.clone(),
             top: None,
             depth: 3,
+            level: DEFAULT_MODULE_LEVEL,
             direction: BlastDirection::Both,
             lang: None,
             prefix: None,

@@ -341,6 +341,61 @@ pub struct StalenessReport {
     pub removed: usize,
 }
 
+/// Rolled-up directory/module metrics at a fixed prefix depth (`1..=8`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModuleRecord {
+    pub module: String,
+    pub file_count: usize,
+    pub languages: Vec<String>,
+    pub internal_edges: usize,
+    pub fan_in: usize,
+    pub fan_out: usize,
+    pub instability: f64,
+}
+
+/// Aggregated directed dependency edge between two distinct rolled-up modules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleEdge {
+    pub from: String,
+    pub to: String,
+    pub weight: usize,
+}
+
+/// Complete architectural directory/module rollup at prefix depth `level`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModuleRollup {
+    pub level: usize,
+    pub modules: Vec<ModuleRecord>,
+    pub edges: Vec<ModuleEdge>,
+    pub cycles: Vec<CycleRecord>,
+}
+
+/// Metadata for a zero-incoming-edge (`fan_in == 0`) non-test file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrphanFile {
+    pub file: String,
+    pub language: Language,
+    pub fan_out: usize,
+    pub exports: usize,
+    pub definitions: usize,
+}
+
+/// Partition of `fan_in == 0` non-test files into `entrypoints` and `orphans`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OrphanReport {
+    pub entrypoints: Vec<OrphanFile>,
+    pub orphans: Vec<OrphanFile>,
+}
+
+/// Exported symbol definition with zero confirmed or cross-file references outside its defining file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeadExport {
+    pub file: String,
+    pub name: String,
+    pub kind: SymbolKind,
+    pub line: usize,
+}
+
 /// Complete code dependency and symbol graph persisted to `.crew/graph.json`.
 #[derive(Debug, Clone)]
 pub struct CodeGraph {
@@ -361,6 +416,84 @@ pub fn round3(val: f64) -> f64 {
     } else {
         (val * 1000.0).round() / 1000.0
     }
+}
+
+/// Compute the directory prefix bucket for `rel_path` at prefix depth `level` (clamped `1..=8`).
+/// Root-level files without a parent directory map to `"."`.
+pub fn module_prefix_for_path(rel_path: &str, level: usize) -> String {
+    let clamped = level.clamp(1, 8);
+    let normalized = rel_path.replace('\\', "/");
+    let segments: Vec<&str> = normalized
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    let Some((_file_name, dir_segments)) = segments.split_last() else {
+        return ".".to_string();
+    };
+    if dir_segments.is_empty() {
+        ".".to_string()
+    } else {
+        let take_n = dir_segments.len().min(clamped);
+        dir_segments[..take_n].join("/")
+    }
+}
+
+/// Deterministic multi-language entrypoint classifier for normalized project-relative paths.
+///
+/// Matches standard entrypoint filenames (`main.*`, `index.*`, `mod.rs`, `lib.rs`, `build.rs`,
+/// `cli.*`, `__init__.py`, `__main__.py`, `Program.cs`, root `*.config.*` / `manage.py` / `setup.py`)
+/// and standard entrypoint directories (`bin/**`, `cmd/**`, `pages/**`, `app/**`, `routes/**`,
+/// `scripts/**`, `examples/**`, `benches/**`).
+pub fn is_entrypoint_path(rel_path: &str) -> bool {
+    let normalized = rel_path.replace('\\', "/");
+    let segments: Vec<&str> = normalized
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    let Some((&file_name, dir_segments)) = segments.split_last() else {
+        return false;
+    };
+
+    for &seg in dir_segments {
+        let lower = seg.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "bin" | "cmd" | "pages" | "app" | "routes" | "scripts" | "examples" | "benches"
+        ) {
+            return true;
+        }
+    }
+
+    let file_lower = file_name.to_ascii_lowercase();
+    if matches!(
+        file_lower.as_str(),
+        "mod.rs" | "lib.rs" | "build.rs" | "__init__.py" | "__main__.py"
+    ) {
+        return true;
+    }
+
+    let (stem, ext) = match file_name.rsplit_once('.') {
+        Some((s, e)) => (s, e),
+        None => (file_name, ""),
+    };
+    let stem_lower = stem.to_ascii_lowercase();
+    let ext_lower = ext.to_ascii_lowercase();
+
+    if matches!(stem_lower.as_str(), "main" | "index" | "cli")
+        || file_lower.starts_with("index.")
+        || (ext_lower == "cs" && stem_lower == "program")
+    {
+        return true;
+    }
+
+    if dir_segments.is_empty()
+        && (matches!(stem_lower.as_str(), "manage" | "setup")
+            || stem_lower.ends_with(".config"))
+    {
+        return true;
+    }
+
+    false
 }
 
 /// Resolve a user-supplied file or output path (`raw_path`) to a normalized relative path
@@ -1291,6 +1424,208 @@ impl CodeGraph {
         }
     }
 
+    /// Aggregate nodes and edges to directory prefix depth `level` (clamped `1..=8`), computing
+    /// per-module coupling/instability, weighted inter-module edges, and module-level Tarjan SCC cycles.
+    pub fn module_rollup(&self, level: usize) -> ModuleRollup {
+        let clamped_level = level.clamp(1, 8);
+
+        #[derive(Default)]
+        struct ModAccum {
+            file_count: usize,
+            languages: BTreeSet<String>,
+            internal_edges: usize,
+        }
+
+        let mut mod_accums: BTreeMap<String, ModAccum> = BTreeMap::new();
+        for node in &self.nodes {
+            let mod_id = module_prefix_for_path(&node.file, clamped_level);
+            let acc = mod_accums.entry(mod_id).or_default();
+            acc.file_count += 1;
+            acc.languages.insert(node.language.as_str().to_string());
+        }
+
+        let mut inter_weights: BTreeMap<(String, String), usize> = BTreeMap::new();
+        let mut incoming_mods: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut outgoing_mods: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+        for edge in &self.edges {
+            let from_mod = module_prefix_for_path(&edge.from, clamped_level);
+            let to_mod = module_prefix_for_path(&edge.to, clamped_level);
+            mod_accums.entry(from_mod.clone()).or_default();
+            mod_accums.entry(to_mod.clone()).or_default();
+
+            if from_mod == to_mod {
+                mod_accums.entry(from_mod).or_default().internal_edges += 1;
+            } else {
+                *inter_weights
+                    .entry((from_mod.clone(), to_mod.clone()))
+                    .or_insert(0) += 1;
+                outgoing_mods
+                    .entry(from_mod.clone())
+                    .or_default()
+                    .insert(to_mod.clone());
+                incoming_mods.entry(to_mod).or_default().insert(from_mod);
+            }
+        }
+
+        let mut modules = Vec::with_capacity(mod_accums.len());
+        for (mod_id, acc) in mod_accums {
+            let fan_in = incoming_mods.get(&mod_id).map_or(0, BTreeSet::len);
+            let fan_out = outgoing_mods.get(&mod_id).map_or(0, BTreeSet::len);
+            let degree = fan_in + fan_out;
+            let instability = if degree > 0 {
+                round3(fan_out as f64 / degree as f64)
+            } else {
+                0.0
+            };
+            modules.push(ModuleRecord {
+                module: mod_id,
+                file_count: acc.file_count,
+                languages: acc.languages.into_iter().collect(),
+                internal_edges: acc.internal_edges,
+                fan_in,
+                fan_out,
+                instability,
+            });
+        }
+
+        let mut edges = Vec::with_capacity(inter_weights.len());
+        for ((from, to), weight) in inter_weights {
+            edges.push(ModuleEdge { from, to, weight });
+        }
+
+        let cycles = find_tarjan_cycles_for_ids(
+            modules.iter().map(|m| m.module.as_str()),
+            edges.iter().map(|e| (e.from.as_str(), e.to.as_str())),
+        );
+
+        ModuleRollup {
+            level: clamped_level,
+            modules,
+            edges,
+            cycles,
+        }
+    }
+
+    /// Partition `fan_in == 0` non-test files into heuristic `entrypoints` vs. unreachable `orphans`.
+    pub fn find_orphans_and_entrypoints(&self) -> OrphanReport {
+        let mut entrypoints = Vec::new();
+        let mut orphans = Vec::new();
+
+        for node in &self.nodes {
+            if node.is_test || node.fan_in != 0 {
+                continue;
+            }
+            let record = OrphanFile {
+                file: node.file.clone(),
+                language: node.language,
+                fan_out: node.fan_out,
+                exports: node.exports.len(),
+                definitions: node.definitions,
+            };
+            if is_entrypoint_path(&node.file) {
+                entrypoints.push(record);
+            } else {
+                orphans.push(record);
+            }
+        }
+
+        OrphanReport {
+            entrypoints,
+            orphans,
+        }
+    }
+
+    /// Find exported symbol definitions whose `confirmedReferences` (and cross-file `referenced_in`
+    /// excluding the defining file) are empty, excluding test files, known entrypoint files, and
+    /// `main` / `default` symbols.
+    pub fn find_dead_exports(&self) -> Vec<DeadExport> {
+        let mut js_wildcard_reexported_files: BTreeSet<&str> = BTreeSet::new();
+        for edge in &self.edges {
+            if edge.from == edge.to || !edge.symbols.iter().any(|s| s == "*") {
+                continue;
+            }
+            let from_is_js_like = self.node(&edge.from).is_some_and(|n| {
+                matches!(
+                    n.language,
+                    Language::JavaScript
+                        | Language::TypeScript
+                        | Language::Vue
+                        | Language::Svelte
+                        | Language::Astro
+                )
+            });
+            if from_is_js_like {
+                js_wildcard_reexported_files.insert(edge.to.as_str());
+            }
+        }
+
+        let mut dead = Vec::new();
+        for (sym_name, entry) in &self.symbols {
+            if matches!(sym_name.as_str(), "main" | "default") {
+                continue;
+            }
+
+            let candidate_defs: Vec<&SymbolLocation> = entry
+                .definitions
+                .iter()
+                .filter(|d| {
+                    if !d.exported || is_entrypoint_path(&d.file) {
+                        return false;
+                    }
+                    let is_test = self
+                        .node(&d.file)
+                        .map_or_else(|| is_test_path(&d.file), |n| n.is_test);
+                    if is_test {
+                        return false;
+                    }
+                    !js_wildcard_reexported_files.contains(d.file.as_str())
+                })
+                .collect();
+
+            if candidate_defs.is_empty() {
+                continue;
+            }
+
+            let classified = self.classify_symbol_references(sym_name);
+            for d in candidate_defs {
+                let has_confirmed_other = classified
+                    .confirmed
+                    .iter()
+                    .any(|f| f.as_str() != d.file.as_str());
+                if has_confirmed_other {
+                    continue;
+                }
+                let has_cross_file_ref = entry
+                    .referenced_in
+                    .iter()
+                    .any(|f| f.as_str() != d.file.as_str())
+                    || classified
+                        .lexical
+                        .iter()
+                        .any(|f| f.as_str() != d.file.as_str());
+                if has_cross_file_ref {
+                    continue;
+                }
+                dead.push(DeadExport {
+                    file: d.file.clone(),
+                    name: d.name.clone(),
+                    kind: d.kind,
+                    line: d.line,
+                });
+            }
+        }
+
+        dead.sort_by(|a, b| {
+            a.file
+                .cmp(&b.file)
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
+        });
+        dead
+    }
+
     /// Compute strongly connected components (`size > 1`) and explicit file `self-loop` cycles
     /// deterministically using iterative Tarjan SCC.
     pub fn find_cycles(&self) -> Vec<CycleRecord> {
@@ -2143,31 +2478,34 @@ fn bfs_hops_multi<'a>(
 
 /// Iterative Tarjan strongly connected components algorithm + explicit self-loop cycle detection.
 pub fn find_tarjan_cycles(nodes: &[NodeRecord], edges: &[EdgeRecord]) -> Vec<CycleRecord> {
-    let mut sorted_nodes: Vec<&str> = nodes.iter().map(|n| n.file.as_str()).collect();
-    let mut node_set: BTreeSet<&str> = sorted_nodes.iter().copied().collect();
-    for e in edges {
-        if node_set.insert(e.from.as_str()) {
-            sorted_nodes.push(e.from.as_str());
-        }
-        if node_set.insert(e.to.as_str()) {
-            sorted_nodes.push(e.to.as_str());
-        }
+    find_tarjan_cycles_for_ids(
+        nodes.iter().map(|n| n.file.as_str()),
+        edges.iter().map(|e| (e.from.as_str(), e.to.as_str())),
+    )
+}
+
+fn find_tarjan_cycles_for_ids<'a>(
+    node_ids: impl IntoIterator<Item = &'a str>,
+    edge_pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<CycleRecord> {
+    let mut node_set: BTreeSet<&str> = node_ids.into_iter().collect();
+    let edges_vec: Vec<(&'a str, &'a str)> = edge_pairs.into_iter().collect();
+    for &(from, to) in &edges_vec {
+        node_set.insert(from);
+        node_set.insert(to);
     }
-    sorted_nodes.sort();
+    let sorted_nodes: Vec<&str> = node_set.into_iter().collect();
 
     let mut outgoing: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut self_loops: BTreeSet<&str> = BTreeSet::new();
     for &n in &sorted_nodes {
         outgoing.insert(n, Vec::new());
     }
-    for e in edges {
-        if e.from == e.to {
-            self_loops.insert(e.from.as_str());
+    for (from, to) in edges_vec {
+        if from == to {
+            self_loops.insert(from);
         } else {
-            outgoing
-                .entry(e.from.as_str())
-                .or_default()
-                .push(e.to.as_str());
+            outgoing.entry(from).or_default().push(to);
         }
     }
     for neighbors in outgoing.values_mut() {
