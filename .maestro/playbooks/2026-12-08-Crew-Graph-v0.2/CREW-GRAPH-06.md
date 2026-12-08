@@ -48,7 +48,7 @@
 
 - [x] Update `README.md` to document the new v0.2 commands (`outline`, `path`, `symbols`, `modules`, `orphans`, `dead-exports`, `overlap`, `subgraph`, `diff`, `batch`, `export`, `externals`, `unresolved`, `stores`, `dataflow`) and flags (`--refresh`, `--direction`, `--tests-only`, `--exclude-tests`, `--strict`, `--stdin`, structured `--json` errors).
 
-- [ ] Run full verification gates required by `AGENTS.md`:
+- [x] Run full verification gates required by `AGENTS.md`:
   - Confirm `[dependencies]` in `Cargo.toml` is still empty.
   - Run `cargo test --locked` and verify 100% pass rate with zero warnings.
   - Run `cargo build --release --locked` and verify the stripped binary `target/release/crew-graph` is `<= 3 MB` (`3,145,728` bytes).
