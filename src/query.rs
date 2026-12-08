@@ -2,20 +2,25 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::graph::{
     active_flashmob_owner, build_and_persist, load_or_refresh_with_options,
-    resolve_path_within_root, validate_owner_id, write_atomic_within_root, BuildOptions,
-    CodeGraph, GraphError, StalenessReport, FLASHMOB_OWNER, GRAPH_REL_PATH,
+    resolve_path_within_root, validate_owner_id, write_atomic_within_root, BlastHop, BuildOptions,
+    CodeGraph, GraphError, PathEdgeStep, StalenessReport, FLASHMOB_OWNER, GRAPH_REL_PATH,
 };
 use crate::json::JsonVal;
+use crate::lang::{ImportKind, LocalResolver};
 use crate::walk::{
     is_test_path, normalize_rel_path, validate_root_dir, Language, WalkError, WalkLimits,
 };
 
 /// Hard default UTF-8 stdout budget for every CLI response (`8 KiB`).
 pub const MAX_OUTPUT_BYTES: usize = 8192;
+
+/// Maximum bytes read from `--stdin` for newline-separated file lists (`1 MiB`).
+pub const MAX_STDIN_BYTES: usize = 1024 * 1024;
 
 /// Schema identifier emitted by `--json` CLI commands.
 pub const QUERY_SCHEMA: &str = "crew.graph-query.v1";
@@ -30,9 +35,11 @@ pub const MAX_BLAST_DEPTH: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Subcommand {
     Build,
-    Deps { file: String },
-    Rdeps { file: String },
-    BlastRadius { file: String },
+    Deps { files: Vec<String> },
+    Rdeps { files: Vec<String> },
+    BlastRadius { files: Vec<String> },
+    Path { from: String, to: String },
+    Outline { file: String },
     Cycles,
     Symbol { name: String },
     Stats,
@@ -45,6 +52,8 @@ impl Subcommand {
             Subcommand::Deps { .. } => "deps",
             Subcommand::Rdeps { .. } => "rdeps",
             Subcommand::BlastRadius { .. } => "blast-radius",
+            Subcommand::Path { .. } => "path",
+            Subcommand::Outline { .. } => "outline",
             Subcommand::Cycles => "cycles",
             Subcommand::Symbol { .. } => "symbol",
             Subcommand::Stats => "stats",
@@ -164,6 +173,7 @@ pub struct CliRequest {
     pub tests_only: bool,
     pub exclude_tests: bool,
     pub refresh: bool,
+    pub stdin: bool,
     pub out: Option<String>,
     pub owner: Option<String>,
     pub respect_owner: bool,
@@ -236,9 +246,11 @@ pub fn help_text() -> &'static str {
         "  crew-graph <COMMAND> [ARGS] [OPTIONS]\n\n",
         "COMMANDS:\n",
         "  build                        Scan source files and persist .crew/graph.json\n",
-        "  deps <file>                  List direct outgoing dependencies of <file>\n",
-        "  rdeps <file>                 List direct incoming dependents of <file>\n",
-        "  blast-radius <file>          Compute bounded N-hop upstream/downstream impact set\n",
+        "  deps <file>...               List direct outgoing dependencies of one or more files\n",
+        "  rdeps <file>...              List direct incoming dependents of one or more files\n",
+        "  blast-radius <file>...       Compute bounded N-hop upstream/downstream impact set\n",
+        "  path <from> <to>             Find shortest dependency path(s) from <from> to <to>\n",
+        "  outline <file>               Show cached exports, definitions, and imports for <file>\n",
         "  cycles                       Detect circular dependencies (Tarjan SCC + self-loops)\n",
         "  symbol <name>                Locate definitions, exports, and references for <name>\n",
         "  stats                        Summarize nodes, edges, languages, cycles, and hotspots\n\n",
@@ -252,7 +264,8 @@ pub fn help_text() -> &'static str {
         "  --tests-only                 Include only test files in query results\n",
         "  --exclude-tests              Exclude test files from query results\n",
         "  --refresh                    Incrementally refresh graph before running query\n",
-        "  --top <n>                    Cap array lengths to <n> items\n",
+        "  --stdin                      Read newline-separated target file paths from stdin (deps/rdeps/blast-radius)\n",
+        "  --top <n>                    Cap array lengths to <n> items (or max paths for path)\n",
         "  --out <path>                 Write full untruncated JSON report inside --root\n",
         "  --owner <id>                 Record graph owner slug (e.g. crew-flashmob, neckbeard)\n",
         "  --respect-owner              Yield writes if crew-flashmob owns the graph\n",
@@ -371,7 +384,7 @@ where
 
     if raw_args.is_empty() {
         return Err(CliError::Usage(
-            "missing command (expected: build, deps, rdeps, blast-radius, cycles, symbol, stats; pass --help for usage)".into(),
+            "missing command (expected: build, deps, rdeps, blast-radius, path, outline, cycles, symbol, stats; pass --help for usage)".into(),
         ));
     }
 
@@ -385,6 +398,7 @@ where
     let mut tests_only = false;
     let mut exclude_tests = false;
     let mut refresh = false;
+    let mut stdin = false;
     let mut out: Option<String> = None;
     let mut owner: Option<String> = None;
     let mut respect_owner = false;
@@ -424,6 +438,11 @@ where
         }
         if arg == "--refresh" {
             refresh = true;
+            idx += 1;
+            continue;
+        }
+        if arg == "--stdin" {
+            stdin = true;
             idx += 1;
             continue;
         }
@@ -598,20 +617,42 @@ where
             Subcommand::Build
         }
         "deps" => {
-            expect_arg_count("deps", &positionals, 2)?;
-            Subcommand::Deps {
-                file: positionals[1].clone(),
+            let files: Vec<String> = positionals[1..].to_vec();
+            if files.is_empty() && !stdin {
+                return Err(CliError::Usage(
+                    "missing required argument for 'deps' (pass one or more <file> arguments or --stdin)".into(),
+                ));
             }
+            Subcommand::Deps { files }
         }
         "rdeps" => {
-            expect_arg_count("rdeps", &positionals, 2)?;
-            Subcommand::Rdeps {
-                file: positionals[1].clone(),
+            let files: Vec<String> = positionals[1..].to_vec();
+            if files.is_empty() && !stdin {
+                return Err(CliError::Usage(
+                    "missing required argument for 'rdeps' (pass one or more <file> arguments or --stdin)".into(),
+                ));
             }
+            Subcommand::Rdeps { files }
         }
         "blast-radius" => {
-            expect_arg_count("blast-radius", &positionals, 2)?;
-            Subcommand::BlastRadius {
+            let files: Vec<String> = positionals[1..].to_vec();
+            if files.is_empty() && !stdin {
+                return Err(CliError::Usage(
+                    "missing required argument for 'blast-radius' (pass one or more <file> arguments or --stdin)".into(),
+                ));
+            }
+            Subcommand::BlastRadius { files }
+        }
+        "path" => {
+            expect_arg_count("path", &positionals, 3)?;
+            Subcommand::Path {
+                from: positionals[1].clone(),
+                to: positionals[2].clone(),
+            }
+        }
+        "outline" => {
+            expect_arg_count("outline", &positionals, 2)?;
+            Subcommand::Outline {
                 file: positionals[1].clone(),
             }
         }
@@ -635,7 +676,7 @@ where
         }
         other => {
             return Err(CliError::Usage(format!(
-                "unknown subcommand '{other}' (expected: build, deps, rdeps, blast-radius, cycles, symbol, stats)"
+                "unknown subcommand '{other}' (expected: build, deps, rdeps, blast-radius, path, outline, cycles, symbol, stats)"
             )));
         }
     };
@@ -648,6 +689,18 @@ where
     if direction.is_some() && !matches!(command, Subcommand::BlastRadius { .. }) {
         return Err(CliError::Usage(
             "--direction is only supported with the 'blast-radius' subcommand".into(),
+        ));
+    }
+    if stdin
+        && !matches!(
+            command,
+            Subcommand::Deps { .. }
+                | Subcommand::Rdeps { .. }
+                | Subcommand::BlastRadius { .. }
+        )
+    {
+        return Err(CliError::Usage(
+            "--stdin is only supported with 'deps', 'rdeps', and 'blast-radius'".into(),
         ));
     }
     if tests_only && exclude_tests {
@@ -670,6 +723,7 @@ where
         tests_only,
         exclude_tests,
         refresh,
+        stdin,
         out,
         owner,
         respect_owner,
@@ -723,8 +777,70 @@ fn expect_arg_count(cmd: &str, positionals: &[String], expected_total: usize) ->
     Ok(())
 }
 
+/// Read newline-separated relative file paths from `reader` with a bounded byte limit.
+pub fn read_paths_from_reader<R: Read>(
+    mut reader: R,
+    max_bytes: usize,
+) -> Result<Vec<String>, CliError> {
+    let mut buf = Vec::new();
+    reader
+        .by_ref()
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| CliError::Usage(format!("failed to read file paths from stdin: {err}")))?;
+    if buf.len() > max_bytes {
+        return Err(CliError::Usage(format!(
+            "stdin input exceeds maximum allowed size of {max_bytes} bytes"
+        )));
+    }
+    let text = std::str::from_utf8(&buf)
+        .map_err(|_| CliError::Usage("stdin input must be valid UTF-8".into()))?;
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(String::from)
+        .collect())
+}
+
+fn resolve_target_files<R: Read>(
+    cmd_name: &str,
+    resolved_root: &Path,
+    positional_files: &[String],
+    read_stdin: bool,
+    stdin_reader: R,
+) -> Result<Vec<String>, CliError> {
+    let mut raw_files: Vec<String> = positional_files.to_vec();
+    if read_stdin {
+        raw_files.extend(read_paths_from_reader(stdin_reader, MAX_STDIN_BYTES)?);
+    }
+    if raw_files.is_empty() {
+        return Err(CliError::Usage(format!(
+            "no file paths provided for '{cmd_name}'"
+        )));
+    }
+    let mut resolved = Vec::with_capacity(raw_files.len());
+    let mut seen = BTreeSet::new();
+    for raw in &raw_files {
+        let rel = resolve_path_within_root(resolved_root, raw).map_err(GraphError::from)?;
+        if seen.insert(rel.clone()) {
+            resolved.push(rel);
+        }
+    }
+    Ok(resolved)
+}
+
 /// Execute a validated [`CliRequest`] and return the formatted stdout string (without trailing `\n`).
 pub fn execute_request(req: &CliRequest) -> Result<String, CliError> {
+    let stdin = std::io::stdin();
+    execute_request_with_stdin(req, stdin.lock())
+}
+
+/// Execute a validated [`CliRequest`] reading `--stdin` target lists from `stdin_reader`.
+pub fn execute_request_with_stdin<R: Read>(
+    req: &CliRequest,
+    stdin_reader: R,
+) -> Result<String, CliError> {
     let resolved_root = validate_root_dir(&req.root).map_err(GraphError::from)?;
 
     let validated_out_rel = match &req.out {
@@ -794,9 +910,9 @@ pub fn execute_request(req: &CliRequest) -> Result<String, CliError> {
             let p = build_payload(&g);
             (g, None, p)
         }
-        Subcommand::Deps { file } => {
-            let target_rel =
-                resolve_path_within_root(&resolved_root, file).map_err(GraphError::from)?;
+        Subcommand::Deps { files } => {
+            let targets =
+                resolve_target_files("deps", &resolved_root, files, req.stdin, stdin_reader)?;
             let (g, stale) = load_or_refresh_with_options(
                 &resolved_root,
                 req.refresh,
@@ -804,12 +920,16 @@ pub fn execute_request(req: &CliRequest) -> Result<String, CliError> {
                 req.owner.clone(),
                 query_read_only,
             )?;
-            let p = deps_payload_filtered(&g, &target_rel, &filters);
+            let p = if targets.len() == 1 {
+                deps_payload_filtered(&g, &targets[0], &filters)
+            } else {
+                multi_deps_payload_filtered(&g, &targets, &filters)
+            };
             (g, stale, p)
         }
-        Subcommand::Rdeps { file } => {
-            let target_rel =
-                resolve_path_within_root(&resolved_root, file).map_err(GraphError::from)?;
+        Subcommand::Rdeps { files } => {
+            let targets =
+                resolve_target_files("rdeps", &resolved_root, files, req.stdin, stdin_reader)?;
             let (g, stale) = load_or_refresh_with_options(
                 &resolved_root,
                 req.refresh,
@@ -817,10 +937,52 @@ pub fn execute_request(req: &CliRequest) -> Result<String, CliError> {
                 req.owner.clone(),
                 query_read_only,
             )?;
-            let p = rdeps_payload_filtered(&g, &target_rel, &filters);
+            let p = if targets.len() == 1 {
+                rdeps_payload_filtered(&g, &targets[0], &filters)
+            } else {
+                multi_rdeps_payload_filtered(&g, &targets, &filters)
+            };
             (g, stale, p)
         }
-        Subcommand::BlastRadius { file } => {
+        Subcommand::BlastRadius { files } => {
+            let targets = resolve_target_files(
+                "blast-radius",
+                &resolved_root,
+                files,
+                req.stdin,
+                stdin_reader,
+            )?;
+            let (g, stale) = load_or_refresh_with_options(
+                &resolved_root,
+                req.refresh,
+                req.force,
+                req.owner.clone(),
+                query_read_only,
+            )?;
+            let p = if targets.len() == 1 {
+                blast_radius_payload_filtered(&g, &targets[0], req.depth, &filters)
+            } else {
+                multi_blast_radius_payload_filtered(&g, &targets, req.depth, &filters)
+            };
+            (g, stale, p)
+        }
+        Subcommand::Path { from, to } => {
+            let from_rel =
+                resolve_path_within_root(&resolved_root, from).map_err(GraphError::from)?;
+            let to_rel =
+                resolve_path_within_root(&resolved_root, to).map_err(GraphError::from)?;
+            let (g, stale) = load_or_refresh_with_options(
+                &resolved_root,
+                req.refresh,
+                req.force,
+                req.owner.clone(),
+                query_read_only,
+            )?;
+            let max_paths = req.top.unwrap_or(1).max(1);
+            let p = path_payload(&g, &from_rel, &to_rel, max_paths);
+            (g, stale, p)
+        }
+        Subcommand::Outline { file } => {
             let target_rel =
                 resolve_path_within_root(&resolved_root, file).map_err(GraphError::from)?;
             let (g, stale) = load_or_refresh_with_options(
@@ -830,7 +992,7 @@ pub fn execute_request(req: &CliRequest) -> Result<String, CliError> {
                 req.owner.clone(),
                 query_read_only,
             )?;
-            let p = blast_radius_payload_filtered(&g, &target_rel, req.depth, &filters);
+            let p = outline_payload(&g, &target_rel);
             (g, stale, p)
         }
         Subcommand::Cycles => {
@@ -870,11 +1032,17 @@ pub fn execute_request(req: &CliRequest) -> Result<String, CliError> {
 
     attach_freshness_meta(&mut payload, &graph, staleness_opt.as_ref());
 
+    let compact_top = if matches!(req.command, Subcommand::Path { .. }) {
+        None
+    } else {
+        req.top
+    };
+
     let compacted = compact_json_payload(
         &payload,
         &CompactOptions {
             max_bytes: MAX_OUTPUT_BYTES,
-            top: req.top,
+            top: compact_top,
             trailing_newline: true,
             resolved_root: Some(&resolved_root),
             out_rel_path: validated_out_rel.as_deref(),
@@ -913,6 +1081,81 @@ pub fn build_payload(graph: &CodeGraph) -> JsonVal {
     JsonVal::Obj(m)
 }
 
+fn edge_entry_json(
+    graph: &CodeGraph,
+    file: &str,
+    weight: usize,
+    symbols: &[String],
+    lines: &[usize],
+) -> JsonVal {
+    let mut em = BTreeMap::new();
+    em.insert("file".to_string(), JsonVal::from(file));
+    em.insert("weight".to_string(), JsonVal::from(weight));
+    em.insert(
+        "symbols".to_string(),
+        JsonVal::Arr(symbols.iter().map(|s| JsonVal::from(s.as_str())).collect()),
+    );
+    em.insert(
+        "lines".to_string(),
+        JsonVal::Arr(lines.iter().map(|&l| JsonVal::from(l)).collect()),
+    );
+    if let Some(node) = graph.node(file) {
+        em.insert(
+            "language".to_string(),
+            JsonVal::from(node.language.as_str()),
+        );
+        em.insert("fanIn".to_string(), JsonVal::from(node.fan_in));
+        em.insert("fanOut".to_string(), JsonVal::from(node.fan_out));
+        em.insert("instability".to_string(), JsonVal::from(node.instability));
+        em.insert("isTest".to_string(), JsonVal::from(node.is_test));
+    }
+    JsonVal::Obj(em)
+}
+
+fn blast_hop_json(h: &BlastHop) -> JsonVal {
+    let mut hm = BTreeMap::new();
+    hm.insert("file".to_string(), JsonVal::from(h.file.as_str()));
+    hm.insert("hop".to_string(), JsonVal::from(h.hop));
+    hm.insert("via".to_string(), JsonVal::from(h.via.as_str()));
+    hm.insert("language".to_string(), JsonVal::from(h.language.as_str()));
+    hm.insert("instability".to_string(), JsonVal::from(h.instability));
+    hm.insert("isTest".to_string(), JsonVal::from(h.is_test));
+    JsonVal::Obj(hm)
+}
+
+fn path_step_json(step: &PathEdgeStep) -> JsonVal {
+    let mut sm = BTreeMap::new();
+    sm.insert("from".to_string(), JsonVal::from(step.from.as_str()));
+    sm.insert("to".to_string(), JsonVal::from(step.to.as_str()));
+    sm.insert(
+        "symbols".to_string(),
+        JsonVal::Arr(
+            step.symbols
+                .iter()
+                .map(|s| JsonVal::from(s.as_str()))
+                .collect(),
+        ),
+    );
+    sm.insert(
+        "lines".to_string(),
+        JsonVal::Arr(step.lines.iter().map(|&l| JsonVal::from(l)).collect()),
+    );
+    JsonVal::Obj(sm)
+}
+
+fn import_kind_as_str(kind: &ImportKind) -> &'static str {
+    match kind {
+        ImportKind::JsModule => "js_module",
+        ImportKind::RustMod { .. } => "rust_mod",
+        ImportKind::RustUse => "rust_use",
+        ImportKind::PythonImport => "python_import",
+        ImportKind::PythonFrom { .. } => "python_from",
+        ImportKind::GoImport => "go_import",
+        ImportKind::RelativeOrPath => "relative_or_path",
+        ImportKind::Namespace => "namespace",
+    }
+}
+
 pub fn deps_payload(graph: &CodeGraph, target_rel: &str) -> JsonVal {
     deps_payload_filtered(graph, target_rel, &QueryFilters::default())
 }
@@ -928,25 +1171,7 @@ pub fn deps_payload_filtered(
         .into_iter()
         .filter(|edge| filters.matches_graph_file(graph, &edge.to))
         .skip(filters.offset)
-        .map(|edge| {
-            let mut em = BTreeMap::new();
-            em.insert("file".to_string(), JsonVal::from(edge.to.as_str()));
-            em.insert("weight".to_string(), JsonVal::from(edge.weight));
-            if let Some(target_node) = graph.node(&edge.to) {
-                em.insert(
-                    "language".to_string(),
-                    JsonVal::from(target_node.language.as_str()),
-                );
-                em.insert("fanIn".to_string(), JsonVal::from(target_node.fan_in));
-                em.insert("fanOut".to_string(), JsonVal::from(target_node.fan_out));
-                em.insert(
-                    "instability".to_string(),
-                    JsonVal::from(target_node.instability),
-                );
-                em.insert("isTest".to_string(), JsonVal::from(target_node.is_test));
-            }
-            JsonVal::Obj(em)
-        })
+        .map(|edge| edge_entry_json(graph, &edge.to, edge.weight, &edge.symbols, &edge.lines))
         .collect();
 
     let mut m = base_envelope("deps");
@@ -971,6 +1196,68 @@ pub fn deps_payload_filtered(
     JsonVal::Obj(m)
 }
 
+pub fn multi_deps_payload_filtered(
+    graph: &CodeGraph,
+    targets: &[String],
+    filters: &QueryFilters,
+) -> JsonVal {
+    let mut found_targets = Vec::new();
+    let mut missing_targets = Vec::new();
+    let mut agg: BTreeMap<&str, (usize, BTreeSet<&str>, BTreeSet<usize>)> = BTreeMap::new();
+
+    for target in targets {
+        if graph.node(target).is_some() {
+            found_targets.push(target.as_str());
+        } else {
+            missing_targets.push(target.as_str());
+        }
+        for edge in graph.direct_deps(target) {
+            let entry = agg
+                .entry(edge.to.as_str())
+                .or_insert_with(|| (0, BTreeSet::new(), BTreeSet::new()));
+            entry.0 += edge.weight;
+            for s in &edge.symbols {
+                entry.1.insert(s.as_str());
+            }
+            for &line in &edge.lines {
+                entry.2.insert(line);
+            }
+        }
+    }
+
+    let deps_arr: Vec<JsonVal> = agg
+        .into_iter()
+        .filter(|(file, _)| filters.matches_graph_file(graph, file))
+        .skip(filters.offset)
+        .map(|(file, (weight, syms, lines))| {
+            let sym_vec: Vec<String> = syms.into_iter().map(String::from).collect();
+            let line_vec: Vec<usize> = lines.into_iter().collect();
+            edge_entry_json(graph, file, weight, &sym_vec, &line_vec)
+        })
+        .collect();
+
+    let mut m = base_envelope("deps");
+    m.insert(
+        "targets".to_string(),
+        JsonVal::Arr(targets.iter().map(|s| JsonVal::from(s.as_str())).collect()),
+    );
+    m.insert(
+        "foundTargets".to_string(),
+        JsonVal::Arr(found_targets.iter().map(|&s| JsonVal::from(s)).collect()),
+    );
+    m.insert(
+        "missingTargets".to_string(),
+        JsonVal::Arr(missing_targets.iter().map(|&s| JsonVal::from(s)).collect()),
+    );
+    m.insert("found".to_string(), JsonVal::from(!found_targets.is_empty()));
+    if filters.offset > 0 {
+        m.insert("offset".to_string(), JsonVal::from(filters.offset));
+    }
+    m.insert("count".to_string(), JsonVal::from(deps_arr.len()));
+    m.insert("dependencies".to_string(), JsonVal::Arr(deps_arr));
+    JsonVal::Obj(m)
+}
+
 pub fn rdeps_payload(graph: &CodeGraph, target_rel: &str) -> JsonVal {
     rdeps_payload_filtered(graph, target_rel, &QueryFilters::default())
 }
@@ -986,25 +1273,7 @@ pub fn rdeps_payload_filtered(
         .into_iter()
         .filter(|edge| filters.matches_graph_file(graph, &edge.from))
         .skip(filters.offset)
-        .map(|edge| {
-            let mut em = BTreeMap::new();
-            em.insert("file".to_string(), JsonVal::from(edge.from.as_str()));
-            em.insert("weight".to_string(), JsonVal::from(edge.weight));
-            if let Some(src_node) = graph.node(&edge.from) {
-                em.insert(
-                    "language".to_string(),
-                    JsonVal::from(src_node.language.as_str()),
-                );
-                em.insert("fanIn".to_string(), JsonVal::from(src_node.fan_in));
-                em.insert("fanOut".to_string(), JsonVal::from(src_node.fan_out));
-                em.insert(
-                    "instability".to_string(),
-                    JsonVal::from(src_node.instability),
-                );
-                em.insert("isTest".to_string(), JsonVal::from(src_node.is_test));
-            }
-            JsonVal::Obj(em)
-        })
+        .map(|edge| edge_entry_json(graph, &edge.from, edge.weight, &edge.symbols, &edge.lines))
         .collect();
 
     let mut m = base_envelope("rdeps");
@@ -1021,6 +1290,68 @@ pub fn rdeps_payload_filtered(
         m.insert("fanOut".to_string(), JsonVal::from(0usize));
         m.insert("instability".to_string(), JsonVal::from(0.0));
     }
+    if filters.offset > 0 {
+        m.insert("offset".to_string(), JsonVal::from(filters.offset));
+    }
+    m.insert("count".to_string(), JsonVal::from(rdeps_arr.len()));
+    m.insert("dependents".to_string(), JsonVal::Arr(rdeps_arr));
+    JsonVal::Obj(m)
+}
+
+pub fn multi_rdeps_payload_filtered(
+    graph: &CodeGraph,
+    targets: &[String],
+    filters: &QueryFilters,
+) -> JsonVal {
+    let mut found_targets = Vec::new();
+    let mut missing_targets = Vec::new();
+    let mut agg: BTreeMap<&str, (usize, BTreeSet<&str>, BTreeSet<usize>)> = BTreeMap::new();
+
+    for target in targets {
+        if graph.node(target).is_some() {
+            found_targets.push(target.as_str());
+        } else {
+            missing_targets.push(target.as_str());
+        }
+        for edge in graph.direct_rdeps(target) {
+            let entry = agg
+                .entry(edge.from.as_str())
+                .or_insert_with(|| (0, BTreeSet::new(), BTreeSet::new()));
+            entry.0 += edge.weight;
+            for s in &edge.symbols {
+                entry.1.insert(s.as_str());
+            }
+            for &line in &edge.lines {
+                entry.2.insert(line);
+            }
+        }
+    }
+
+    let rdeps_arr: Vec<JsonVal> = agg
+        .into_iter()
+        .filter(|(file, _)| filters.matches_graph_file(graph, file))
+        .skip(filters.offset)
+        .map(|(file, (weight, syms, lines))| {
+            let sym_vec: Vec<String> = syms.into_iter().map(String::from).collect();
+            let line_vec: Vec<usize> = lines.into_iter().collect();
+            edge_entry_json(graph, file, weight, &sym_vec, &line_vec)
+        })
+        .collect();
+
+    let mut m = base_envelope("rdeps");
+    m.insert(
+        "targets".to_string(),
+        JsonVal::Arr(targets.iter().map(|s| JsonVal::from(s.as_str())).collect()),
+    );
+    m.insert(
+        "foundTargets".to_string(),
+        JsonVal::Arr(found_targets.iter().map(|&s| JsonVal::from(s)).collect()),
+    );
+    m.insert(
+        "missingTargets".to_string(),
+        JsonVal::Arr(missing_targets.iter().map(|&s| JsonVal::from(s)).collect()),
+    );
+    m.insert("found".to_string(), JsonVal::from(!found_targets.is_empty()));
     if filters.offset > 0 {
         m.insert("offset".to_string(), JsonVal::from(filters.offset));
     }
@@ -1079,30 +1410,10 @@ pub fn blast_radius_payload_filtered(
     }
     let impacted_count = distinct.len();
 
-    let upstream_arr: Vec<JsonVal> = filtered_upstream
-        .into_iter()
-        .map(|h| {
-            let mut hm = BTreeMap::new();
-            hm.insert("file".to_string(), JsonVal::from(h.file.as_str()));
-            hm.insert("hop".to_string(), JsonVal::from(h.hop));
-            hm.insert("language".to_string(), JsonVal::from(h.language.as_str()));
-            hm.insert("instability".to_string(), JsonVal::from(h.instability));
-            hm.insert("isTest".to_string(), JsonVal::from(h.is_test));
-            JsonVal::Obj(hm)
-        })
-        .collect();
-
+    let upstream_arr: Vec<JsonVal> = filtered_upstream.into_iter().map(blast_hop_json).collect();
     let downstream_arr: Vec<JsonVal> = filtered_downstream
         .into_iter()
-        .map(|h| {
-            let mut hm = BTreeMap::new();
-            hm.insert("file".to_string(), JsonVal::from(h.file.as_str()));
-            hm.insert("hop".to_string(), JsonVal::from(h.hop));
-            hm.insert("language".to_string(), JsonVal::from(h.language.as_str()));
-            hm.insert("instability".to_string(), JsonVal::from(h.instability));
-            hm.insert("isTest".to_string(), JsonVal::from(h.is_test));
-            JsonVal::Obj(hm)
-        })
+        .map(blast_hop_json)
         .collect();
 
     let mut m = base_envelope("blast-radius");
@@ -1127,6 +1438,294 @@ pub fn blast_radius_payload_filtered(
     m.insert("impactedCount".to_string(), JsonVal::from(impacted_count));
     m.insert("upstream".to_string(), JsonVal::Arr(upstream_arr));
     m.insert("downstream".to_string(), JsonVal::Arr(downstream_arr));
+    JsonVal::Obj(m)
+}
+
+pub fn multi_blast_radius_payload_filtered(
+    graph: &CodeGraph,
+    targets: &[String],
+    max_depth: usize,
+    filters: &QueryFilters,
+) -> JsonVal {
+    let br = graph.multi_blast_radius(targets, max_depth);
+
+    let include_upstream = matches!(
+        filters.direction,
+        BlastDirection::Upstream | BlastDirection::Both
+    );
+    let include_downstream = matches!(
+        filters.direction,
+        BlastDirection::Downstream | BlastDirection::Both
+    );
+
+    let filtered_upstream: Vec<_> = if include_upstream {
+        br.upstream
+            .iter()
+            .filter(|h| filters.matches_file(&h.file, Some(h.language.as_str()), h.is_test))
+            .skip(filters.offset)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let filtered_downstream: Vec<_> = if include_downstream {
+        br.downstream
+            .iter()
+            .filter(|h| filters.matches_file(&h.file, Some(h.language.as_str()), h.is_test))
+            .skip(filters.offset)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut distinct = BTreeSet::new();
+    for h in &filtered_upstream {
+        distinct.insert(h.file.as_str());
+    }
+    for h in &filtered_downstream {
+        distinct.insert(h.file.as_str());
+    }
+    let impacted_count = distinct.len();
+
+    let upstream_arr: Vec<JsonVal> = filtered_upstream.into_iter().map(blast_hop_json).collect();
+    let downstream_arr: Vec<JsonVal> = filtered_downstream
+        .into_iter()
+        .map(blast_hop_json)
+        .collect();
+
+    let mut m = base_envelope("blast-radius");
+    m.insert(
+        "targets".to_string(),
+        JsonVal::Arr(
+            br.targets
+                .iter()
+                .map(|s| JsonVal::from(s.as_str()))
+                .collect(),
+        ),
+    );
+    m.insert(
+        "foundTargets".to_string(),
+        JsonVal::Arr(
+            br.found_targets
+                .iter()
+                .map(|s| JsonVal::from(s.as_str()))
+                .collect(),
+        ),
+    );
+    m.insert(
+        "missingTargets".to_string(),
+        JsonVal::Arr(
+            br.missing_targets
+                .iter()
+                .map(|s| JsonVal::from(s.as_str()))
+                .collect(),
+        ),
+    );
+    m.insert("found".to_string(), JsonVal::from(br.found));
+    m.insert("maxDepth".to_string(), JsonVal::from(br.max_depth));
+    m.insert(
+        "direction".to_string(),
+        JsonVal::from(filters.direction.as_str()),
+    );
+    if filters.offset > 0 {
+        m.insert("offset".to_string(), JsonVal::from(filters.offset));
+    }
+    m.insert(
+        "upstreamCount".to_string(),
+        JsonVal::from(upstream_arr.len()),
+    );
+    m.insert(
+        "downstreamCount".to_string(),
+        JsonVal::from(downstream_arr.len()),
+    );
+    m.insert("impactedCount".to_string(), JsonVal::from(impacted_count));
+    m.insert("upstream".to_string(), JsonVal::Arr(upstream_arr));
+    m.insert("downstream".to_string(), JsonVal::Arr(downstream_arr));
+    JsonVal::Obj(m)
+}
+
+pub fn path_payload(
+    graph: &CodeGraph,
+    from_rel: &str,
+    to_rel: &str,
+    max_paths: usize,
+) -> JsonVal {
+    let res = graph.shortest_path(from_rel, to_rel, max_paths);
+
+    let path_arr: Vec<JsonVal> = res.path.iter().map(|s| JsonVal::from(s.as_str())).collect();
+    let steps_arr: Vec<JsonVal> = res.steps.iter().map(path_step_json).collect();
+
+    let mut m = base_envelope("path");
+    m.insert("from".to_string(), JsonVal::from(res.from.as_str()));
+    m.insert("to".to_string(), JsonVal::from(res.to.as_str()));
+    m.insert("fromFound".to_string(), JsonVal::from(res.from_found));
+    m.insert("toFound".to_string(), JsonVal::from(res.to_found));
+    m.insert("found".to_string(), JsonVal::from(res.found));
+    m.insert("hopCount".to_string(), JsonVal::from(res.hop_count));
+    m.insert("path".to_string(), JsonVal::Arr(path_arr));
+    m.insert("steps".to_string(), JsonVal::Arr(steps_arr));
+    if max_paths > 1 || res.paths.len() > 1 {
+        let paths_arr: Vec<JsonVal> = res
+            .paths
+            .iter()
+            .map(|p| {
+                let mut pm = BTreeMap::new();
+                pm.insert(
+                    "path".to_string(),
+                    JsonVal::Arr(p.nodes.iter().map(|s| JsonVal::from(s.as_str())).collect()),
+                );
+                pm.insert(
+                    "steps".to_string(),
+                    JsonVal::Arr(p.steps.iter().map(path_step_json).collect()),
+                );
+                JsonVal::Obj(pm)
+            })
+            .collect();
+        m.insert("pathCount".to_string(), JsonVal::from(paths_arr.len()));
+        m.insert("paths".to_string(), JsonVal::Arr(paths_arr));
+    }
+    JsonVal::Obj(m)
+}
+
+pub fn outline_payload(graph: &CodeGraph, target_rel: &str) -> JsonVal {
+    let node_opt = graph.node(target_rel);
+    let cached_opt = graph.file_cache.get(target_rel);
+    let found = node_opt.is_some() || cached_opt.is_some();
+
+    let mut m = base_envelope("outline");
+    m.insert("file".to_string(), JsonVal::from(target_rel));
+    m.insert("found".to_string(), JsonVal::from(found));
+
+    if !found {
+        m.insert("language".to_string(), JsonVal::Null);
+        m.insert("isTest".to_string(), JsonVal::from(is_test_path(target_rel)));
+        m.insert("fanIn".to_string(), JsonVal::from(0usize));
+        m.insert("fanOut".to_string(), JsonVal::from(0usize));
+        m.insert("instability".to_string(), JsonVal::from(0.0));
+        m.insert("exports".to_string(), JsonVal::Arr(Vec::new()));
+        m.insert("definitions".to_string(), JsonVal::Arr(Vec::new()));
+        m.insert("imports".to_string(), JsonVal::Arr(Vec::new()));
+        return JsonVal::Obj(m);
+    }
+
+    let language = node_opt
+        .map(|n| n.language)
+        .or_else(|| cached_opt.map(|c| c.language));
+    m.insert(
+        "language".to_string(),
+        match language {
+            Some(lang) => JsonVal::from(lang.as_str()),
+            None => JsonVal::Null,
+        },
+    );
+    m.insert(
+        "isTest".to_string(),
+        JsonVal::from(node_opt.map_or_else(|| is_test_path(target_rel), |n| n.is_test)),
+    );
+    m.insert(
+        "fanIn".to_string(),
+        JsonVal::from(node_opt.map_or(0usize, |n| n.fan_in)),
+    );
+    m.insert(
+        "fanOut".to_string(),
+        JsonVal::from(node_opt.map_or(0usize, |n| n.fan_out)),
+    );
+    m.insert(
+        "instability".to_string(),
+        JsonVal::from(node_opt.map_or(0.0, |n| n.instability)),
+    );
+
+    let exports_arr: Vec<JsonVal> = if let Some(cached) = cached_opt {
+        cached
+            .scanned
+            .exports
+            .iter()
+            .map(|s| JsonVal::from(s.as_str()))
+            .collect()
+    } else if let Some(node) = node_opt {
+        node.exports
+            .iter()
+            .map(|s| JsonVal::from(s.as_str()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let defs_arr: Vec<JsonVal> = cached_opt
+        .map(|cached| {
+            cached
+                .scanned
+                .definitions
+                .iter()
+                .map(|d| {
+                    let mut dm = BTreeMap::new();
+                    dm.insert("name".to_string(), JsonVal::from(d.name.as_str()));
+                    dm.insert("kind".to_string(), JsonVal::from(d.kind.as_str()));
+                    dm.insert("line".to_string(), JsonVal::from(d.line));
+                    dm.insert("exported".to_string(), JsonVal::from(d.exported));
+                    JsonVal::Obj(dm)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let imports_arr: Vec<JsonVal> = if let Some(cached) = cached_opt {
+        let resolver = LocalResolver::from_paths(graph.nodes.iter().map(|n| n.file.as_str()));
+        let direct_edges = graph.direct_deps(target_rel);
+        cached
+            .scanned
+            .imports
+            .iter()
+            .map(|spec| {
+                let mut resolved_targets =
+                    resolver.resolve_import(target_rel, cached.language, spec);
+                if resolved_targets.is_empty() {
+                    for edge in &direct_edges {
+                        if edge.lines.binary_search(&spec.line).is_ok() {
+                            resolved_targets.push(edge.to.clone());
+                        }
+                    }
+                    resolved_targets.sort();
+                    resolved_targets.dedup();
+                }
+                let resolved_val = match resolved_targets.len() {
+                    0 => JsonVal::Null,
+                    1 => JsonVal::from(resolved_targets[0].as_str()),
+                    _ => JsonVal::Arr(
+                        resolved_targets
+                            .iter()
+                            .map(|s| JsonVal::from(s.as_str()))
+                            .collect(),
+                    ),
+                };
+
+                let mut im = BTreeMap::new();
+                im.insert("raw".to_string(), JsonVal::from(spec.raw.as_str()));
+                im.insert(
+                    "kind".to_string(),
+                    JsonVal::from(import_kind_as_str(&spec.kind)),
+                );
+                im.insert("line".to_string(), JsonVal::from(spec.line));
+                im.insert(
+                    "symbols".to_string(),
+                    JsonVal::Arr(
+                        spec.symbols
+                            .iter()
+                            .map(|s| JsonVal::from(s.as_str()))
+                            .collect(),
+                    ),
+                );
+                im.insert("resolved".to_string(), resolved_val);
+                JsonVal::Obj(im)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    m.insert("exports".to_string(), JsonVal::Arr(exports_arr));
+    m.insert("definitions".to_string(), JsonVal::Arr(defs_arr));
+    m.insert("imports".to_string(), JsonVal::Arr(imports_arr));
     JsonVal::Obj(m)
 }
 
@@ -1755,6 +2354,19 @@ fn clamp_strings_recursive(
     }
 }
 
+fn format_targets_label(payload: &JsonVal, fallback_files: &[String]) -> String {
+    if let Some(target) = payload.get("target").and_then(JsonVal::as_str) {
+        return target.to_string();
+    }
+    if let Some(targets) = payload.get("targets").and_then(JsonVal::as_arr) {
+        let names: Vec<&str> = targets.iter().filter_map(JsonVal::as_str).collect();
+        if !names.is_empty() {
+            return names.join(", ");
+        }
+    }
+    fallback_files.join(", ")
+}
+
 fn format_human_summary(
     cmd: &Subcommand,
     graph: &CodeGraph,
@@ -1793,31 +2405,34 @@ fn format_human_summary(
                 lines.push(format!("languages: {}", langs.join(", ")));
             }
         }
-        Subcommand::Deps { file } => {
+        Subcommand::Deps { files } => {
+            let label = format_targets_label(payload, files);
             let deps = payload
                 .get("dependencies")
                 .and_then(JsonVal::as_arr)
                 .map_or(&[][..], |v| v);
-            lines.push(format!("deps ({file}): {} outgoing", deps.len()));
+            lines.push(format!("deps ({label}): {} outgoing", deps.len()));
             for item in deps.iter().take(50) {
                 if let Some(f) = item.get("file").and_then(JsonVal::as_str) {
                     lines.push(format!("  -> {f}"));
                 }
             }
         }
-        Subcommand::Rdeps { file } => {
+        Subcommand::Rdeps { files } => {
+            let label = format_targets_label(payload, files);
             let rdeps = payload
                 .get("dependents")
                 .and_then(JsonVal::as_arr)
                 .map_or(&[][..], |v| v);
-            lines.push(format!("rdeps ({file}): {} incoming", rdeps.len()));
+            lines.push(format!("rdeps ({label}): {} incoming", rdeps.len()));
             for item in rdeps.iter().take(50) {
                 if let Some(f) = item.get("file").and_then(JsonVal::as_str) {
                     lines.push(format!("  <- {f}"));
                 }
             }
         }
-        Subcommand::BlastRadius { file } => {
+        Subcommand::BlastRadius { files } => {
+            let label = format_targets_label(payload, files);
             let up = payload
                 .get("upstreamCount")
                 .and_then(JsonVal::as_usize)
@@ -1831,8 +2446,74 @@ fn format_human_summary(
                 .and_then(JsonVal::as_usize)
                 .unwrap_or(0);
             lines.push(format!(
-                "blast-radius ({file}): {total} impacted ({up} upstream, {down} downstream)"
+                "blast-radius ({label}): {total} impacted ({up} upstream, {down} downstream)"
             ));
+        }
+        Subcommand::Path { from, to } => {
+            let from_s = payload.get("from").and_then(JsonVal::as_str).unwrap_or(from);
+            let to_s = payload.get("to").and_then(JsonVal::as_str).unwrap_or(to);
+            let found = payload
+                .get("found")
+                .and_then(JsonVal::as_bool)
+                .unwrap_or(false);
+            if found {
+                let hops = payload
+                    .get("hopCount")
+                    .and_then(JsonVal::as_usize)
+                    .unwrap_or(0);
+                lines.push(format!("path ({from_s} -> {to_s}): {hops} hops"));
+                if let Some(path_arr) = payload.get("path").and_then(JsonVal::as_arr) {
+                    let chain: Vec<&str> = path_arr.iter().filter_map(JsonVal::as_str).collect();
+                    if !chain.is_empty() {
+                        lines.push(format!("  {}", chain.join(" -> ")));
+                    }
+                }
+            } else {
+                lines.push(format!("path ({from_s} -> {to_s}): no path found"));
+            }
+        }
+        Subcommand::Outline { file } => {
+            let file_s = payload.get("file").and_then(JsonVal::as_str).unwrap_or(file);
+            let found = payload
+                .get("found")
+                .and_then(JsonVal::as_bool)
+                .unwrap_or(false);
+            if found {
+                let lang = payload
+                    .get("language")
+                    .and_then(JsonVal::as_str)
+                    .unwrap_or("unknown");
+                let exports_len = payload
+                    .get("exports")
+                    .and_then(JsonVal::as_arr)
+                    .map_or(0, |v| v.len());
+                let defs = payload
+                    .get("definitions")
+                    .and_then(JsonVal::as_arr)
+                    .map_or(&[][..], |v| v);
+                let imports = payload
+                    .get("imports")
+                    .and_then(JsonVal::as_arr)
+                    .map_or(&[][..], |v| v);
+                lines.push(format!(
+                    "outline ({file_s}): {lang}, {exports_len} exports, {} definitions, {} imports",
+                    defs.len(),
+                    imports.len()
+                ));
+                for d in defs.iter().take(30) {
+                    let n = d.get("name").and_then(JsonVal::as_str).unwrap_or("?");
+                    let k = d.get("kind").and_then(JsonVal::as_str).unwrap_or("symbol");
+                    let l = d.get("line").and_then(JsonVal::as_usize).unwrap_or(0);
+                    lines.push(format!("  def L{l} ({k}): {n}"));
+                }
+                for imp in imports.iter().take(30) {
+                    let raw = imp.get("raw").and_then(JsonVal::as_str).unwrap_or("?");
+                    let l = imp.get("line").and_then(JsonVal::as_usize).unwrap_or(0);
+                    lines.push(format!("  imp L{l}: {raw}"));
+                }
+            } else {
+                lines.push(format!("outline ({file_s}): not found"));
+            }
         }
         Subcommand::Cycles => {
             let cycles = graph.find_cycles();
@@ -1938,7 +2619,7 @@ mod tests {
             action,
             CliAction::Run(CliRequest {
                 command: Subcommand::BlastRadius {
-                    file: "src/core.rs".to_string()
+                    files: vec!["src/core.rs".to_string()]
                 },
                 root: PathBuf::from("my-proj"),
                 top: Some(10),
@@ -1950,6 +2631,7 @@ mod tests {
                 tests_only: false,
                 exclude_tests: false,
                 refresh: false,
+                stdin: false,
                 out: Some("reports/blast.json".to_string()),
                 owner: None,
                 respect_owner: false,
@@ -1984,6 +2666,8 @@ mod tests {
             vec!["deps", "src/index.ts", "--json"],
             vec!["rdeps", "src/math.ts", "--json"],
             vec!["blast-radius", "src/math.ts", "--depth", "2", "--json"],
+            vec!["path", "src/index.ts", "src/math.ts", "--json"],
+            vec!["outline", "src/index.ts", "--json"],
             vec!["cycles", "--json"],
             vec!["symbol", "compute", "--json"],
             vec!["stats", "--json", "--out", "reports/full-stats.json"],
@@ -2015,6 +2699,7 @@ mod tests {
             tests_only: false,
             exclude_tests: false,
             refresh: false,
+            stdin: false,
             out: Some("../escape.json".to_string()),
             owner: None,
             respect_owner: false,
