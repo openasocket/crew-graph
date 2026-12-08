@@ -275,12 +275,23 @@ pub struct GraphStats {
     pub walk: WalkStats,
 }
 
+/// Fast staleness summary comparing discovered workspace files against `graph.file_cache`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StalenessReport {
+    pub stale: bool,
+    pub stale_files: usize,
+    pub added: usize,
+    pub modified: usize,
+    pub removed: usize,
+}
+
 /// Complete code dependency and symbol graph persisted to `.crew/graph.json`.
 #[derive(Debug, Clone)]
 pub struct CodeGraph {
     pub schema: String,
     pub version: String,
     pub owner: String,
+    pub built_at: u64,
     pub nodes: Vec<NodeRecord>,
     pub edges: Vec<EdgeRecord>,
     pub file_cache: BTreeMap<String, CachedFileEntry>,
@@ -656,6 +667,104 @@ pub fn build_and_persist(root: &Path, options: BuildOptions) -> Result<CodeGraph
     Ok(graph)
 }
 
+/// Fast staleness inspection comparing discovered workspace files against `graph.file_cache`
+/// without rescanning file contents.
+pub fn check_staleness(
+    resolved_root: &Path,
+    graph: &CodeGraph,
+    limits: WalkLimits,
+) -> Result<StalenessReport, GraphError> {
+    let walk = walk_project_with_limits(resolved_root, limits)?;
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut added = 0usize;
+    let mut modified = 0usize;
+
+    for file in &walk.files {
+        seen.insert(file.rel_path.as_str());
+        match graph.file_cache.get(&file.rel_path) {
+            None => added += 1,
+            Some(cached) => {
+                if cached.mtime_secs != file.mtime_secs
+                    || cached.size_bytes != file.size_bytes
+                    || cached.language != file.language
+                {
+                    modified += 1;
+                }
+            }
+        }
+    }
+
+    let mut removed = 0usize;
+    for cached_path in graph.file_cache.keys() {
+        if !seen.contains(cached_path.as_str()) {
+            removed += 1;
+        }
+    }
+
+    let stale_files = added + modified + removed;
+    Ok(StalenessReport {
+        stale: stale_files > 0,
+        stale_files,
+        added,
+        modified,
+        removed,
+    })
+}
+
+/// Load persisted `.crew/graph.json` (and compute a cheap [`StalenessReport`]) when `refresh == false`,
+/// or run an incremental rebuild when `refresh == true` (or `force == true`, or no graph exists).
+/// Honors `read_only` (e.g. `--respect-owner`) by building in memory instead of writing `.crew/graph.json`.
+pub fn load_or_refresh_with_options(
+    root: &Path,
+    refresh: bool,
+    force: bool,
+    owner: Option<String>,
+    read_only: bool,
+) -> Result<(CodeGraph, Option<StalenessReport>), GraphError> {
+    let resolved_root = validate_root_dir(root)?;
+    verify_no_symlink_from_root(&resolved_root, GRAPH_REL_PATH)?;
+    check_target_not_symlink_or_dir(&resolved_root.join(GRAPH_DIR_NAME).join(GRAPH_FILE_NAME))?;
+
+    if !refresh && !force {
+        for candidate in [GRAPH_REL_PATH, ".propellerhead-graph/graph.json"] {
+            if candidate != GRAPH_REL_PATH
+                && verify_no_symlink_from_root(&resolved_root, candidate).is_err()
+            {
+                continue;
+            }
+            match read_regular_file_bounded(&resolved_root, candidate, MAX_GRAPH_READ_BYTES) {
+                Ok(bytes) => {
+                    if let Ok(text) = std::str::from_utf8(&bytes) {
+                        if let Ok(val) = parse_json(text) {
+                            if let Ok(graph) = CodeGraph::from_json_val(&val) {
+                                let report =
+                                    check_staleness(&resolved_root, &graph, WalkLimits::default())?;
+                                return Ok((graph, Some(report)));
+                            }
+                        }
+                    }
+                }
+                Err(WalkError::Io { ref source, .. })
+                    if source.kind() == io::ErrorKind::NotFound => {}
+                Err(err) if candidate == GRAPH_REL_PATH => return Err(GraphError::Walk(err)),
+                Err(_) => {}
+            }
+        }
+    }
+
+    let opts = BuildOptions {
+        force,
+        limits: WalkLimits::default(),
+        owner,
+    };
+    let graph = if read_only {
+        build_in_memory(&resolved_root, opts)?
+    } else {
+        build_and_persist(&resolved_root, opts)?
+    };
+    Ok((graph, None))
+}
+
 /// Load persisted `.crew/graph.json` if present (and `force == false`), otherwise
 /// build and persist it cleanly (unless `read_only` is true, in which case build in-memory).
 pub fn load_or_build_with_options(
@@ -889,10 +998,16 @@ impl CodeGraph {
             walk: walk_stats,
         };
 
+        let built_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
         CodeGraph {
             schema: GRAPH_SCHEMA.to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             owner: DEFAULT_OWNER.to_string(),
+            built_at,
             nodes,
             edges,
             file_cache,
@@ -1096,6 +1211,7 @@ impl CodeGraph {
         root_map.insert("schema".to_string(), JsonVal::from(self.schema.as_str()));
         root_map.insert("version".to_string(), JsonVal::from(self.version.as_str()));
         root_map.insert("owner".to_string(), JsonVal::from(self.owner.as_str()));
+        root_map.insert("builtAt".to_string(), JsonVal::from(self.built_at));
         root_map.insert("nodes".to_string(), JsonVal::Arr(nodes_arr));
         root_map.insert("edges".to_string(), JsonVal::Arr(edges_arr));
         root_map.insert("fileCache".to_string(), JsonVal::Obj(cache_map));
@@ -1128,6 +1244,10 @@ impl CodeGraph {
             .and_then(JsonVal::as_str)
             .and_then(|raw| validate_owner_id(raw).ok())
             .unwrap_or_else(|| DEFAULT_OWNER.to_string());
+        let built_at = obj
+            .get("builtAt")
+            .and_then(JsonVal::as_u64)
+            .unwrap_or(0);
 
         let nodes_json = obj
             .get("nodes")
@@ -1348,6 +1468,7 @@ impl CodeGraph {
             schema: schema.to_string(),
             version,
             owner,
+            built_at,
             nodes,
             edges,
             file_cache,
