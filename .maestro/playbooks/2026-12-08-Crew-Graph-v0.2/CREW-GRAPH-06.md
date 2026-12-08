@@ -46,7 +46,7 @@
 
 <!-- MAESTRO:MODEL tier="low" effort="low" reason="Updating README documentation and running final build, test, and binary-size checks are mechanical verification steps." -->
 
-- [ ] Update `README.md` to document the new v0.2 commands (`outline`, `path`, `symbols`, `modules`, `orphans`, `dead-exports`, `overlap`, `subgraph`, `diff`, `batch`, `export`, `externals`, `unresolved`, `stores`, `dataflow`) and flags (`--refresh`, `--direction`, `--tests-only`, `--exclude-tests`, `--strict`, `--stdin`, structured `--json` errors).
+- [x] Update `README.md` to document the new v0.2 commands (`outline`, `path`, `symbols`, `modules`, `orphans`, `dead-exports`, `overlap`, `subgraph`, `diff`, `batch`, `export`, `externals`, `unresolved`, `stores`, `dataflow`) and flags (`--refresh`, `--direction`, `--tests-only`, `--exclude-tests`, `--strict`, `--stdin`, structured `--json` errors).
 
 - [ ] Run full verification gates required by `AGENTS.md`:
   - Confirm `[dependencies]` in `Cargo.toml` is still empty.
