@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub mod dataflow;
 pub mod graph;
 pub mod json;
 pub mod lang;

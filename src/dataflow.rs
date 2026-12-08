@@ -1,0 +1,4401 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::lang::strip::{
+    build_line_starts, is_ident_continue_byte, is_ident_start_byte, is_plain_ident, is_string_tok,
+    lex_tokens, line_for_offset, strip_comments_and_strings, CommentStyle, StrippedSource, Token,
+};
+use crate::walk::Language;
+
+/// Maximum characters stored in [`SinkSite::detail`] so cached graphs and JSON responses stay compact.
+const MAX_DETAIL_CHARS: usize = 96;
+
+/// Classification of a concrete storage, state, network, process, or environment boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SinkKind {
+    DiskWrite,
+    DiskRead,
+    DbWrite,
+    DbRead,
+    MemoryStore,
+    NetworkWrite,
+    NetworkRead,
+    ProcessExec,
+    EnvRead,
+}
+
+impl SinkKind {
+    /// Canonical ordered list of all [`SinkKind`] variants.
+    pub const ALL: &'static [SinkKind] = &[
+        SinkKind::DiskWrite,
+        SinkKind::DiskRead,
+        SinkKind::DbWrite,
+        SinkKind::DbRead,
+        SinkKind::MemoryStore,
+        SinkKind::NetworkWrite,
+        SinkKind::NetworkRead,
+        SinkKind::ProcessExec,
+        SinkKind::EnvRead,
+    ];
+
+    /// Canonical kebab-case identifier used in `.crew/graph.json` and `--json` output.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SinkKind::DiskWrite => "disk-write",
+            SinkKind::DiskRead => "disk-read",
+            SinkKind::DbWrite => "db-write",
+            SinkKind::DbRead => "db-read",
+            SinkKind::MemoryStore => "memory-store",
+            SinkKind::NetworkWrite => "network-write",
+            SinkKind::NetworkRead => "network-read",
+            SinkKind::ProcessExec => "process-exec",
+            SinkKind::EnvRead => "env-read",
+        }
+    }
+
+    /// Parse a kebab-case or snake_case identifier into [`SinkKind`].
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "disk-write" | "disk_write" | "diskwrite" => Some(SinkKind::DiskWrite),
+            "disk-read" | "disk_read" | "diskread" => Some(SinkKind::DiskRead),
+            "db-write" | "db_write" | "dbwrite" => Some(SinkKind::DbWrite),
+            "db-read" | "db_read" | "dbread" => Some(SinkKind::DbRead),
+            "memory-store" | "memory_store" | "memorystore" => Some(SinkKind::MemoryStore),
+            "network-write" | "network_write" | "networkwrite" => Some(SinkKind::NetworkWrite),
+            "network-read" | "network_read" | "networkread" => Some(SinkKind::NetworkRead),
+            "process-exec" | "process_exec" | "processexec" => Some(SinkKind::ProcessExec),
+            "env-read" | "env_read" | "envread" => Some(SinkKind::EnvRead),
+            _ => None,
+        }
+    }
+
+    /// Parse a persisted schema identifier into [`SinkKind`].
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::parse(id)
+    }
+
+    /// Returns `true` when this boundary acts as an external data source (`env-read`, `disk-read`, `db-read`, `network-read`).
+    pub fn is_source(self) -> bool {
+        matches!(
+            self,
+            SinkKind::EnvRead | SinkKind::DiskRead | SinkKind::DbRead | SinkKind::NetworkRead
+        )
+    }
+
+    /// Returns `true` when this boundary mutates state, storage, network, or spawns a process.
+    pub fn is_effect_sink(self) -> bool {
+        matches!(
+            self,
+            SinkKind::DiskWrite
+                | SinkKind::DbWrite
+                | SinkKind::MemoryStore
+                | SinkKind::NetworkWrite
+                | SinkKind::ProcessExec
+        )
+    }
+}
+
+/// Precision tag attached to detected sinks and cross-function flow edges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FlowConfidence {
+    /// Explicit local call or state mutation directly inside the function/file.
+    Direct,
+    /// Composed via cross-function parameter/call/return summary propagation.
+    Summary,
+    /// Pattern or lexical match (such as an SQL string literal or heuristic ORM/collection mutation).
+    Heuristic,
+}
+
+impl FlowConfidence {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FlowConfidence::Direct => "direct",
+            FlowConfidence::Summary => "summary",
+            FlowConfidence::Heuristic => "heuristic",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "direct" => Some(FlowConfidence::Direct),
+            "summary" => Some(FlowConfidence::Summary),
+            "heuristic" => Some(FlowConfidence::Heuristic),
+            _ => None,
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::parse(id)
+    }
+
+    /// Combine two flow confidences along a multi-hop edge (`Heuristic` weakens `Summary`, which weakens `Direct`).
+    pub fn compose(self, other: Self) -> Self {
+        match (self, other) {
+            (FlowConfidence::Heuristic, _) | (_, FlowConfidence::Heuristic) => {
+                FlowConfidence::Heuristic
+            }
+            (FlowConfidence::Summary, _) | (_, FlowConfidence::Summary) => FlowConfidence::Summary,
+            (FlowConfidence::Direct, FlowConfidence::Direct) => FlowConfidence::Direct,
+        }
+    }
+}
+
+/// Direction of cross-function dataflow traversal (`in`, `out`, or `both`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FlowDirection {
+    /// Backward (`in`): upstream callers and data sources feeding into the symbol.
+    In,
+    /// Forward (`out`): downstream callees and terminal storage/network/process sinks reached from the symbol.
+    Out,
+    /// Both backward (`in`) and forward (`out`).
+    #[default]
+    Both,
+}
+
+impl FlowDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FlowDirection::In => "in",
+            FlowDirection::Out => "out",
+            FlowDirection::Both => "both",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "in" | "backward" | "upstream" => Some(FlowDirection::In),
+            "out" | "forward" | "downstream" => Some(FlowDirection::Out),
+            "both" => Some(FlowDirection::Both),
+            _ => None,
+        }
+    }
+}
+
+/// Concrete storage, in-memory state, network, process, or environment site in a source file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SinkSite {
+    pub file: String,
+    pub function: Option<String>,
+    pub line: usize,
+    pub kind: SinkKind,
+    pub api: String,
+    pub confidence: FlowConfidence,
+    pub detail: String,
+}
+
+/// Outgoing call inside a [`FunctionSummary`] body with parameter-to-argument flow mapping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallFlow {
+    pub callee: String,
+    pub line: usize,
+    /// Sorted `(callee_arg_index, caller_param_index)` pairs showing which caller parameter indices
+    /// (or local variables derived from them via `1..N` local assignments) flow into `callee` arguments.
+    pub arg_param_indices: Vec<(usize, usize)>,
+}
+
+/// Lightweight lexical summary of a named function or method definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionSummary {
+    pub file: String,
+    pub name: String,
+    pub line: usize,
+    pub end_line: usize,
+    pub params: Vec<String>,
+    pub calls: Vec<CallFlow>,
+    pub sinks: Vec<SinkSite>,
+    pub returns_params: Vec<usize>,
+    pub mutates_state: Vec<String>,
+}
+
+/// Extracted per-file function summaries and concrete sink/source sites.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileDataflow {
+    pub functions: Vec<FunctionSummary>,
+    pub sinks: Vec<SinkSite>,
+}
+
+#[derive(Debug, Clone)]
+struct RawFuncSpan {
+    name: String,
+    line: usize,
+    end_line: usize,
+    params: Vec<String>,
+    body_start_byte: usize,
+    body_end_byte: usize,
+    body_tok_start: usize,
+    body_tok_end: usize,
+    is_expr_body: bool,
+}
+
+#[derive(Debug, Default)]
+struct ModuleStateInfo {
+    /// Definitely stateful module/package-level globals (`static mut`, `LazyLock`, `Mutex`, `new Map`, `let`, module dicts/maps).
+    globals: BTreeSet<String>,
+    /// Module-level object/array literals (`const CACHE = {}`) that only count as `MemoryStore` when mutated.
+    candidate_collections: BTreeSet<String>,
+    /// Top-level declaration sink sites (`function: None`).
+    decl_sinks: Vec<SinkSite>,
+}
+
+/// Extract [`FunctionSummary`] and [`SinkSite`] records from `src` for `language` without comment false positives.
+pub fn analyze_file_dataflow(rel_path: &str, language: Language, src: &str) -> FileDataflow {
+    let sfc_buf;
+    let effective_src: &str = match language {
+        Language::Vue | Language::Svelte => {
+            sfc_buf = mask_sfc_to_script_only(src, false);
+            &sfc_buf
+        }
+        Language::Astro => {
+            sfc_buf = mask_sfc_to_script_only(src, true);
+            &sfc_buf
+        }
+        _ => src,
+    };
+
+    let comment_style = comment_style_for_language(language);
+    let stripped = strip_comments_and_strings(effective_src, comment_style);
+    let line_starts = build_line_starts(&stripped.masked);
+    let all_tokens = lex_tokens(&stripped);
+
+    let code_tokens: Vec<Token<'_>> = all_tokens
+        .iter()
+        .copied()
+        .filter(|t| t.text != "\n")
+        .collect();
+
+    let raw_funcs = if is_brace_scoped_language(language) {
+        extract_brace_functions(&code_tokens, &line_starts, language)
+    } else if language == Language::Python {
+        extract_python_functions(&all_tokens, &code_tokens, effective_src, &line_starts)
+    } else {
+        Vec::new()
+    };
+
+    let mod_state = detect_module_state(
+        rel_path,
+        language,
+        &all_tokens,
+        &code_tokens,
+        effective_src,
+        &line_starts,
+        &raw_funcs,
+    );
+
+    let mut all_sinks: Vec<SinkSite> = mod_state.decl_sinks;
+
+    // 1. Concrete API call & environment sinks across non-comment tokens.
+    let api_sinks = detect_api_sinks(
+        rel_path,
+        language,
+        &code_tokens,
+        &stripped,
+        &line_starts,
+        &raw_funcs,
+    );
+    all_sinks.extend(api_sinks);
+
+    // 2. SQL DML/DDL string literals from `stripped.literals` (never matches inside comments).
+    let sql_sinks = detect_sql_literal_sinks(rel_path, &stripped, &raw_funcs, &all_sinks);
+    all_sinks.extend(sql_sinks);
+
+    // 3. Build per-function summaries (intra-function taint, CallFlow, returns_params, mutates_state).
+    let mut functions: Vec<FunctionSummary> = Vec::with_capacity(raw_funcs.len());
+    for (fn_idx, rf) in raw_funcs.iter().enumerate() {
+        let mut summary = build_function_summary(
+            rel_path,
+            language,
+            rf,
+            fn_idx,
+            &raw_funcs,
+            &code_tokens,
+            &line_starts,
+            &mod_state.globals,
+            &mod_state.candidate_collections,
+        );
+        for sink in &summary.sinks {
+            all_sinks.push(sink.clone());
+        }
+        // Attach API/SQL sinks whose innermost enclosing function is `rf`.
+        for sink in &all_sinks {
+            if sink.function.as_deref() == Some(rf.name.as_str())
+                && sink.line >= rf.line
+                && sink.line <= rf.end_line
+                && !summary.sinks.iter().any(|s| {
+                    s.line == sink.line && s.kind == sink.kind && s.api == sink.api
+                })
+            {
+                // Verify innermost span when same-named overloaded/nested functions exist in one file.
+                if innermost_func_index(&raw_funcs, sink.line) == Some(fn_idx) {
+                    summary.sinks.push(sink.clone());
+                }
+            }
+        }
+        normalize_sinks(&mut summary.sinks);
+        functions.push(summary);
+    }
+
+    functions.sort_by(|a, b| {
+        a.line
+            .cmp(&b.line)
+            .then_with(|| a.end_line.cmp(&b.end_line))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    normalize_sinks(&mut all_sinks);
+
+    FileDataflow {
+        functions,
+        sinks: all_sinks,
+    }
+}
+
+fn comment_style_for_language(language: Language) -> CommentStyle {
+    match language {
+        Language::JavaScript
+        | Language::TypeScript
+        | Language::Vue
+        | Language::Svelte
+        | Language::Astro => CommentStyle::JsTs,
+        Language::Rust => CommentStyle::Rust,
+        Language::Python => CommentStyle::Python,
+        Language::Go => CommentStyle::Go,
+        Language::Java
+        | Language::Kotlin
+        | Language::Scala
+        | Language::C
+        | Language::Cpp
+        | Language::ObjC
+        | Language::CSharp
+        | Language::Swift
+        | Language::Dart
+        | Language::Zig
+        | Language::Protobuf => CommentStyle::CStyle,
+        Language::Php | Language::Terraform => CommentStyle::CAndHash,
+        Language::Ruby | Language::Elixir | Language::Shell => CommentStyle::Hash,
+        Language::Lua => CommentStyle::Lua,
+    }
+}
+
+fn is_brace_scoped_language(language: Language) -> bool {
+    matches!(
+        language,
+        Language::Rust
+            | Language::JavaScript
+            | Language::TypeScript
+            | Language::Vue
+            | Language::Svelte
+            | Language::Astro
+            | Language::Go
+            | Language::Java
+            | Language::Kotlin
+            | Language::Scala
+            | Language::C
+            | Language::Cpp
+            | Language::ObjC
+            | Language::CSharp
+            | Language::Swift
+            | Language::Dart
+            | Language::Php
+            | Language::Zig
+    )
+}
+
+fn is_js_like(language: Language) -> bool {
+    matches!(
+        language,
+        Language::JavaScript
+            | Language::TypeScript
+            | Language::Vue
+            | Language::Svelte
+            | Language::Astro
+    )
+}
+
+/// Preserve exact byte offsets and `\n` positions for Vue/Svelte/Astro while masking template/HTML
+/// bytes outside frontmatter and `<script>` blocks to `' '`.
+fn mask_sfc_to_script_only(src: &str, allow_frontmatter: bool) -> String {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = vec![b' '; len];
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            out[idx] = b'\n';
+        }
+    }
+
+    let mut cursor = 0usize;
+    if allow_frontmatter {
+        let stripped_bom = src.strip_prefix('\u{feff}').unwrap_or(src);
+        let bom_len = len - stripped_bom.len();
+        let mut off = bom_len;
+        for raw_line in src[bom_len..].split_inclusive('\n') {
+            let trimmed = raw_line.trim_end_matches(['\r', '\n']).trim();
+            if trimmed.is_empty() {
+                off += raw_line.len();
+                continue;
+            }
+            if trimmed == "---" {
+                let code_start = off + raw_line.len();
+                let mut inner_off = code_start;
+                for inner_line in src[code_start..].split_inclusive('\n') {
+                    let inner_trim = inner_line.trim_end_matches(['\r', '\n']).trim();
+                    if inner_trim == "---" {
+                        out[code_start..inner_off].copy_from_slice(&bytes[code_start..inner_off]);
+                        cursor = inner_off + inner_line.len();
+                        break;
+                    }
+                    inner_off += inner_line.len();
+                }
+            }
+            break;
+        }
+    }
+
+    let mut i = cursor;
+    while i < len {
+        if i + 4 <= len && &bytes[i..i + 4] == b"<!--" {
+            i += 4;
+            while i + 3 <= len && &bytes[i..i + 3] != b"-->" {
+                i += 1;
+            }
+            i = (i + 3).min(len);
+            continue;
+        }
+
+        if bytes[i] == b'<'
+            && i + 7 <= len
+            && bytes[i + 1..i + 7].eq_ignore_ascii_case(b"script")
+            && (i + 7 == len
+                || bytes[i + 7].is_ascii_whitespace()
+                || bytes[i + 7] == b'>'
+                || bytes[i + 7] == b'/')
+        {
+            let open_start = i;
+            let mut tag_end = i + 7;
+            let mut quote: u8 = 0;
+            while tag_end < len {
+                let c = bytes[tag_end];
+                if quote != 0 {
+                    if c == quote {
+                        quote = 0;
+                    }
+                } else if c == b'"' || c == b'\'' {
+                    quote = c;
+                } else if c == b'>' {
+                    break;
+                }
+                tag_end += 1;
+            }
+            if tag_end >= len {
+                break;
+            }
+            let open_tag = &src[open_start..=tag_end];
+            if open_tag.trim_end_matches('>').trim_end().ends_with('/') {
+                i = tag_end + 1;
+                continue;
+            }
+            let content_start = tag_end + 1;
+            let mut close_pos = content_start;
+            let mut found_close = None;
+            while close_pos + 9 <= len {
+                if bytes[close_pos] == b'<'
+                    && bytes[close_pos + 1] == b'/'
+                    && bytes[close_pos + 2..close_pos + 8].eq_ignore_ascii_case(b"script")
+                    && (bytes[close_pos + 8] == b'>' || bytes[close_pos + 8].is_ascii_whitespace())
+                {
+                    found_close = Some(close_pos);
+                    break;
+                }
+                close_pos += 1;
+            }
+            if let Some(content_end) = found_close {
+                out[content_start..content_end]
+                    .copy_from_slice(&bytes[content_start..content_end]);
+                let mut after_close = content_end + 8;
+                while after_close < len && bytes[after_close] != b'>' {
+                    after_close += 1;
+                }
+                i = (after_close + 1).min(len);
+                continue;
+            }
+            break;
+        }
+        i += 1;
+    }
+
+    String::from_utf8(out)
+        .unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned())
+}
+
+fn is_var_ident(s: &str, language: Language) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    if language == Language::Php {
+        if bytes[0] == b'$' {
+            return bytes.len() > 1 && is_plain_ident(&s[1..]);
+        }
+        return is_plain_ident(s);
+    }
+    if is_js_like(language) {
+        return is_ident_start_byte(bytes[0])
+            && bytes[1..].iter().all(|&b| is_ident_continue_byte(b));
+    }
+    is_plain_ident(s)
+}
+
+fn is_control_or_non_fn_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "if"
+            | "else"
+            | "elif"
+            | "elsif"
+            | "for"
+            | "foreach"
+            | "while"
+            | "loop"
+            | "match"
+            | "switch"
+            | "case"
+            | "catch"
+            | "except"
+            | "try"
+            | "finally"
+            | "return"
+            | "throw"
+            | "raise"
+            | "yield"
+            | "await"
+            | "async"
+            | "typeof"
+            | "instanceof"
+            | "sizeof"
+            | "alignof"
+            | "decltype"
+            | "nameof"
+            | "delete"
+            | "void"
+            | "new"
+            | "super"
+            | "this"
+            | "self"
+            | "Self"
+            | "fn"
+            | "func"
+            | "function"
+            | "fun"
+            | "def"
+            | "class"
+            | "struct"
+            | "enum"
+            | "trait"
+            | "interface"
+            | "impl"
+            | "type"
+            | "mod"
+            | "module"
+            | "namespace"
+            | "package"
+            | "use"
+            | "import"
+            | "export"
+            | "from"
+            | "where"
+            | "with"
+            | "using"
+            | "lock"
+            | "synchronized"
+            | "fixed"
+            | "checked"
+            | "unchecked"
+            | "unsafe"
+            | "const"
+            | "static"
+            | "let"
+            | "var"
+            | "val"
+            | "mut"
+            | "pub"
+            | "public"
+            | "private"
+            | "protected"
+            | "internal"
+            | "Some"
+            | "None"
+            | "Ok"
+            | "Err"
+    )
+}
+
+struct DelimMaps {
+    close_paren: Vec<Option<usize>>,
+    close_brace: Vec<Option<usize>>,
+    close_bracket: Vec<Option<usize>>,
+    brace_depth: Vec<usize>,
+}
+
+fn build_delim_maps(toks: &[Token<'_>]) -> DelimMaps {
+    let n = toks.len();
+    let mut close_paren = vec![None; n];
+    let mut close_brace = vec![None; n];
+    let mut close_bracket = vec![None; n];
+    let mut brace_depth = vec![0usize; n];
+
+    let mut p_stack = Vec::new();
+    let mut b_stack = Vec::new();
+    let mut k_stack = Vec::new();
+
+    for (idx, tok) in toks.iter().enumerate() {
+        brace_depth[idx] = b_stack.len();
+        match tok.text {
+            "(" => p_stack.push(idx),
+            ")" => {
+                if let Some(open) = p_stack.pop() {
+                    close_paren[open] = Some(idx);
+                }
+            }
+            "{" => b_stack.push(idx),
+            "}" => {
+                if let Some(open) = b_stack.pop() {
+                    close_brace[open] = Some(idx);
+                }
+            }
+            "[" => k_stack.push(idx),
+            "]" => {
+                if let Some(open) = k_stack.pop() {
+                    close_bracket[open] = Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    DelimMaps {
+        close_paren,
+        close_brace,
+        close_bracket,
+        brace_depth,
+    }
+}
+
+/// Skip balanced `< ... >` generic parameter lists, ignoring `->` and `=>` arrows.
+fn skip_angle_generics(toks: &[Token<'_>], start: usize) -> Option<usize> {
+    if start >= toks.len() || toks[start].text != "<" {
+        return Some(start);
+    }
+    let mut depth = 1usize;
+    let mut j = start + 1;
+    let limit = (start + 128).min(toks.len());
+    while j < limit && depth > 0 {
+        let t = toks[j].text;
+        let prev = toks[j - 1].text;
+        if t == "<" {
+            depth += 1;
+        } else if t == ">" && prev != "-" && prev != "=" {
+            depth -= 1;
+        } else if t == ";" || t == "{" || t == "}" {
+            return None;
+        }
+        j += 1;
+    }
+    if depth == 0 {
+        Some(j)
+    } else {
+        None
+    }
+}
+
+/// Locate the opening `{` of a function body starting at `after_params`, failing if `;` appears first.
+fn find_body_open_brace(
+    toks: &[Token<'_>],
+    delims: &DelimMaps,
+    mut j: usize,
+) -> Option<usize> {
+    let limit = (j + 128).min(toks.len());
+    while j < limit {
+        match toks[j].text {
+            "{" => return Some(j),
+            ";" | "}" => return None,
+            "(" => {
+                j = delims.close_paren[j]? + 1;
+            }
+            "[" => {
+                j = delims.close_bracket[j]? + 1;
+            }
+            "<" => {
+                if let Some(next_j) = skip_angle_generics(toks, j) {
+                    j = next_j;
+                } else {
+                    j += 1;
+                }
+            }
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+fn find_expr_body_end(toks: &[Token<'_>], delims: &DelimMaps, mut j: usize) -> usize {
+    while j < toks.len() {
+        match toks[j].text {
+            ";" | "}" => return j,
+            "(" => {
+                if let Some(c) = delims.close_paren[j] {
+                    j = c + 1;
+                } else {
+                    j += 1;
+                }
+            }
+            "[" => {
+                if let Some(c) = delims.close_bracket[j] {
+                    j = c + 1;
+                } else {
+                    j += 1;
+                }
+            }
+            "{" => {
+                if let Some(c) = delims.close_brace[j] {
+                    j = c + 1;
+                } else {
+                    j += 1;
+                }
+            }
+            _ => j += 1,
+        }
+    }
+    toks.len()
+}
+
+fn extract_brace_functions(
+    toks: &[Token<'_>],
+    line_starts: &[usize],
+    language: Language,
+) -> Vec<RawFuncSpan> {
+    let delims = build_delim_maps(toks);
+    let mut out: Vec<RawFuncSpan> = Vec::new();
+    let mut class_body_braces: BTreeSet<usize> = BTreeSet::new();
+    let mut active_fn_ends: Vec<usize> = Vec::new();
+
+    for (idx, tok) in toks.iter().enumerate() {
+        if matches!(
+            tok.text,
+            "class" | "struct" | "impl" | "trait" | "interface" | "object" | "extension"
+        ) {
+            let mut k = idx + 1;
+            let limit = (idx + 48).min(toks.len());
+            while k < limit {
+                if toks[k].text == "{" {
+                    class_body_braces.insert(k);
+                    break;
+                }
+                if toks[k].text == ";" {
+                    break;
+                }
+                k += 1;
+            }
+        }
+    }
+
+    let mut enclosing_brace_open = vec![None; toks.len()];
+    let mut b_stack: Vec<usize> = Vec::new();
+    for (idx, tok) in toks.iter().enumerate() {
+        enclosing_brace_open[idx] = b_stack.last().copied();
+        if tok.text == "{" {
+            b_stack.push(idx);
+        } else if tok.text == "}" {
+            b_stack.pop();
+        }
+    }
+
+    let mut i = 0usize;
+    while i < toks.len() {
+        while let Some(&end_idx) = active_fn_ends.last() {
+            if i > end_idx {
+                active_fn_ends.pop();
+            } else {
+                break;
+            }
+        }
+        let inside_fn_body = !active_fn_ends.is_empty();
+        let t = toks[i].text;
+
+        // 1. Rust & Zig `fn <name>`
+        if t == "fn" && matches!(language, Language::Rust | Language::Zig) {
+            let mut name_idx = i + 1;
+            // Handle Rust raw identifier `r#foo` tokenized as `r`, `#`, `foo`.
+            if language == Language::Rust
+                && name_idx + 2 < toks.len()
+                && toks[name_idx].text == "r"
+                && toks[name_idx + 1].text == "#"
+                && is_plain_ident(toks[name_idx + 2].text)
+            {
+                name_idx += 2;
+            }
+            if name_idx < toks.len() && is_plain_ident(toks[name_idx].text) {
+                let name = toks[name_idx].text.to_string();
+                if let Some(p_idx) = skip_angle_generics(toks, name_idx + 1) {
+                    if p_idx < toks.len() && toks[p_idx].text == "(" {
+                        if let Some(close_p) = delims.close_paren[p_idx] {
+                            if let Some(open_b) =
+                                find_body_open_brace(toks, &delims, close_p + 1)
+                            {
+                                if let Some(close_b) = delims.close_brace[open_b] {
+                                    let params =
+                                        extract_param_names(&toks[p_idx + 1..close_p], language);
+                                    push_brace_func(
+                                        &mut out,
+                                        &mut active_fn_ends,
+                                        toks,
+                                        line_starts,
+                                        name,
+                                        i,
+                                        params,
+                                        open_b,
+                                        close_b,
+                                    );
+                                    i = open_b + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Go & Swift `func`
+        if t == "func" && matches!(language, Language::Go | Language::Swift) {
+            let mut j = i + 1;
+            if language == Language::Go && j < toks.len() && toks[j].text == "(" {
+                if let Some(after_recv) = delims.close_paren[j] {
+                    j = after_recv + 1;
+                }
+            }
+            if j < toks.len()
+                && is_plain_ident(toks[j].text)
+                && !is_control_or_non_fn_keyword(toks[j].text)
+            {
+                let name = toks[j].text.to_string();
+                let mut p_idx = j + 1;
+                if language == Language::Go && p_idx < toks.len() && toks[p_idx].text == "[" {
+                    if let Some(close_k) = delims.close_bracket[p_idx] {
+                        p_idx = close_k + 1;
+                    }
+                } else if language == Language::Swift {
+                    if let Some(after_g) = skip_angle_generics(toks, p_idx) {
+                        p_idx = after_g;
+                    }
+                }
+                if p_idx < toks.len() && toks[p_idx].text == "(" {
+                    if let Some(close_p) = delims.close_paren[p_idx] {
+                        if let Some(open_b) = find_body_open_brace(toks, &delims, close_p + 1) {
+                            if let Some(close_b) = delims.close_brace[open_b] {
+                                let params =
+                                    extract_param_names(&toks[p_idx + 1..close_p], language);
+                                push_brace_func(
+                                    &mut out,
+                                    &mut active_fn_ends,
+                                    toks,
+                                    line_starts,
+                                    name,
+                                    i,
+                                    params,
+                                    open_b,
+                                    close_b,
+                                );
+                                i = open_b + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. JS/TS/SFC & PHP `function`
+        if t == "function" && (is_js_like(language) || language == Language::Php) {
+            let mut j = i + 1;
+            if j < toks.len() && (toks[j].text == "*" || toks[j].text == "&") {
+                j += 1;
+            }
+            if j < toks.len()
+                && is_var_ident(toks[j].text, language)
+                && !is_control_or_non_fn_keyword(toks[j].text)
+            {
+                let name = toks[j].text.to_string();
+                let p_opt = skip_angle_generics(toks, j + 1);
+                if let Some(p_idx) = p_opt {
+                    if p_idx < toks.len() && toks[p_idx].text == "(" {
+                        if let Some(close_p) = delims.close_paren[p_idx] {
+                            if let Some(open_b) =
+                                find_body_open_brace(toks, &delims, close_p + 1)
+                            {
+                                if let Some(close_b) = delims.close_brace[open_b] {
+                                    let params =
+                                        extract_param_names(&toks[p_idx + 1..close_p], language);
+                                    push_brace_func(
+                                        &mut out,
+                                        &mut active_fn_ends,
+                                        toks,
+                                        line_starts,
+                                        name,
+                                        i,
+                                        params,
+                                        open_b,
+                                        close_b,
+                                    );
+                                    i = open_b + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Kotlin `fun` & Scala `def`
+        if (t == "fun" && language == Language::Kotlin)
+            || (t == "def" && language == Language::Scala)
+        {
+            let mut j = i + 1;
+            if let Some(after_g) = skip_angle_generics(toks, j) {
+                j = after_g;
+            }
+            if j + 2 < toks.len()
+                && is_plain_ident(toks[j].text)
+                && toks[j + 1].text == "."
+                && is_plain_ident(toks[j + 2].text)
+            {
+                j += 2;
+            }
+            if j < toks.len() && is_plain_ident(toks[j].text) {
+                let name = toks[j].text.to_string();
+                let mut p_idx = j + 1;
+                if p_idx < toks.len() && toks[p_idx].text == "[" {
+                    if let Some(ck) = delims.close_bracket[p_idx] {
+                        p_idx = ck + 1;
+                    }
+                } else if let Some(after_g) = skip_angle_generics(toks, p_idx) {
+                    p_idx = after_g;
+                }
+                let (params, after_params) = if p_idx < toks.len() && toks[p_idx].text == "(" {
+                    if let Some(close_p) = delims.close_paren[p_idx] {
+                        (
+                            extract_param_names(&toks[p_idx + 1..close_p], language),
+                            close_p + 1,
+                        )
+                    } else {
+                        (Vec::new(), p_idx + 1)
+                    }
+                } else {
+                    (Vec::new(), p_idx)
+                };
+                if let Some(open_b) = find_body_open_brace(toks, &delims, after_params) {
+                    if let Some(close_b) = delims.close_brace[open_b] {
+                        push_brace_func(
+                            &mut out,
+                            &mut active_fn_ends,
+                            toks,
+                            line_starts,
+                            name,
+                            i,
+                            params,
+                            open_b,
+                            close_b,
+                        );
+                        i = open_b + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // 5. JS/TS arrow functions & assigned function expressions:
+        //    `const|let|var name [: Type] = [async] (...) => ...` or `exports.name = (...) => ...`
+        if is_js_like(language) {
+            if let Some((decl_idx, name, rhs_idx)) = match_js_assigned_fn_lhs(toks, &delims, i) {
+                if let Some((params, body_start, body_end, is_expr, next_cursor)) =
+                    match_js_assigned_fn_rhs(toks, &delims, rhs_idx, language)
+                {
+                    if body_start <= body_end && body_start < toks.len() {
+                        let start_line = line_for_offset(line_starts, toks[decl_idx].start);
+                        let end_tok = body_end.min(toks.len() - 1);
+                        let end_line =
+                            line_for_offset(line_starts, toks[end_tok].start).max(start_line);
+                        let body_start_byte = toks[body_start].start;
+                        let body_end_byte = toks[end_tok].start + toks[end_tok].text.len();
+                        out.push(RawFuncSpan {
+                            name,
+                            line: start_line,
+                            end_line,
+                            params,
+                            body_start_byte,
+                            body_end_byte,
+                            body_tok_start: body_start,
+                            body_tok_end: body_end,
+                            is_expr_body: is_expr,
+                        });
+                        active_fn_ends.push(body_end);
+                        i = next_cursor;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // 6. JS/TS class methods (`class Foo { async save(x) { ... } }`)
+        if is_js_like(language)
+            && !inside_fn_body
+            && enclosing_brace_open[i].is_some_and(|b| class_body_braces.contains(&b))
+            && is_var_ident(t, language)
+            && !is_control_or_non_fn_keyword(t)
+            && !matches!(t, "readonly" | "declare" | "abstract" | "override" | "get" | "set")
+        {
+            let prev = if i > 0 { toks[i - 1].text } else { "" };
+            if !matches!(prev, "." | "=" | ":") {
+                if let Some(p_idx) = skip_angle_generics(toks, i + 1) {
+                    if p_idx < toks.len() && toks[p_idx].text == "(" {
+                        if let Some(close_p) = delims.close_paren[p_idx] {
+                            if let Some(open_b) =
+                                find_body_open_brace(toks, &delims, close_p + 1)
+                            {
+                                if let Some(close_b) = delims.close_brace[open_b] {
+                                    let params =
+                                        extract_param_names(&toks[p_idx + 1..close_p], language);
+                                    push_brace_func(
+                                        &mut out,
+                                        &mut active_fn_ends,
+                                        toks,
+                                        line_starts,
+                                        t.to_string(),
+                                        i,
+                                        params,
+                                        open_b,
+                                        close_b,
+                                    );
+                                    i = open_b + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 7. C / C++ / ObjC / Java / C# / Dart typed function & method declarations
+        if !inside_fn_body
+            && matches!(
+                language,
+                Language::Java
+                    | Language::CSharp
+                    | Language::C
+                    | Language::Cpp
+                    | Language::ObjC
+                    | Language::Dart
+            )
+            && is_plain_ident(t)
+            && !is_control_or_non_fn_keyword(t)
+            && i > 0
+        {
+            let prev = toks[i - 1].text;
+            let looks_like_decl_prefix = is_plain_ident(prev)
+                || matches!(prev, ">" | "]" | "*" | "&" | "?" | ":");
+            if looks_like_decl_prefix {
+                if let Some(p_idx) = skip_angle_generics(toks, i + 1) {
+                    if p_idx < toks.len() && toks[p_idx].text == "(" {
+                        if let Some(close_p) = delims.close_paren[p_idx] {
+                            if let Some(open_b) =
+                                find_body_open_brace(toks, &delims, close_p + 1)
+                            {
+                                if let Some(close_b) = delims.close_brace[open_b] {
+                                    let params =
+                                        extract_param_names(&toks[p_idx + 1..close_p], language);
+                                    push_brace_func(
+                                        &mut out,
+                                        &mut active_fn_ends,
+                                        toks,
+                                        line_starts,
+                                        t.to_string(),
+                                        i,
+                                        params,
+                                        open_b,
+                                        close_b,
+                                    );
+                                    i = open_b + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        i += 1;
+    }
+
+    let _ = delims.brace_depth;
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_brace_func(
+    out: &mut Vec<RawFuncSpan>,
+    active_fn_ends: &mut Vec<usize>,
+    toks: &[Token<'_>],
+    line_starts: &[usize],
+    name: String,
+    decl_idx: usize,
+    params: Vec<String>,
+    open_b: usize,
+    close_b: usize,
+) {
+    let line = line_for_offset(line_starts, toks[decl_idx].start);
+    let end_line = line_for_offset(line_starts, toks[close_b].start).max(line);
+    let body_start_byte = toks[open_b].start;
+    let body_end_byte = toks[close_b].start + toks[close_b].text.len();
+    out.push(RawFuncSpan {
+        name,
+        line,
+        end_line,
+        params,
+        body_start_byte,
+        body_end_byte,
+        body_tok_start: open_b + 1,
+        body_tok_end: close_b,
+        is_expr_body: false,
+    });
+    active_fn_ends.push(close_b);
+}
+
+fn match_js_assigned_fn_lhs(
+    toks: &[Token<'_>],
+    delims: &DelimMaps,
+    i: usize,
+) -> Option<(usize, String, usize)> {
+    // `(const|let|var) <name> [: Type] =`
+    if matches!(toks[i].text, "const" | "let" | "var")
+        && i + 2 < toks.len()
+        && is_var_ident(toks[i + 1].text, Language::TypeScript)
+        && !is_control_or_non_fn_keyword(toks[i + 1].text)
+    {
+        let name = toks[i + 1].text.to_string();
+        let mut j = i + 2;
+        if j < toks.len() && toks[j].text == ":" {
+            j += 1;
+            let limit = (j + 48).min(toks.len());
+            while j < limit && toks[j].text != "=" && toks[j].text != ";" {
+                match toks[j].text {
+                    "(" => j = delims.close_paren[j]? + 1,
+                    "[" => j = delims.close_bracket[j]? + 1,
+                    "{" => j = delims.close_brace[j]? + 1,
+                    "<" => j = skip_angle_generics(toks, j).unwrap_or(j + 1),
+                    _ => j += 1,
+                }
+            }
+        }
+        if j < toks.len()
+            && toks[j].text == "="
+            && (j + 1 >= toks.len() || (toks[j + 1].text != "=" && toks[j + 1].text != ">"))
+        {
+            return Some((i, name, j + 1));
+        }
+    }
+
+    // `exports.<name> =` or `module.exports.<name> =`
+    if toks[i].text == "exports"
+        && i + 3 < toks.len()
+        && toks[i + 1].text == "."
+        && is_var_ident(toks[i + 2].text, Language::JavaScript)
+        && toks[i + 3].text == "="
+        && (i + 4 >= toks.len() || toks[i + 4].text != "=")
+    {
+        return Some((i, toks[i + 2].text.to_string(), i + 4));
+    }
+
+    None
+}
+
+fn match_js_assigned_fn_rhs(
+    toks: &[Token<'_>],
+    delims: &DelimMaps,
+    mut j: usize,
+    language: Language,
+) -> Option<(Vec<String>, usize, usize, bool, usize)> {
+    if j >= toks.len() {
+        return None;
+    }
+    if toks[j].text == "async" {
+        j += 1;
+    }
+    if j >= toks.len() {
+        return None;
+    }
+
+    // `function [*] [optName] [<...>] ( <params> ) [: Ret] { <body> }`
+    if toks[j].text == "function" {
+        j += 1;
+        if j < toks.len() && toks[j].text == "*" {
+            j += 1;
+        }
+        if j < toks.len() && is_var_ident(toks[j].text, language) {
+            j += 1;
+        }
+        j = skip_angle_generics(toks, j)?;
+        if j < toks.len() && toks[j].text == "(" {
+            let close_p = delims.close_paren[j]?;
+            let open_b = find_body_open_brace(toks, delims, close_p + 1)?;
+            let close_b = delims.close_brace[open_b]?;
+            let params = extract_param_names(&toks[j + 1..close_p], language);
+            return Some((params, open_b + 1, close_b, false, open_b + 1));
+        }
+        return None;
+    }
+
+    // `[<...>] ( <params> ) [: Ret] => ( { <body> } | <expr> )`
+    let after_gen = skip_angle_generics(toks, j).unwrap_or(j);
+    if after_gen < toks.len() && toks[after_gen].text == "(" {
+        let close_p = delims.close_paren[after_gen]?;
+        let params = extract_param_names(&toks[after_gen + 1..close_p], language);
+        let mut k = close_p + 1;
+        if k < toks.len() && toks[k].text == ":" {
+            k += 1;
+            let limit = (k + 48).min(toks.len());
+            while k < limit {
+                if k + 1 < toks.len() && toks[k].text == "=" && toks[k + 1].text == ">" {
+                    break;
+                }
+                if toks[k].text == ";" {
+                    return None;
+                }
+                match toks[k].text {
+                    "(" => k = delims.close_paren[k]? + 1,
+                    "[" => k = delims.close_bracket[k]? + 1,
+                    "{" => k = delims.close_brace[k]? + 1,
+                    _ => k += 1,
+                }
+            }
+        }
+        if k + 1 < toks.len() && toks[k].text == "=" && toks[k + 1].text == ">" {
+            let body_head = k + 2;
+            if body_head < toks.len() && toks[body_head].text == "{" {
+                let close_b = delims.close_brace[body_head]?;
+                return Some((params, body_head + 1, close_b, false, body_head + 1));
+            } else if body_head < toks.len() {
+                let expr_end = find_expr_body_end(toks, delims, body_head);
+                if expr_end > body_head {
+                    return Some((params, body_head, expr_end, true, body_head));
+                }
+            }
+        }
+        return None;
+    }
+
+    // `<param> => ( { <body> } | <expr> )`
+    if j + 2 < toks.len()
+        && is_var_ident(toks[j].text, language)
+        && !is_control_or_non_fn_keyword(toks[j].text)
+        && toks[j + 1].text == "="
+        && toks[j + 2].text == ">"
+    {
+        let params = vec![toks[j].text.to_string()];
+        let body_head = j + 3;
+        if body_head < toks.len() && toks[body_head].text == "{" {
+            let close_b = delims.close_brace[body_head]?;
+            return Some((params, body_head + 1, close_b, false, body_head + 1));
+        } else if body_head < toks.len() {
+            let expr_end = find_expr_body_end(toks, delims, body_head);
+            if expr_end > body_head {
+                return Some((params, body_head, expr_end, true, body_head));
+            }
+        }
+    }
+
+    None
+}
+
+/// Split parameter tokens on top-level `,` and extract positional parameter identifiers
+/// (omitting leading receiver `self` / `cls` / TS `this` so `params[0]` aligns with `call(arg0)`).
+fn extract_param_names(param_toks: &[Token<'_>], language: Language) -> Vec<String> {
+    if param_toks.is_empty() {
+        return Vec::new();
+    }
+
+    let segments = split_top_level_commas(param_toks);
+    if language == Language::Go {
+        return extract_go_params(&segments);
+    }
+
+    let mut params = Vec::with_capacity(segments.len());
+    for (seg_idx, seg) in segments.iter().enumerate() {
+        if seg.is_empty() {
+            continue;
+        }
+        // Python `*` or `/` positional/keyword separator markers
+        if language == Language::Python && seg.len() == 1 && matches!(seg[0].text, "*" | "/") {
+            continue;
+        }
+
+        let extracted = extract_single_param_name(seg, language);
+        if seg_idx == 0 {
+            if let Some(ref name) = extracted {
+                if matches!(name.as_str(), "self" | "cls" | "this") {
+                    continue;
+                }
+            } else if seg.iter().any(|t| t.text == "self") {
+                continue;
+            }
+        }
+        params.push(extracted.unwrap_or_else(|| "_".to_string()));
+    }
+    params
+}
+
+fn extract_go_params(segments: &[&[Token<'_>]]) -> Vec<String> {
+    let has_named = segments.iter().any(|seg| {
+        seg.len() >= 2
+            && is_plain_ident(seg[0].text)
+            && !matches!(seg[0].text, "map" | "chan" | "func" | "struct" | "interface")
+    });
+    if !has_named {
+        return segments
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|_| "_".to_string())
+            .collect();
+    }
+    let mut out = Vec::with_capacity(segments.len());
+    for seg in segments {
+        if seg.is_empty() {
+            continue;
+        }
+        if is_plain_ident(seg[0].text) {
+            out.push(seg[0].text.to_string());
+        } else {
+            out.push("_".to_string());
+        }
+    }
+    out
+}
+
+fn extract_single_param_name(seg: &[Token<'_>], language: Language) -> Option<String> {
+    match language {
+        Language::Rust | Language::Zig | Language::Kotlin | Language::Scala | Language::Swift => {
+            // Pattern/name precedes top-level `:`
+            let colon_pos = find_top_level_token(seg, ":");
+            let lhs = match colon_pos {
+                Some(idx) => &seg[..idx],
+                None => seg,
+            };
+            if lhs.iter().any(|t| t.text == "self") {
+                return Some("self".to_string());
+            }
+            let mut depth = 0usize;
+            let mut candidate: Option<&str> = None;
+            for tok in lhs {
+                match tok.text {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                    t if depth == 0
+                        && is_plain_ident(t)
+                        && !matches!(
+                            t,
+                            "mut"
+                                | "ref"
+                                | "comptime"
+                                | "noalias"
+                                | "val"
+                                | "var"
+                                | "vararg"
+                                | "crossinline"
+                                | "noinline"
+                                | "inout"
+                                | "borrowing"
+                                | "consuming"
+                                | "_"
+                        ) =>
+                    {
+                        candidate = Some(t);
+                    }
+                    _ => {}
+                }
+            }
+            candidate.map(str::to_string)
+        }
+        Language::Python => {
+            let end = find_top_level_token(seg, ":")
+                .or_else(|| find_top_level_token(seg, "="))
+                .unwrap_or(seg.len());
+            for tok in &seg[..end] {
+                if is_plain_ident(tok.text) {
+                    return Some(tok.text.to_string());
+                }
+            }
+            None
+        }
+        Language::JavaScript
+        | Language::TypeScript
+        | Language::Vue
+        | Language::Svelte
+        | Language::Astro => {
+            let end = find_top_level_token(seg, ":")
+                .or_else(|| find_top_level_token(seg, "="))
+                .unwrap_or(seg.len());
+            let mut depth = 0usize;
+            for tok in &seg[..end] {
+                match tok.text {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                    t if depth == 0
+                        && is_var_ident(t, language)
+                        && !matches!(
+                            t,
+                            "public" | "private" | "protected" | "readonly" | "override"
+                        ) =>
+                    {
+                        return Some(t.to_string());
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        Language::Php => {
+            let end = find_top_level_token(seg, "=").unwrap_or(seg.len());
+            for tok in &seg[..end] {
+                if tok.text.starts_with('$') && tok.text.len() > 1 {
+                    return Some(tok.text.to_string());
+                }
+            }
+            None
+        }
+        _ => {
+            // C, C++, ObjC, Java, C#, Dart: `<Modifiers/Type> [*|&]* <name> [ [] ] [= default]`
+            let end = find_top_level_token(seg, "=").unwrap_or(seg.len());
+            let mut depth = 0usize;
+            let mut last_ident: Option<&str> = None;
+            for tok in &seg[..end] {
+                match tok.text {
+                    "(" | "[" | "{" | "<" => depth += 1,
+                    ")" | "]" | "}" | ">" => depth = depth.saturating_sub(1),
+                    t if depth == 0
+                        && is_plain_ident(t)
+                        && !matches!(
+                            t,
+                            "const"
+                                | "final"
+                                | "volatile"
+                                | "restrict"
+                                | "in"
+                                | "out"
+                                | "ref"
+                                | "params"
+                                | "required"
+                                | "covariant"
+                        ) =>
+                    {
+                        last_ident = Some(t);
+                    }
+                    _ => {}
+                }
+            }
+            last_ident.map(str::to_string)
+        }
+    }
+}
+
+fn split_top_level_commas<'a>(toks: &'a [Token<'a>]) -> Vec<&'a [Token<'a>]> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, tok) in toks.iter().enumerate() {
+        let prev = if idx > 0 { toks[idx - 1].text } else { "" };
+        match tok.text {
+            "(" | "[" | "{" | "<" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            ">" if prev != "-" && prev != "=" => depth = depth.saturating_sub(1),
+            "," if depth == 0 => {
+                out.push(&toks[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start <= toks.len() {
+        let tail = &toks[start..];
+        if !tail.is_empty() {
+            out.push(tail);
+        }
+    }
+    out
+}
+
+fn find_top_level_token(toks: &[Token<'_>], target: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, tok) in toks.iter().enumerate() {
+        let prev = if idx > 0 { toks[idx - 1].text } else { "" };
+        match tok.text {
+            "(" | "[" | "{" | "<" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            ">" if prev != "-" && prev != "=" => depth = depth.saturating_sub(1),
+            t if depth == 0 && t == target => return Some(idx),
+            _ => {}
+        }
+    }
+    None
+}
+
+#[derive(Debug)]
+struct PyStmt {
+    indent: usize,
+    start_line: usize,
+    end_line: usize,
+    code_start: usize,
+    code_end: usize,
+}
+
+fn compute_indent_at(src: &str, line_starts: &[usize], byte_offset: usize) -> usize {
+    let line = line_for_offset(line_starts, byte_offset);
+    let line_start = line_starts
+        .get(line.saturating_sub(1))
+        .copied()
+        .unwrap_or(0);
+    let bytes = src.as_bytes();
+    let mut col = 0usize;
+    let mut i = line_start;
+    let end = byte_offset.min(bytes.len());
+    while i < end {
+        match bytes[i] {
+            b' ' => col += 1,
+            b'\t' => col += 4,
+            _ => break,
+        }
+        i += 1;
+    }
+    col
+}
+
+fn group_python_statements(
+    all_tokens: &[Token<'_>],
+    code_tokens: &[Token<'_>],
+    src: &str,
+    line_starts: &[usize],
+) -> Vec<PyStmt> {
+    let mut byte_to_code_idx = BTreeMap::new();
+    for (c_idx, tok) in code_tokens.iter().enumerate() {
+        byte_to_code_idx.insert(tok.start, c_idx);
+    }
+
+    let mut stmts = Vec::new();
+    let mut paren_depth = 0usize;
+    let mut cur_first_byte: Option<usize> = None;
+    let mut cur_last_byte: usize = 0;
+    let mut cur_indent = 0usize;
+    let mut prev_non_nl = "";
+
+    for tok in all_tokens {
+        if tok.text == "\n" {
+            if paren_depth == 0 && prev_non_nl != "\\" {
+                if let Some(first_b) = cur_first_byte.take() {
+                    if let (Some(&cs), Some(&ce_inc)) = (
+                        byte_to_code_idx.get(&first_b),
+                        byte_to_code_idx.get(&cur_last_byte),
+                    ) {
+                        stmts.push(PyStmt {
+                            indent: cur_indent,
+                            start_line: line_for_offset(line_starts, first_b),
+                            end_line: line_for_offset(line_starts, cur_last_byte),
+                            code_start: cs,
+                            code_end: ce_inc + 1,
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+
+        if cur_first_byte.is_none() {
+            cur_first_byte = Some(tok.start);
+            cur_indent = compute_indent_at(src, line_starts, tok.start);
+        }
+        if tok.text != "\\" {
+            cur_last_byte = tok.start;
+        }
+        match tok.text {
+            "(" | "[" | "{" => paren_depth += 1,
+            ")" | "]" | "}" => paren_depth = paren_depth.saturating_sub(1),
+            _ => {}
+        }
+        prev_non_nl = tok.text;
+    }
+
+    if let Some(first_b) = cur_first_byte.take() {
+        if let (Some(&cs), Some(&ce_inc)) = (
+            byte_to_code_idx.get(&first_b),
+            byte_to_code_idx.get(&cur_last_byte),
+        ) {
+            stmts.push(PyStmt {
+                indent: cur_indent,
+                start_line: line_for_offset(line_starts, first_b),
+                end_line: line_for_offset(line_starts, cur_last_byte),
+                code_start: cs,
+                code_end: ce_inc + 1,
+            });
+        }
+    }
+
+    stmts
+}
+
+fn extract_python_functions(
+    all_tokens: &[Token<'_>],
+    code_tokens: &[Token<'_>],
+    src: &str,
+    line_starts: &[usize],
+) -> Vec<RawFuncSpan> {
+    let stmts = group_python_statements(all_tokens, code_tokens, src, line_starts);
+    let delims = build_delim_maps(code_tokens);
+    let mut out = Vec::new();
+
+    for (s_idx, stmt) in stmts.iter().enumerate() {
+        let mut head = stmt.code_start;
+        if head < stmt.code_end && code_tokens[head].text == "async" {
+            head += 1;
+        }
+        if head + 2 >= stmt.code_end || code_tokens[head].text != "def" {
+            continue;
+        }
+        let name_tok = code_tokens[head + 1];
+        if !is_plain_ident(name_tok.text) {
+            continue;
+        }
+        let p_idx = head + 2;
+        if code_tokens[p_idx].text != "(" {
+            continue;
+        }
+        let Some(close_p) = delims.close_paren[p_idx] else {
+            continue;
+        };
+        if close_p >= stmt.code_end {
+            continue;
+        }
+
+        // Find header `:` after `)` inside `stmt`.
+        let mut colon_idx = None;
+        let mut k = close_p + 1;
+        while k < stmt.code_end {
+            match code_tokens[k].text {
+                ":" => {
+                    colon_idx = Some(k);
+                    break;
+                }
+                "(" => {
+                    if let Some(c) = delims.close_paren[k] {
+                        k = c + 1;
+                    } else {
+                        k += 1;
+                    }
+                }
+                "[" => {
+                    if let Some(c) = delims.close_bracket[k] {
+                        k = c + 1;
+                    } else {
+                        k += 1;
+                    }
+                }
+                _ => k += 1,
+            }
+        }
+        let Some(c_idx) = colon_idx else {
+            continue;
+        };
+
+        let params = extract_param_names(&code_tokens[p_idx + 1..close_p], Language::Python);
+        let body_tok_start = c_idx + 1;
+
+        // Single-line `def foo(x): return bar(x)` vs indented block body.
+        if body_tok_start < stmt.code_end {
+            let body_tok_end = stmt.code_end;
+            let end_tok = code_tokens[body_tok_end - 1];
+            out.push(RawFuncSpan {
+                name: name_tok.text.to_string(),
+                line: stmt.start_line,
+                end_line: stmt.end_line.max(stmt.start_line),
+                params,
+                body_start_byte: code_tokens[body_tok_start].start,
+                body_end_byte: end_tok.start + end_tok.text.len(),
+                body_tok_start,
+                body_tok_end,
+                is_expr_body: false,
+            });
+            continue;
+        }
+
+        let mut last_body_stmt = s_idx;
+        let mut next_s = s_idx + 1;
+        while next_s < stmts.len() {
+            if stmts[next_s].indent > stmt.indent {
+                last_body_stmt = next_s;
+                next_s += 1;
+            } else {
+                break;
+            }
+        }
+
+        let body_tok_end = stmts[last_body_stmt].code_end;
+        let end_line = stmts[last_body_stmt].end_line.max(stmt.start_line);
+        let (body_start_byte, body_end_byte) = if body_tok_start < body_tok_end {
+            let first_t = code_tokens[body_tok_start];
+            let last_t = code_tokens[body_tok_end - 1];
+            (first_t.start, last_t.start + last_t.text.len())
+        } else {
+            let col_t = code_tokens[c_idx];
+            (col_t.start, col_t.start + 1)
+        };
+
+        out.push(RawFuncSpan {
+            name: name_tok.text.to_string(),
+            line: stmt.start_line,
+            end_line,
+            params,
+            body_start_byte,
+            body_end_byte,
+            body_tok_start,
+            body_tok_end,
+            is_expr_body: false,
+        });
+    }
+
+    out
+}
+
+fn innermost_func_for_offset<'a>(funcs: &'a [RawFuncSpan], offset: usize) -> Option<&'a RawFuncSpan> {
+    let mut best: Option<&RawFuncSpan> = None;
+    for f in funcs {
+        if offset >= f.body_start_byte && offset <= f.body_end_byte {
+            let span = f.body_end_byte.saturating_sub(f.body_start_byte);
+            match best {
+                None => best = Some(f),
+                Some(prev) => {
+                    let prev_span = prev.body_end_byte.saturating_sub(prev.body_start_byte);
+                    if span <= prev_span {
+                        best = Some(f);
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+fn innermost_func_index(funcs: &[RawFuncSpan], line: usize) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None;
+    for (idx, f) in funcs.iter().enumerate() {
+        if line >= f.line && line <= f.end_line {
+            let span = f.end_line.saturating_sub(f.line);
+            match best {
+                None => best = Some((idx, span)),
+                Some((_, prev_span)) if span <= prev_span => best = Some((idx, span)),
+                _ => {}
+            }
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
+fn detect_module_state(
+    rel_path: &str,
+    language: Language,
+    all_tokens: &[Token<'_>],
+    code_tokens: &[Token<'_>],
+    src: &str,
+    line_starts: &[usize],
+    funcs: &[RawFuncSpan],
+) -> ModuleStateInfo {
+    let mut info = ModuleStateInfo::default();
+    let delims = build_delim_maps(code_tokens);
+
+    match language {
+        Language::Rust => {
+            let mut i = 0usize;
+            while i < code_tokens.len() {
+                if innermost_func_for_offset(funcs, code_tokens[i].start).is_some() {
+                    i += 1;
+                    continue;
+                }
+                if code_tokens[i].text == "static" && i + 1 < code_tokens.len() {
+                    let line = line_for_offset(line_starts, code_tokens[i].start);
+                    let (is_mut, name_idx) = if code_tokens[i + 1].text == "mut" {
+                        (true, i + 2)
+                    } else {
+                        (false, i + 1)
+                    };
+                    if name_idx < code_tokens.len() && is_plain_ident(code_tokens[name_idx].text) {
+                        let name = code_tokens[name_idx].text.to_string();
+                        let mut end = name_idx + 1;
+                        while end < code_tokens.len() && code_tokens[end].text != ";" {
+                            end += 1;
+                        }
+                        let mut container_api: Option<&str> = if is_mut {
+                            Some("static mut")
+                        } else {
+                            None
+                        };
+                        for tok in &code_tokens[name_idx + 1..end] {
+                            match tok.text {
+                                "LazyLock" => {
+                                    container_api = Some("LazyLock");
+                                    break;
+                                }
+                                "OnceLock" | "OnceCell" => {
+                                    container_api = Some("OnceLock");
+                                    break;
+                                }
+                                "Mutex" => {
+                                    container_api = Some("Mutex");
+                                    break;
+                                }
+                                "RwLock" => {
+                                    container_api = Some("RwLock");
+                                    break;
+                                }
+                                "DashMap" => {
+                                    container_api = Some("DashMap");
+                                    break;
+                                }
+                                t if t.starts_with("Atomic") => {
+                                    container_api = Some(t);
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(api) = container_api {
+                            info.globals.insert(name.clone());
+                            info.decl_sinks.push(SinkSite {
+                                file: rel_path.to_string(),
+                                function: None,
+                                line,
+                                kind: SinkKind::MemoryStore,
+                                api: api.to_string(),
+                                confidence: FlowConfidence::Direct,
+                                detail: clamp_detail(&format!("static {name} ({api})")),
+                            });
+                        }
+                        i = end + 1;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+        }
+        lang if is_js_like(lang) => {
+            let mut i = 0usize;
+            while i < code_tokens.len() {
+                if delims.brace_depth[i] == 0
+                    && innermost_func_for_offset(funcs, code_tokens[i].start).is_none()
+                    && matches!(code_tokens[i].text, "const" | "let" | "var")
+                    && i + 1 < code_tokens.len()
+                    && is_var_ident(code_tokens[i + 1].text, lang)
+                {
+                    let kw = code_tokens[i].text;
+                    let name = code_tokens[i + 1].text.to_string();
+                    let line = line_for_offset(line_starts, code_tokens[i].start);
+                    // Skip if this `const/let/var` is itself a function declaration.
+                    if funcs.iter().any(|f| f.name == name && f.line == line) {
+                        i += 2;
+                        continue;
+                    }
+                    let mut eq_idx = None;
+                    let mut j = i + 2;
+                    let limit = (i + 40).min(code_tokens.len());
+                    while j < limit && code_tokens[j].text != ";" {
+                        if code_tokens[j].text == "="
+                            && (j + 1 >= code_tokens.len()
+                                || (code_tokens[j + 1].text != "=" && code_tokens[j + 1].text != ">"))
+                        {
+                            eq_idx = Some(j);
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if let Some(eq) = eq_idx {
+                        if eq + 2 < code_tokens.len()
+                            && code_tokens[eq + 1].text == "new"
+                            && matches!(
+                                code_tokens[eq + 2].text,
+                                "Map" | "Set" | "WeakMap" | "WeakSet" | "LRUCache"
+                            )
+                        {
+                            let ctor = code_tokens[eq + 2].text;
+                            info.globals.insert(name.clone());
+                            info.decl_sinks.push(SinkSite {
+                                file: rel_path.to_string(),
+                                function: None,
+                                line,
+                                kind: SinkKind::MemoryStore,
+                                api: format!("new {ctor}"),
+                                confidence: FlowConfidence::Direct,
+                                detail: clamp_detail(&format!("{kw} {name} = new {ctor}()")),
+                            });
+                        } else if matches!(kw, "let" | "var") {
+                            info.globals.insert(name.clone());
+                            info.decl_sinks.push(SinkSite {
+                                file: rel_path.to_string(),
+                                function: None,
+                                line,
+                                kind: SinkKind::MemoryStore,
+                                api: format!("module {kw}"),
+                                confidence: FlowConfidence::Heuristic,
+                                detail: clamp_detail(&format!("module-level mutable {kw} {name}")),
+                            });
+                        } else if eq + 1 < code_tokens.len()
+                            && matches!(code_tokens[eq + 1].text, "{" | "[")
+                        {
+                            info.candidate_collections.insert(name);
+                        }
+                    } else if matches!(kw, "let" | "var") {
+                        info.globals.insert(name.clone());
+                        info.decl_sinks.push(SinkSite {
+                            file: rel_path.to_string(),
+                            function: None,
+                            line,
+                            kind: SinkKind::MemoryStore,
+                            api: format!("module {kw}"),
+                            confidence: FlowConfidence::Heuristic,
+                            detail: clamp_detail(&format!("module-level mutable {kw} {name}")),
+                        });
+                    }
+                }
+                i += 1;
+            }
+        }
+        Language::Python => {
+            let stmts = group_python_statements(all_tokens, code_tokens, src, line_starts);
+            for stmt in &stmts {
+                if stmt.indent != 0 || stmt.code_start + 2 > stmt.code_end {
+                    continue;
+                }
+                let first = code_tokens[stmt.code_start].text;
+                if !is_plain_ident(first) || first == "__all__" {
+                    continue;
+                }
+                let slice = &code_tokens[stmt.code_start..stmt.code_end];
+                let Some(eq_rel) = find_top_level_token(slice, "=") else {
+                    continue;
+                };
+                if eq_rel + 1 >= slice.len() {
+                    continue;
+                }
+                let rhs0 = slice[eq_rel + 1].text;
+                let rhs1 = slice.get(eq_rel + 2).map(|t| t.text).unwrap_or("");
+                let container_label = if rhs0 == "{" {
+                    Some("module dict")
+                } else if rhs0 == "[" {
+                    Some("module list")
+                } else if matches!(
+                    rhs0,
+                    "dict" | "list" | "set" | "defaultdict" | "OrderedDict" | "Counter" | "deque"
+                ) && rhs1 == "("
+                {
+                    Some(rhs0)
+                } else {
+                    None
+                };
+                if let Some(api) = container_label {
+                    info.globals.insert(first.to_string());
+                    info.decl_sinks.push(SinkSite {
+                        file: rel_path.to_string(),
+                        function: None,
+                        line: stmt.start_line,
+                        kind: SinkKind::MemoryStore,
+                        api: api.to_string(),
+                        confidence: FlowConfidence::Direct,
+                        detail: clamp_detail(&format!("module-level {first} ({api})")),
+                    });
+                }
+            }
+        }
+        Language::Go => {
+            let mut i = 0usize;
+            while i < code_tokens.len() {
+                if delims.brace_depth[i] == 0
+                    && innermost_func_for_offset(funcs, code_tokens[i].start).is_none()
+                    && code_tokens[i].text == "var"
+                    && i + 1 < code_tokens.len()
+                {
+                    if code_tokens[i + 1].text == "(" {
+                        if let Some(close_p) = delims.close_paren[i + 1] {
+                            scan_go_var_spec(
+                                rel_path,
+                                &code_tokens[i + 2..close_p],
+                                line_starts,
+                                &mut info,
+                            );
+                            i = close_p + 1;
+                            continue;
+                        }
+                    } else {
+                        let end = (i + 20).min(code_tokens.len());
+                        scan_go_var_spec(rel_path, &code_tokens[i + 1..end], line_starts, &mut info);
+                    }
+                }
+                i += 1;
+            }
+        }
+        _ => {}
+    }
+
+    info
+}
+
+fn scan_go_var_spec(
+    rel_path: &str,
+    slice: &[Token<'_>],
+    line_starts: &[usize],
+    info: &mut ModuleStateInfo,
+) {
+    let mut j = 0usize;
+    while j < slice.len() {
+        if is_plain_ident(slice[j].text) {
+            let name = slice[j].text;
+            let line = line_for_offset(line_starts, slice[j].start);
+            // Check same-line or immediate type/initializer tokens for `map[...]`, `sync.Map`, `sync.Mutex`, `sync.RWMutex`.
+            let mut k = j + 1;
+            let mut found_api: Option<&str> = None;
+            while k < slice.len() && line_for_offset(line_starts, slice[k].start) == line {
+                if slice[k].text == "map" && slice.get(k + 1).map(|t| t.text) == Some("[") {
+                    found_api = Some("package map");
+                    break;
+                }
+                if slice[k].text == "sync"
+                    && slice.get(k + 1).map(|t| t.text) == Some(".")
+                    && matches!(
+                        slice.get(k + 2).map(|t| t.text),
+                        Some("Map" | "Mutex" | "RWMutex")
+                    )
+                {
+                    found_api = match slice[k + 2].text {
+                        "Map" => Some("sync.Map"),
+                        "RWMutex" => Some("sync.RWMutex"),
+                        _ => Some("sync.Mutex"),
+                    };
+                    break;
+                }
+                k += 1;
+            }
+            if let Some(api) = found_api {
+                info.globals.insert(name.to_string());
+                info.decl_sinks.push(SinkSite {
+                    file: rel_path.to_string(),
+                    function: None,
+                    line,
+                    kind: SinkKind::MemoryStore,
+                    api: api.to_string(),
+                    confidence: FlowConfidence::Direct,
+                    detail: clamp_detail(&format!("var {name} ({api})")),
+                });
+                j = k + 1;
+                continue;
+            }
+        }
+        j += 1;
+    }
+}
+
+fn detect_api_sinks(
+    rel_path: &str,
+    language: Language,
+    toks: &[Token<'_>],
+    stripped: &StrippedSource,
+    line_starts: &[usize],
+    funcs: &[RawFuncSpan],
+) -> Vec<SinkSite> {
+    let delims = build_delim_maps(toks);
+    let mut sinks = Vec::new();
+
+    let file_mentions_child_process = is_js_like(language)
+        && stripped
+            .literals
+            .iter()
+            .any(|l| l.value == "child_process" || l.value == "node:child_process");
+    let file_mentions_reqwest =
+        language == Language::Rust && toks.iter().any(|t| t.text == "reqwest");
+
+    for i in 0..toks.len() {
+        let t = toks[i].text;
+        let prev1 = if i >= 1 { toks[i - 1].text } else { "" };
+        let prev2 = if i >= 2 { toks[i - 2].text } else { "" };
+        let next1 = toks.get(i + 1).map(|x| x.text).unwrap_or("");
+        let next2 = toks.get(i + 2).map(|x| x.text).unwrap_or("");
+
+        // Non-call property access sinks (`process.env`, `os.environ`, `$_ENV`, `ENV[...]`, `import.meta.env`)
+        if is_js_like(language)
+            && t == "env"
+            && prev1 == "."
+            && (prev2 == "process" || prev2 == "Bun" || prev2 == "meta")
+        {
+            let api = if prev2 == "meta" {
+                "import.meta.env"
+            } else if prev2 == "Bun" {
+                "Bun.env"
+            } else {
+                "process.env"
+            };
+            push_sink_at(
+                &mut sinks,
+                rel_path,
+                funcs,
+                line_starts,
+                toks[i].start,
+                SinkKind::EnvRead,
+                api,
+                FlowConfidence::Direct,
+                api,
+            );
+            continue;
+        }
+        if language == Language::Python && t == "environ" && prev1 == "." && prev2 == "os" {
+            push_sink_at(
+                &mut sinks,
+                rel_path,
+                funcs,
+                line_starts,
+                toks[i].start,
+                SinkKind::EnvRead,
+                "os.environ",
+                FlowConfidence::Direct,
+                "os.environ",
+            );
+            continue;
+        }
+        if language == Language::Php && t == "$_ENV" {
+            push_sink_at(
+                &mut sinks,
+                rel_path,
+                funcs,
+                line_starts,
+                toks[i].start,
+                SinkKind::EnvRead,
+                "$_ENV",
+                FlowConfidence::Direct,
+                "$_ENV",
+            );
+            continue;
+        }
+        if language == Language::Ruby && t == "ENV" && (next1 == "[" || (next1 == "." && next2 == "fetch")) {
+            push_sink_at(
+                &mut sinks,
+                rel_path,
+                funcs,
+                line_starts,
+                toks[i].start,
+                SinkKind::EnvRead,
+                "ENV",
+                FlowConfidence::Direct,
+                "ENV",
+            );
+            continue;
+        }
+        if is_js_like(language) && t == "indexedDB" && next1 == "." {
+            let method = next2;
+            let kind = if method == "deleteDatabase" {
+                SinkKind::DbWrite
+            } else {
+                SinkKind::DbRead
+            };
+            let api = if !method.is_empty() && is_plain_ident(method) {
+                format!("indexedDB.{method}")
+            } else {
+                "indexedDB".to_string()
+            };
+            push_sink_at(
+                &mut sinks,
+                rel_path,
+                funcs,
+                line_starts,
+                toks[i].start,
+                kind,
+                &api,
+                FlowConfidence::Direct,
+                &api,
+            );
+            continue;
+        }
+
+        // Constructor sinks without `(` directly on `t`: `new FileWriter(...)`, `new ProcessBuilder(...)`
+        if prev1 == "new"
+            && matches!(
+                language,
+                Language::Java | Language::Kotlin | Language::Scala | Language::CSharp
+            )
+        {
+            let ctor_match = match t {
+                "FileWriter" | "FileOutputStream" | "StreamWriter" => {
+                    Some((SinkKind::DiskWrite, format!("new {t}")))
+                }
+                "FileReader" | "FileInputStream" | "StreamReader" => {
+                    Some((SinkKind::DiskRead, format!("new {t}")))
+                }
+                "ProcessBuilder" => Some((SinkKind::ProcessExec, "new ProcessBuilder".to_string())),
+                _ => None,
+            };
+            if let Some((kind, api)) = ctor_match {
+                push_sink_at(
+                    &mut sinks,
+                    rel_path,
+                    funcs,
+                    line_starts,
+                    toks[i].start,
+                    kind,
+                    &api,
+                    FlowConfidence::Direct,
+                    &api,
+                );
+                continue;
+            }
+        }
+
+        // Call-based sinks: `t` (optionally followed by turbofish `::<...>`) followed by `(`
+        let Some(open_p) = find_call_open_paren(toks, i) else {
+            continue;
+        };
+        let close_p = delims
+            .close_paren
+            .get(open_p)
+            .and_then(|&c| c)
+            .unwrap_or_else(|| (open_p + 16).min(toks.len()));
+        let arg_toks = if open_p + 1 <= close_p && close_p <= toks.len() {
+            &toks[open_p + 1..close_p]
+        } else {
+            &[]
+        };
+
+        // Determine receiver / namespace qualifier immediately before `toks[i]`.
+        let qual = extract_call_qualifier(toks, i);
+
+        if let Some((kind, api, conf)) = classify_call_sink(
+            language,
+            qual.as_deref(),
+            t,
+            arg_toks,
+            stripped,
+            toks,
+            close_p,
+            file_mentions_child_process,
+            file_mentions_reqwest,
+        ) {
+            let detail = format_call_detail(&api, arg_toks, stripped);
+            push_sink_at(
+                &mut sinks,
+                rel_path,
+                funcs,
+                line_starts,
+                toks[i].start,
+                kind,
+                &api,
+                conf,
+                &detail,
+            );
+        }
+    }
+
+    sinks
+}
+
+fn find_call_open_paren(toks: &[Token<'_>], ident_idx: usize) -> Option<usize> {
+    let next = ident_idx + 1;
+    if next >= toks.len() {
+        return None;
+    }
+    if toks[next].text == "(" {
+        return Some(next);
+    }
+    // Rust turbofish `foo::<T>(...)` or TS/Java `foo<T>(...)`
+    if toks[next].text == ":"
+        && next + 2 < toks.len()
+        && toks[next + 1].text == ":"
+        && toks[next + 2].text == "<"
+    {
+        let after = skip_angle_generics(toks, next + 2)?;
+        if after < toks.len() && toks[after].text == "(" {
+            return Some(after);
+        }
+    }
+    None
+}
+
+fn is_dot_or_arrow_before(toks: &[Token<'_>], idx: usize) -> Option<usize> {
+    if idx >= 1 && toks[idx - 1].text == "." {
+        Some(idx - 1)
+    } else if idx >= 2 && toks[idx - 2].text == "-" && toks[idx - 1].text == ">" {
+        Some(idx - 2)
+    } else {
+        None
+    }
+}
+
+/// Extract up to 2 preceding namespace/member segments (`fs::write` -> `Some("fs")`,
+/// `fs.promises.writeFile` -> `Some("fs.promises")`, `Path("x").write_text` -> `Some("Path")`).
+fn extract_call_qualifier(toks: &[Token<'_>], idx: usize) -> Option<String> {
+    if idx == 0 {
+        return None;
+    }
+    // `.method` or `->method` (including chained calls `Path("a").write_text(...)`)
+    if let Some(op_idx) = is_dot_or_arrow_before(toks, idx) {
+        if op_idx == 0 {
+            return Some("<expr>".to_string());
+        }
+        let mut target_idx = op_idx - 1;
+        if toks[target_idx].text == ")" {
+            let mut depth = 1usize;
+            while target_idx > 0 && depth > 0 {
+                target_idx -= 1;
+                if toks[target_idx].text == ")" {
+                    depth += 1;
+                } else if toks[target_idx].text == "(" {
+                    depth -= 1;
+                }
+            }
+            if depth == 0 && target_idx > 0 {
+                target_idx -= 1;
+            }
+        }
+        let tok_text = toks[target_idx].text;
+        if is_plain_ident(tok_text) || tok_text.starts_with('$') {
+            if let Some(prev_op) = is_dot_or_arrow_before(toks, target_idx) {
+                if prev_op >= 1
+                    && (is_plain_ident(toks[prev_op - 1].text)
+                        || toks[prev_op - 1].text.starts_with('$'))
+                {
+                    return Some(format!("{}.{tok_text}", toks[prev_op - 1].text));
+                }
+            }
+            return Some(tok_text.to_string());
+        }
+        return Some("<expr>".to_string());
+    }
+    // `::func` (note `lex_tokens` emits `:` and `:` as two adjacent tokens)
+    if idx >= 3
+        && toks[idx - 1].text == ":"
+        && toks[idx - 2].text == ":"
+        && is_plain_ident(toks[idx - 3].text)
+    {
+        let seg1 = toks[idx - 3].text;
+        if idx >= 6
+            && toks[idx - 4].text == ":"
+            && toks[idx - 5].text == ":"
+            && is_plain_ident(toks[idx - 6].text)
+        {
+            return Some(format!("{}::{seg1}", toks[idx - 6].text));
+        }
+        return Some(seg1.to_string());
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_call_sink(
+    language: Language,
+    qual: Option<&str>,
+    func: &str,
+    arg_toks: &[Token<'_>],
+    stripped: &StrippedSource,
+    all_toks: &[Token<'_>],
+    close_p: usize,
+    file_mentions_child_process: bool,
+    file_mentions_reqwest: bool,
+) -> Option<(SinkKind, String, FlowConfidence)> {
+    let q_leaf = qual
+        .and_then(|q| q.rsplit(['.', ':']).next())
+        .unwrap_or("");
+
+    // 1. Language-specific filesystem, network, process, and env APIs
+    match language {
+        Language::Rust => {
+            if matches!(q_leaf, "fs") {
+                match func {
+                    "write"
+                    | "rename"
+                    | "remove_file"
+                    | "remove_dir"
+                    | "remove_dir_all"
+                    | "copy"
+                    | "create_dir"
+                    | "create_dir_all"
+                    | "hard_link"
+                    | "set_permissions" => {
+                        return Some((
+                            SinkKind::DiskWrite,
+                            format!("fs::{func}"),
+                            FlowConfidence::Direct,
+                        ));
+                    }
+                    "read" | "read_to_string" | "read_dir" | "metadata" | "symlink_metadata"
+                    | "read_link" => {
+                        return Some((
+                            SinkKind::DiskRead,
+                            format!("fs::{func}"),
+                            FlowConfidence::Direct,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            if q_leaf == "File" {
+                match func {
+                    "create" | "create_new" => {
+                        return Some((
+                            SinkKind::DiskWrite,
+                            format!("File::{func}"),
+                            FlowConfidence::Direct,
+                        ));
+                    }
+                    "open" => {
+                        return Some((
+                            SinkKind::DiskRead,
+                            "File::open".to_string(),
+                            FlowConfidence::Direct,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            if q_leaf == "OpenOptions" && func == "new" {
+                // Check nearby chained methods (`.write(true)`, `.create`, `.append`, `.truncate`, `.create_new`) vs read-only.
+                let tail_end = (close_p + 32).min(all_toks.len());
+                let tail = &all_toks[close_p..tail_end];
+                let has_read = tail.iter().any(|t| t.text == "read");
+                let has_write = tail.iter().any(|t| {
+                    matches!(
+                        t.text,
+                        "write" | "append" | "create" | "create_new" | "truncate"
+                    )
+                });
+                let kind = if has_read && !has_write {
+                    SinkKind::DiskRead
+                } else {
+                    SinkKind::DiskWrite
+                };
+                return Some((kind, "OpenOptions::new".to_string(), FlowConfidence::Direct));
+            }
+            if q_leaf == "Command" && func == "new" {
+                return Some((
+                    SinkKind::ProcessExec,
+                    "Command::new".to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if q_leaf == "env" && matches!(func, "var" | "var_os" | "vars" | "vars_os" | "args" | "args_os")
+            {
+                return Some((
+                    SinkKind::EnvRead,
+                    format!("env::{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if q_leaf == "reqwest" && func == "get" {
+                return Some((
+                    SinkKind::NetworkRead,
+                    "reqwest::get".to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if file_mentions_reqwest && qual.is_some() {
+                if matches!(func, "post" | "put" | "patch" | "delete") {
+                    return Some((
+                        SinkKind::NetworkWrite,
+                        format!("reqwest::{func}"),
+                        FlowConfidence::Direct,
+                    ));
+                }
+                if func == "get" {
+                    return Some((
+                        SinkKind::NetworkRead,
+                        "reqwest::get".to_string(),
+                        FlowConfidence::Direct,
+                    ));
+                }
+            }
+        }
+        lang if is_js_like(lang) => {
+            if matches!(
+                func,
+                "writeFile"
+                    | "writeFileSync"
+                    | "appendFile"
+                    | "appendFileSync"
+                    | "createWriteStream"
+            ) {
+                let api = match qual {
+                    Some(q) => format!("{q}.{func}"),
+                    None => func.to_string(),
+                };
+                return Some((SinkKind::DiskWrite, api, FlowConfidence::Direct));
+            }
+            if matches!(
+                func,
+                "unlink"
+                    | "unlinkSync"
+                    | "rm"
+                    | "rmSync"
+                    | "rmdir"
+                    | "rmdirSync"
+                    | "mkdir"
+                    | "mkdirSync"
+                    | "rename"
+                    | "renameSync"
+                    | "copyFile"
+                    | "copyFileSync"
+            ) && (qual.is_none() || matches!(q_leaf, "fs" | "promises" | "fsPromises"))
+            {
+                let api = match qual {
+                    Some(q) => format!("{q}.{func}"),
+                    None => func.to_string(),
+                };
+                return Some((SinkKind::DiskWrite, api, FlowConfidence::Direct));
+            }
+            if matches!(
+                func,
+                "readFile" | "readFileSync" | "createReadStream" | "readdir" | "readdirSync"
+            ) {
+                let api = match qual {
+                    Some(q) => format!("{q}.{func}"),
+                    None => func.to_string(),
+                };
+                return Some((SinkKind::DiskRead, api, FlowConfidence::Direct));
+            }
+            if q_leaf == "Bun" && func == "write" {
+                return Some((
+                    SinkKind::DiskWrite,
+                    "Bun.write".to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if q_leaf == "Deno" && matches!(func, "writeTextFile" | "writeFile") {
+                return Some((
+                    SinkKind::DiskWrite,
+                    format!("Deno.{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if q_leaf == "Deno" && matches!(func, "readTextFile" | "readFile") {
+                return Some((
+                    SinkKind::DiskRead,
+                    format!("Deno.{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if qual == Some("Deno.env") && func == "get" {
+                return Some((
+                    SinkKind::EnvRead,
+                    "Deno.env.get".to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if func == "fetch" && qual.is_none() {
+                let is_write = args_indicate_http_write(arg_toks, stripped);
+                let kind = if is_write {
+                    SinkKind::NetworkWrite
+                } else {
+                    SinkKind::NetworkRead
+                };
+                return Some((kind, "fetch".to_string(), FlowConfidence::Direct));
+            }
+            if q_leaf == "axios" {
+                let kind = if matches!(func, "post" | "put" | "patch" | "delete") {
+                    SinkKind::NetworkWrite
+                } else {
+                    SinkKind::NetworkRead
+                };
+                return Some((kind, format!("axios.{func}"), FlowConfidence::Direct));
+            }
+            if func == "axios" && qual.is_none() {
+                let kind = if args_indicate_http_write(arg_toks, stripped) {
+                    SinkKind::NetworkWrite
+                } else {
+                    SinkKind::NetworkRead
+                };
+                return Some((kind, "axios".to_string(), FlowConfidence::Direct));
+            }
+            if matches!(q_leaf, "http" | "https") && matches!(func, "get" | "request") {
+                let kind = if func == "request" && args_indicate_http_write(arg_toks, stripped) {
+                    SinkKind::NetworkWrite
+                } else {
+                    SinkKind::NetworkRead
+                };
+                return Some((
+                    kind,
+                    format!("{q_leaf}.{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if matches!(q_leaf, "child_process" | "cp")
+                && matches!(
+                    func,
+                    "exec"
+                        | "execSync"
+                        | "execFile"
+                        | "execFileSync"
+                        | "spawn"
+                        | "spawnSync"
+                        | "fork"
+                )
+            {
+                return Some((
+                    SinkKind::ProcessExec,
+                    format!("{q_leaf}.{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if qual.is_none()
+                && (matches!(func, "execSync" | "execFile" | "execFileSync" | "spawnSync")
+                    || (file_mentions_child_process && matches!(func, "exec" | "spawn" | "fork")))
+            {
+                return Some((
+                    SinkKind::ProcessExec,
+                    func.to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+        }
+        Language::Python => {
+            if func == "open" && (qual.is_none() || matches!(q_leaf, "io" | "codecs")) {
+                let kind = classify_open_mode(arg_toks, stripped);
+                return Some((kind, "open".to_string(), FlowConfidence::Direct));
+            }
+            if qual.is_some() && matches!(func, "write_text" | "write_bytes") {
+                return Some((
+                    SinkKind::DiskWrite,
+                    format!("Path.{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if qual.is_some() && matches!(func, "read_text" | "read_bytes") {
+                return Some((
+                    SinkKind::DiskRead,
+                    format!("Path.{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if q_leaf == "os"
+                && matches!(
+                    func,
+                    "remove" | "unlink" | "rename" | "replace" | "mkdir" | "makedirs"
+                )
+            {
+                return Some((
+                    SinkKind::DiskWrite,
+                    format!("os.{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if q_leaf == "shutil"
+                && matches!(func, "copy" | "copy2" | "copytree" | "move" | "rmtree")
+            {
+                return Some((
+                    SinkKind::DiskWrite,
+                    format!("shutil.{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if q_leaf == "os" && func == "getenv" {
+                return Some((
+                    SinkKind::EnvRead,
+                    "os.getenv".to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if q_leaf == "subprocess"
+                && matches!(
+                    func,
+                    "run" | "Popen" | "call" | "check_call" | "check_output"
+                )
+            {
+                return Some((
+                    SinkKind::ProcessExec,
+                    format!("subprocess.{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if qual.is_none() && func == "Popen" {
+                return Some((
+                    SinkKind::ProcessExec,
+                    "Popen".to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if q_leaf == "os" && matches!(func, "system" | "popen" | "execv" | "execvp" | "execve")
+            {
+                return Some((
+                    SinkKind::ProcessExec,
+                    format!("os.{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if matches!(q_leaf, "requests" | "httpx") {
+                if matches!(func, "post" | "put" | "patch" | "delete") {
+                    return Some((
+                        SinkKind::NetworkWrite,
+                        format!("{q_leaf}.{func}"),
+                        FlowConfidence::Direct,
+                    ));
+                }
+                if matches!(func, "get" | "head") {
+                    return Some((
+                        SinkKind::NetworkRead,
+                        format!("{q_leaf}.{func}"),
+                        FlowConfidence::Direct,
+                    ));
+                }
+            }
+            if q_leaf == "request" && func == "urlopen" {
+                return Some((
+                    SinkKind::NetworkRead,
+                    "urllib.request.urlopen".to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+        }
+        Language::Go => {
+            if matches!(q_leaf, "os" | "ioutil") {
+                match func {
+                    "WriteFile" | "Create" | "CreateTemp" | "Remove" | "RemoveAll" | "Rename"
+                    | "Mkdir" | "MkdirAll" => {
+                        return Some((
+                            SinkKind::DiskWrite,
+                            format!("{q_leaf}.{func}"),
+                            FlowConfidence::Direct,
+                        ));
+                    }
+                    "OpenFile" => {
+                        let only_rdonly = arg_toks.iter().any(|t| t.text == "O_RDONLY")
+                            && !arg_toks.iter().any(|t| {
+                                matches!(
+                                    t.text,
+                                    "O_WRONLY" | "O_RDWR" | "O_CREATE" | "O_APPEND" | "O_TRUNC"
+                                )
+                            });
+                        let kind = if only_rdonly {
+                            SinkKind::DiskRead
+                        } else {
+                            SinkKind::DiskWrite
+                        };
+                        return Some((
+                            kind,
+                            "os.OpenFile".to_string(),
+                            FlowConfidence::Direct,
+                        ));
+                    }
+                    "ReadFile" | "Open" | "ReadDir" => {
+                        return Some((
+                            SinkKind::DiskRead,
+                            format!("{q_leaf}.{func}"),
+                            FlowConfidence::Direct,
+                        ));
+                    }
+                    "Getenv" | "LookupEnv" | "Environ" => {
+                        return Some((
+                            SinkKind::EnvRead,
+                            format!("os.{func}"),
+                            FlowConfidence::Direct,
+                        ));
+                    }
+                    "StartProcess" => {
+                        return Some((
+                            SinkKind::ProcessExec,
+                            "os.StartProcess".to_string(),
+                            FlowConfidence::Direct,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            if q_leaf == "http" {
+                match func {
+                    "Post" | "PostForm" => {
+                        return Some((
+                            SinkKind::NetworkWrite,
+                            format!("http.{func}"),
+                            FlowConfidence::Direct,
+                        ));
+                    }
+                    "Get" | "Head" => {
+                        return Some((
+                            SinkKind::NetworkRead,
+                            format!("http.{func}"),
+                            FlowConfidence::Direct,
+                        ));
+                    }
+                    "NewRequest" | "NewRequestWithContext" => {
+                        let kind = if args_indicate_http_write(arg_toks, stripped) {
+                            SinkKind::NetworkWrite
+                        } else {
+                            SinkKind::NetworkRead
+                        };
+                        return Some((
+                            kind,
+                            format!("http.{func}"),
+                            FlowConfidence::Direct,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            if q_leaf == "exec" && matches!(func, "Command" | "CommandContext") {
+                return Some((
+                    SinkKind::ProcessExec,
+                    format!("exec.{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+        }
+        Language::Java | Language::Kotlin | Language::Scala => {
+            if q_leaf == "Files" {
+                if matches!(
+                    func,
+                    "write"
+                        | "writeString"
+                        | "copy"
+                        | "move"
+                        | "delete"
+                        | "deleteIfExists"
+                        | "createFile"
+                        | "createDirectories"
+                ) {
+                    return Some((
+                        SinkKind::DiskWrite,
+                        format!("Files.{func}"),
+                        FlowConfidence::Direct,
+                    ));
+                }
+                if matches!(func, "readString" | "readAllBytes" | "readAllLines" | "lines") {
+                    return Some((
+                        SinkKind::DiskRead,
+                        format!("Files.{func}"),
+                        FlowConfidence::Direct,
+                    ));
+                }
+            }
+            if q_leaf == "System" && matches!(func, "getenv" | "getProperty") {
+                return Some((
+                    SinkKind::EnvRead,
+                    format!("System.{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if func == "exec" && qual.is_some() {
+                return Some((
+                    SinkKind::ProcessExec,
+                    "Runtime.exec".to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+        }
+        Language::CSharp => {
+            if q_leaf == "File" {
+                if matches!(
+                    func,
+                    "WriteAllText"
+                        | "WriteAllBytes"
+                        | "WriteAllLines"
+                        | "AppendAllText"
+                        | "AppendAllLines"
+                        | "Create"
+                        | "Delete"
+                        | "Move"
+                        | "Copy"
+                        | "WriteAllTextAsync"
+                ) {
+                    return Some((
+                        SinkKind::DiskWrite,
+                        format!("File.{func}"),
+                        FlowConfidence::Direct,
+                    ));
+                }
+                if matches!(
+                    func,
+                    "ReadAllText"
+                        | "ReadAllBytes"
+                        | "ReadAllLines"
+                        | "OpenRead"
+                        | "ReadAllTextAsync"
+                ) {
+                    return Some((
+                        SinkKind::DiskRead,
+                        format!("File.{func}"),
+                        FlowConfidence::Direct,
+                    ));
+                }
+            }
+            if q_leaf == "Environment"
+                && matches!(func, "GetEnvironmentVariable" | "GetEnvironmentVariables")
+            {
+                return Some((
+                    SinkKind::EnvRead,
+                    format!("Environment.{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if q_leaf == "Process" && func == "Start" {
+                return Some((
+                    SinkKind::ProcessExec,
+                    "Process.Start".to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if qual.is_some() && matches!(func, "PostAsync" | "PutAsync" | "DeleteAsync") {
+                return Some((
+                    SinkKind::NetworkWrite,
+                    format!("HttpClient.{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if qual.is_some() && matches!(func, "GetAsync" | "GetStringAsync") {
+                return Some((
+                    SinkKind::NetworkRead,
+                    format!("HttpClient.{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+        }
+        Language::Ruby => {
+            if matches!(q_leaf, "File" | "IO") && matches!(func, "write" | "binwrite") {
+                return Some((
+                    SinkKind::DiskWrite,
+                    format!("{q_leaf}.{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if matches!(q_leaf, "File" | "IO") && matches!(func, "read" | "binread" | "readlines")
+            {
+                return Some((
+                    SinkKind::DiskRead,
+                    format!("{q_leaf}.{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if q_leaf == "File" && func == "open" {
+                let kind = classify_open_mode(arg_toks, stripped);
+                return Some((kind, "File.open".to_string(), FlowConfidence::Direct));
+            }
+            if q_leaf == "HTTP" && matches!(func, "post" | "post_form") {
+                return Some((
+                    SinkKind::NetworkWrite,
+                    format!("Net::HTTP.{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if q_leaf == "HTTP" && matches!(func, "get" | "get_response") {
+                return Some((
+                    SinkKind::NetworkRead,
+                    format!("Net::HTTP.{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if q_leaf == "Open3" || (qual.is_none() && func == "system") {
+                return Some((
+                    SinkKind::ProcessExec,
+                    func.to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+        }
+        Language::Php => {
+            if matches!(
+                func,
+                "file_put_contents" | "fwrite" | "fputs" | "unlink" | "move_uploaded_file"
+            ) {
+                return Some((
+                    SinkKind::DiskWrite,
+                    func.to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if func == "file_get_contents" {
+                let is_http = first_arg_literal(arg_toks, stripped)
+                    .is_some_and(|s| s.starts_with("http://") || s.starts_with("https://"));
+                let kind = if is_http {
+                    SinkKind::NetworkRead
+                } else {
+                    SinkKind::DiskRead
+                };
+                return Some((kind, "file_get_contents".to_string(), FlowConfidence::Direct));
+            }
+            if func == "fopen" {
+                let kind = classify_open_mode(arg_toks, stripped);
+                return Some((kind, "fopen".to_string(), FlowConfidence::Direct));
+            }
+            if func == "getenv" {
+                return Some((
+                    SinkKind::EnvRead,
+                    "getenv".to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if matches!(func, "shell_exec" | "proc_open" | "passthru" | "popen" | "system") {
+                return Some((
+                    SinkKind::ProcessExec,
+                    func.to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if func == "curl_exec" {
+                return Some((
+                    SinkKind::NetworkRead,
+                    "curl_exec".to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+        }
+        Language::C | Language::Cpp | Language::ObjC => {
+            if func == "fopen" {
+                let kind = classify_open_mode(arg_toks, stripped);
+                return Some((kind, "fopen".to_string(), FlowConfidence::Direct));
+            }
+            if func == "getenv" {
+                return Some((
+                    SinkKind::EnvRead,
+                    "getenv".to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if matches!(func, "system" | "popen" | "execve" | "execvp") {
+                return Some((
+                    SinkKind::ProcessExec,
+                    func.to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+        }
+        _ => {}
+    }
+
+    // 2. Cross-language Database / KV / Browser Storage / ORM driver methods
+    if matches!(q_leaf, "localStorage" | "sessionStorage") {
+        if matches!(func, "setItem" | "removeItem" | "clear") {
+            return Some((
+                SinkKind::DbWrite,
+                format!("{q_leaf}.{func}"),
+                FlowConfidence::Direct,
+            ));
+        }
+        if matches!(func, "getItem" | "key") {
+            return Some((
+                SinkKind::DbRead,
+                format!("{q_leaf}.{func}"),
+                FlowConfidence::Direct,
+            ));
+        }
+    }
+
+    if q_leaf.to_ascii_lowercase().contains("redis") {
+        if matches!(
+            func,
+            "set" | "setex" | "hset" | "mset" | "del" | "lpush" | "rpush" | "sadd" | "zadd"
+        ) {
+            return Some((
+                SinkKind::DbWrite,
+                format!("{q_leaf}.{func}"),
+                FlowConfidence::Direct,
+            ));
+        }
+        if matches!(func, "get" | "hget" | "hgetall" | "mget" | "lrange" | "smembers") {
+            return Some((
+                SinkKind::DbRead,
+                format!("{q_leaf}.{func}"),
+                FlowConfidence::Direct,
+            ));
+        }
+    }
+
+    if qual.is_some() {
+        match func {
+            "put_item" | "putItem" | "delete_item" | "deleteItem" | "update_item"
+            | "updateItem" | "batch_write_item" | "insert_one" | "insert_many" | "insertOne"
+            | "insertMany" | "update_one" | "update_many" | "updateOne" | "updateMany"
+            | "delete_one" | "delete_many" | "deleteOne" | "deleteMany" | "replace_one"
+            | "replaceOne" | "bulk_write" | "bulkWrite" | "upsert" | "executemany"
+            | "execute_batch" => {
+                return Some((
+                    SinkKind::DbWrite,
+                    format!(".{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            "get_item" | "getItem" | "find_one" | "find_many" | "findOne" | "findMany"
+            | "findUnique" | "findFirst" | "fetchone" | "fetchall" | "fetch_one" | "fetch_all"
+            | "fetch_optional" => {
+                return Some((
+                    SinkKind::DbRead,
+                    format!(".{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            "execute" | "Execute" | "Exec" | "ExecContext"
+                if !matches!(q_leaf, "re" | "regex" | "RegExp") =>
+            {
+                let arg_sql = first_arg_literal(arg_toks, stripped).and_then(classify_sql_statement);
+                let kind = match arg_sql {
+                    Some((SinkKind::DbRead, _)) => SinkKind::DbRead,
+                    _ => SinkKind::DbWrite,
+                };
+                return Some((kind, format!(".{func}"), FlowConfidence::Direct));
+            }
+            "query" | "query_row" | "query_map" | "queryRow" | "Query" | "QueryRow"
+            | "QueryContext" => {
+                let arg_sql = first_arg_literal(arg_toks, stripped).and_then(classify_sql_statement);
+                let kind = match arg_sql {
+                    Some((SinkKind::DbWrite, _)) => SinkKind::DbWrite,
+                    _ => SinkKind::DbRead,
+                };
+                return Some((kind, format!(".{func}"), FlowConfidence::Direct));
+            }
+            "save" => {
+                return Some((
+                    SinkKind::DbWrite,
+                    ".save".to_string(),
+                    FlowConfidence::Heuristic,
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+fn first_arg_literal<'a>(arg_toks: &[Token<'_>], stripped: &'a StrippedSource) -> Option<&'a str> {
+    for tok in arg_toks {
+        if is_string_tok(tok.text) {
+            if let Some(lit) = stripped.literal_at(tok.start) {
+                return Some(lit.value.as_str());
+            }
+        }
+    }
+    None
+}
+
+fn classify_open_mode(arg_toks: &[Token<'_>], stripped: &StrippedSource) -> SinkKind {
+    let mut lit_idx = 0usize;
+    for tok in arg_toks {
+        if is_string_tok(tok.text) {
+            if let Some(lit) = stripped.literal_at(tok.start) {
+                if lit_idx >= 1 {
+                    let m = lit.value.trim();
+                    if m.starts_with('w')
+                        || m.starts_with('a')
+                        || m.starts_with('x')
+                        || m.contains('+')
+                    {
+                        return SinkKind::DiskWrite;
+                    }
+                }
+                lit_idx += 1;
+            }
+        }
+    }
+    SinkKind::DiskRead
+}
+
+fn args_indicate_http_write(arg_toks: &[Token<'_>], stripped: &StrippedSource) -> bool {
+    for (idx, tok) in arg_toks.iter().enumerate() {
+        if tok.text == "body" && arg_toks.get(idx + 1).map(|t| t.text) == Some(":") {
+            return true;
+        }
+        if is_string_tok(tok.text) {
+            if let Some(lit) = stripped.literal_at(tok.start) {
+                let up = lit.value.trim().to_ascii_uppercase();
+                if matches!(up.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn detect_sql_literal_sinks(
+    rel_path: &str,
+    stripped: &StrippedSource,
+    funcs: &[RawFuncSpan],
+    existing_sinks: &[SinkSite],
+) -> Vec<SinkSite> {
+    let mut out = Vec::new();
+    for lit in &stripped.literals {
+        let Some((kind, sql_api)) = classify_sql_statement(&lit.value) else {
+            continue;
+        };
+        // Avoid duplicate emission on the exact same line when an explicit `.execute(...)` or `.query(...)`
+        // call already recorded a Direct DB sink on that line.
+        if existing_sinks
+            .iter()
+            .any(|s| s.line == lit.line && matches!(s.kind, SinkKind::DbWrite | SinkKind::DbRead))
+        {
+            continue;
+        }
+        let fn_name = innermost_func_for_offset(funcs, lit.start).map(|f| f.name.clone());
+        out.push(SinkSite {
+            file: rel_path.to_string(),
+            function: fn_name,
+            line: lit.line,
+            kind,
+            api: sql_api.to_string(),
+            confidence: FlowConfidence::Heuristic,
+            detail: clamp_detail(lit.value.trim()),
+        });
+    }
+    out
+}
+
+fn is_sql_table_token(tok: &str) -> bool {
+    let clean = tok.trim_matches(|c: char| matches!(c, '`' | '"' | '[' | ']' | '(' | ')' | ';'));
+    if clean.is_empty() {
+        return false;
+    }
+    let upper = clean.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "A" | "AN" | "THE" | "THIS" | "THAT" | "YOUR" | "ALL" | "ANY" | "ONE" | "SOME"
+    ) {
+        return false;
+    }
+    clean
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$'))
+        && clean
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+}
+
+/// Detect SQL DML/DDL statements inside string literals while rejecting ordinary English prose.
+fn classify_sql_statement(raw: &str) -> Option<(SinkKind, &'static str)> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 10 {
+        return None;
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().take(24).collect();
+    if words.len() < 3 {
+        return None;
+    }
+    let w0 = words[0].to_ascii_uppercase();
+    let w1 = words[1].to_ascii_uppercase();
+
+    match w0.as_str() {
+        "INSERT" => {
+            if w1 == "INTO" && is_sql_table_token(words[2]) {
+                return Some((SinkKind::DbWrite, "SQL INSERT"));
+            }
+            if w1 == "OR"
+                && words.len() >= 5
+                && words[3].eq_ignore_ascii_case("INTO")
+                && is_sql_table_token(words[4])
+            {
+                return Some((SinkKind::DbWrite, "SQL INSERT"));
+            }
+            if w1 == "IGNORE"
+                && words.len() >= 4
+                && words[2].eq_ignore_ascii_case("INTO")
+                && is_sql_table_token(words[3])
+            {
+                return Some((SinkKind::DbWrite, "SQL INSERT"));
+            }
+        }
+        "REPLACE" if w1 == "INTO" && is_sql_table_token(words[2]) => {
+            return Some((SinkKind::DbWrite, "SQL REPLACE"));
+        }
+        "UPDATE" => {
+            if words.len() >= 4
+                && is_sql_table_token(words[1])
+                && words[2].eq_ignore_ascii_case("SET")
+                && trimmed.contains('=')
+            {
+                return Some((SinkKind::DbWrite, "SQL UPDATE"));
+            }
+        }
+        "DELETE" => {
+            if w1 == "FROM" && is_sql_table_token(words[2]) {
+                return Some((SinkKind::DbWrite, "SQL DELETE"));
+            }
+        }
+        "CREATE" => {
+            if w1 == "TABLE" {
+                let tbl_idx = if words.len() >= 6
+                    && words[2].eq_ignore_ascii_case("IF")
+                    && words[3].eq_ignore_ascii_case("NOT")
+                    && words[4].eq_ignore_ascii_case("EXISTS")
+                {
+                    5
+                } else {
+                    2
+                };
+                if words.get(tbl_idx).is_some_and(|w| is_sql_table_token(w)) {
+                    return Some((SinkKind::DbWrite, "SQL CREATE TABLE"));
+                }
+            }
+        }
+        "SELECT" => {
+            let mut from_pos = None;
+            for (idx, &w) in words.iter().enumerate().skip(2) {
+                if w.eq_ignore_ascii_case("FROM") {
+                    from_pos = Some(idx);
+                    break;
+                }
+                let up = w.trim_matches(',').to_ascii_uppercase();
+                if matches!(up.as_str(), "A" | "AN" | "THE" | "ANY" | "ONE") {
+                    return None;
+                }
+            }
+            if let Some(fp) = from_pos {
+                if words.get(fp + 1).is_some_and(|w| is_sql_table_token(w)) {
+                    return Some((SinkKind::DbRead, "SQL SELECT"));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_sink_at(
+    sinks: &mut Vec<SinkSite>,
+    rel_path: &str,
+    funcs: &[RawFuncSpan],
+    line_starts: &[usize],
+    offset: usize,
+    kind: SinkKind,
+    api: &str,
+    confidence: FlowConfidence,
+    detail: &str,
+) {
+    let line = line_for_offset(line_starts, offset);
+    let function = innermost_func_for_offset(funcs, offset).map(|f| f.name.clone());
+    sinks.push(SinkSite {
+        file: rel_path.to_string(),
+        function,
+        line,
+        kind,
+        api: api.to_string(),
+        confidence,
+        detail: clamp_detail(detail),
+    });
+}
+
+fn format_call_detail(api: &str, arg_toks: &[Token<'_>], stripped: &StrippedSource) -> String {
+    if let Some(lit) = first_arg_literal(arg_toks, stripped) {
+        let clean = lit.trim();
+        if !clean.is_empty() {
+            return clamp_detail(&format!("{api}(\"{clean}\")"));
+        }
+    }
+    let preview: Vec<&str> = arg_toks
+        .iter()
+        .take(6)
+        .map(|t| if is_string_tok(t.text) { "\"...\"" } else { t.text })
+        .collect();
+    clamp_detail(&format!("{api}({})", preview.join(" ")))
+}
+
+fn clamp_detail(raw: &str) -> String {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = collapsed.chars().count();
+    if count <= MAX_DETAIL_CHARS {
+        collapsed
+    } else {
+        let prefix: String = collapsed.chars().take(MAX_DETAIL_CHARS).collect();
+        format!("{prefix}...")
+    }
+}
+
+fn is_trivial_method_call(name: &str) -> bool {
+    matches!(
+        name,
+        "clone"
+            | "to_string"
+            | "to_owned"
+            | "as_str"
+            | "as_bytes"
+            | "as_ref"
+            | "as_mut"
+            | "as_deref"
+            | "unwrap"
+            | "unwrap_or"
+            | "unwrap_or_default"
+            | "unwrap_or_else"
+            | "expect"
+            | "ok"
+            | "err"
+            | "is_some"
+            | "is_none"
+            | "is_ok"
+            | "is_err"
+            | "is_empty"
+            | "len"
+            | "iter"
+            | "iter_mut"
+            | "into_iter"
+            | "collect"
+            | "into"
+            | "from"
+            | "trim"
+            | "trim_start"
+            | "trim_end"
+            | "toString"
+            | "valueOf"
+    )
+}
+
+fn is_collection_mutator_method(name: &str) -> bool {
+    matches!(
+        name,
+        "insert"
+            | "push"
+            | "push_back"
+            | "push_front"
+            | "set"
+            | "put"
+            | "delete"
+            | "remove"
+            | "clear"
+            | "extend"
+            | "append"
+            | "add"
+            | "update"
+            | "setdefault"
+            | "pop"
+            | "Store"
+            | "Delete"
+            | "LoadOrStore"
+            | "Swap"
+            | "fetch_add"
+            | "fetch_sub"
+            | "store"
+            | "swap"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_function_summary(
+    rel_path: &str,
+    language: Language,
+    rf: &RawFuncSpan,
+    fn_idx: usize,
+    all_funcs: &[RawFuncSpan],
+    toks: &[Token<'_>],
+    line_starts: &[usize],
+    module_globals: &BTreeSet<String>,
+    module_candidates: &BTreeSet<String>,
+) -> FunctionSummary {
+    let body_start = rf.body_tok_start.min(toks.len());
+    let body_end = rf.body_tok_end.min(toks.len()).max(body_start);
+    let body = &toks[body_start..body_end];
+    let body_delims = build_delim_maps(body);
+
+    // Exclude tokens belonging to nested named functions so inner functions don't pollute outer summaries.
+    let is_in_nested_fn = |tok_offset: usize| -> bool {
+        for (other_idx, other) in all_funcs.iter().enumerate() {
+            if other_idx == fn_idx {
+                continue;
+            }
+            if other.body_start_byte >= rf.body_start_byte
+                && other.body_end_byte <= rf.body_end_byte
+                && tok_offset >= other.body_start_byte
+                && tok_offset <= other.body_end_byte
+            {
+                return true;
+            }
+        }
+        false
+    };
+
+    // Initialize taint map: param_name -> {param_idx}.
+    let mut taint: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    let mut param_set: BTreeSet<&str> = BTreeSet::new();
+    for (idx, p) in rf.params.iter().enumerate() {
+        if p != "_" && !p.is_empty() {
+            taint.entry(p.clone()).or_default().insert(idx);
+            param_set.insert(p.as_str());
+        }
+    }
+
+    let mut local_vars: BTreeSet<String> = BTreeSet::new();
+
+    // 2 fixed-point passes over local assignments (`let x = ...`, `const x = ...`, `x := ...`, `x = ...`)
+    // so `1..N` local assignment chains propagate parameter taint deterministically.
+    for pass in 0..2 {
+        let mut idx = 0usize;
+        while idx < body.len() {
+            if is_in_nested_fn(body[idx].start) {
+                idx += 1;
+                continue;
+            }
+
+            // Rust `if let <pat> = <rhs> {` / `match <scrutinee> {`
+            if language == Language::Rust && body[idx].text == "match" {
+                let mut k = idx + 1;
+                while k < body.len() && body[k].text != "{" {
+                    k += 1;
+                }
+                if k < body.len() {
+                    let scrut_taint = collect_taint_in_slice(&body[idx + 1..k], &taint);
+                    if !scrut_taint.is_empty() {
+                        if let Some(close_b) = body_delims.close_brace[k] {
+                            propagate_rust_match_arms(&body[k + 1..close_b], &scrut_taint, &mut taint, &mut local_vars);
+                        }
+                    }
+                }
+            }
+
+            if let Some((lhs_vars, is_decl, rhs_start, rhs_end)) =
+                match_local_assignment(body, &body_delims, idx, language, line_starts)
+            {
+                if pass == 0 && is_decl {
+                    for v in &lhs_vars {
+                        if !param_set.contains(v.as_str()) && !module_globals.contains(v) {
+                            local_vars.insert(v.clone());
+                        }
+                    }
+                } else if pass == 0 && language == Language::Python {
+                    for v in &lhs_vars {
+                        if !param_set.contains(v.as_str()) && !module_globals.contains(v) {
+                            local_vars.insert(v.clone());
+                        }
+                    }
+                }
+                let rhs_taint = collect_taint_in_slice(&body[rhs_start..rhs_end], &taint);
+                if !rhs_taint.is_empty() {
+                    for v in lhs_vars {
+                        taint
+                            .entry(v)
+                            .or_default()
+                            .extend(rhs_taint.iter().copied());
+                    }
+                }
+                idx = rhs_start;
+                continue;
+            }
+
+            idx += 1;
+        }
+    }
+
+    // Extract outgoing `CallFlow` entries and in-memory state mutations.
+    let mut call_map: BTreeMap<(usize, String), BTreeSet<(usize, usize)>> = BTreeMap::new();
+    let mut mutates_set: BTreeSet<String> = BTreeSet::new();
+    let mut mem_sinks: Vec<SinkSite> = Vec::new();
+
+    for i in 0..body.len() {
+        if is_in_nested_fn(body[i].start) {
+            continue;
+        }
+        let t = body[i].text;
+        let line = line_for_offset(line_starts, body[i].start);
+
+        // Index assignment mutation: `CACHE[k] = v` or `self.cache[k] = v` or `this.cache[k] = v`
+        if t == "[" {
+            if let Some(close_k) = body_delims.close_bracket[i] {
+                if close_k + 1 < body.len()
+                    && body[close_k + 1].text == "="
+                    && body.get(close_k + 2).map(|x| x.text) != Some("=")
+                {
+                    if let Some((state_target, conf)) = classify_state_chain_before(
+                        body,
+                        i,
+                        module_globals,
+                        module_candidates,
+                        &local_vars,
+                    ) {
+                        mutates_set.insert(state_target.clone());
+                        mem_sinks.push(SinkSite {
+                            file: rel_path.to_string(),
+                            function: Some(rf.name.clone()),
+                            line,
+                            kind: SinkKind::MemoryStore,
+                            api: format!("{state_target}[]="),
+                            confidence: conf,
+                            detail: clamp_detail(&format!("{state_target}[...] = ...")),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Direct global variable reassignment (`cache = ...` where `cache` is in `module_globals`)
+        if is_var_ident(t, language)
+            && module_globals.contains(t)
+            && (i == 0 || body[i - 1].text != ".")
+            && body.get(i + 1).map(|x| x.text) == Some("=")
+            && body.get(i + 2).map(|x| x.text) != Some("=")
+            && body.get(i + 2).map(|x| x.text) != Some(">")
+        {
+            mutates_set.insert(t.to_string());
+            mem_sinks.push(SinkSite {
+                file: rel_path.to_string(),
+                function: Some(rf.name.clone()),
+                line,
+                kind: SinkKind::MemoryStore,
+                api: format!("{t}="),
+                confidence: FlowConfidence::Direct,
+                detail: clamp_detail(&format!("{t} = ...")),
+            });
+        }
+
+        if !is_var_ident(t, language) || is_control_or_non_fn_keyword(t) {
+            continue;
+        }
+        let Some(open_p) = find_call_open_paren(body, i) else {
+            continue;
+        };
+        let Some(close_p) = body_delims.close_paren[open_p] else {
+            continue;
+        };
+
+        // Check in-memory collection/global/field mutation (`CACHE.set(...)`, `CACHE.lock().unwrap().insert(...)`, `self.items.insert(...)`)
+        if is_collection_mutator_method(t) && i > 0 && (body[i - 1].text == "." || body[i - 1].text == ":")
+        {
+            if let Some((state_target, conf)) = classify_state_chain_before(
+                body,
+                i - 1,
+                module_globals,
+                module_candidates,
+                &local_vars,
+            ) {
+                let api = format!("{state_target}.{t}");
+                mutates_set.insert(state_target);
+                mem_sinks.push(SinkSite {
+                    file: rel_path.to_string(),
+                    function: Some(rf.name.clone()),
+                    line,
+                    kind: SinkKind::MemoryStore,
+                    api: api.clone(),
+                    confidence: conf,
+                    detail: clamp_detail(&format!("{api}(...)")),
+                });
+            }
+        }
+
+        let is_member = i > 0 && body[i - 1].text == ".";
+        if is_member && is_trivial_method_call(t) {
+            continue;
+        }
+
+        let qual = extract_call_qualifier(body, i);
+        let callee_name = match qual.as_deref() {
+            Some("self" | "this" | "super" | "cls" | "<expr>") | None => t.to_string(),
+            Some(q) => {
+                let q_last = q.rsplit(['.', ':']).next().unwrap_or(q);
+                if matches!(q_last, "self" | "this" | "super" | "crate" | "<expr>") {
+                    t.to_string()
+                } else if body[i - 1].text == ":" {
+                    format!("{q_last}::{t}")
+                } else {
+                    format!("{q_last}.{t}")
+                }
+            }
+        };
+
+        let arg_slice = &body[open_p + 1..close_p];
+        let arg_segments = split_top_level_commas(arg_slice);
+        let mut pairs = BTreeSet::new();
+        for (arg_idx, seg) in arg_segments.iter().enumerate() {
+            for p_idx in collect_taint_in_slice(seg, &taint) {
+                pairs.insert((arg_idx, p_idx));
+            }
+        }
+        // If `x.method(y)` is called on a tainted receiver `x`, also propagate receiver taint to arg 0 when method is user-defined.
+        if is_member && i >= 2 && is_var_ident(body[i - 2].text, language) {
+            if let Some(recv_taint) = taint.get(body[i - 2].text) {
+                for &p_idx in recv_taint {
+                    pairs.insert((0, p_idx));
+                }
+            }
+        }
+
+        call_map
+            .entry((line, callee_name))
+            .or_default()
+            .extend(pairs);
+    }
+
+    // Compute `returns_params`: explicit `return <expr>`, expression-body arrows, and Rust implicit tail expressions.
+    let mut returns_set: BTreeSet<usize> = BTreeSet::new();
+    if rf.is_expr_body {
+        returns_set.extend(collect_taint_in_slice(body, &taint));
+    } else {
+        let mut i = 0usize;
+        while i < body.len() {
+            if is_in_nested_fn(body[i].start) {
+                i += 1;
+                continue;
+            }
+            if body[i].text == "return" {
+                let stmt_line = line_for_offset(line_starts, body[i].start);
+                let mut end = i + 1;
+                let mut depth = 0usize;
+                while end < body.len() {
+                    let cur_t = body[end].text;
+                    match cur_t {
+                        "(" | "[" | "{" => depth += 1,
+                        ")" | "]" | "}" => {
+                            if depth == 0 {
+                                break;
+                            }
+                            depth -= 1;
+                        }
+                        ";" if depth == 0 => break,
+                        _ => {}
+                    }
+                    if language == Language::Python
+                        && depth == 0
+                        && line_for_offset(line_starts, body[end].start) > stmt_line
+                    {
+                        break;
+                    }
+                    end += 1;
+                }
+                returns_set.extend(collect_taint_in_slice(&body[i + 1..end], &taint));
+                i = end;
+                continue;
+            }
+            i += 1;
+        }
+
+        // Rust implicit tail expression (tokens after the last top-level `;` or `}` at body brace depth 0).
+        if language == Language::Rust && !body.is_empty() && body.last().map(|t| t.text) != Some(";")
+        {
+            let mut tail_start = 0usize;
+            for (idx, tok) in body.iter().enumerate() {
+                if body_delims.brace_depth[idx] == 0 && (tok.text == ";" || tok.text == "}") {
+                    tail_start = idx + 1;
+                }
+            }
+            if tail_start < body.len() {
+                returns_set.extend(collect_taint_in_slice(&body[tail_start..], &taint));
+            }
+        }
+    }
+
+    let calls: Vec<CallFlow> = call_map
+        .into_iter()
+        .map(|((line, callee), pairs)| CallFlow {
+            callee,
+            line,
+            arg_param_indices: pairs.into_iter().collect(),
+        })
+        .collect();
+
+    normalize_sinks(&mut mem_sinks);
+
+    FunctionSummary {
+        file: rel_path.to_string(),
+        name: rf.name.clone(),
+        line: rf.line,
+        end_line: rf.end_line,
+        params: rf.params.clone(),
+        calls,
+        sinks: mem_sinks,
+        returns_params: returns_set.into_iter().collect(),
+        mutates_state: mutates_set.into_iter().collect(),
+    }
+}
+
+fn collect_taint_in_slice(
+    slice: &[Token<'_>],
+    taint: &BTreeMap<String, BTreeSet<usize>>,
+) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    for (idx, tok) in slice.iter().enumerate() {
+        // Do not mistake field access `.prop` for local variable `prop`, except at chain root.
+        if idx > 0 && slice[idx - 1].text == "." {
+            continue;
+        }
+        if let Some(indices) = taint.get(tok.text) {
+            out.extend(indices.iter().copied());
+        }
+    }
+    out
+}
+
+fn propagate_rust_match_arms(
+    arms: &[Token<'_>],
+    scrut_taint: &BTreeSet<usize>,
+    taint: &mut BTreeMap<String, BTreeSet<usize>>,
+    local_vars: &mut BTreeSet<String>,
+) {
+    let mut seg_start = 0usize;
+    let mut brace_depth = 0usize;
+    let mut idx = 0usize;
+    while idx + 1 < arms.len() {
+        match arms[idx].text {
+            "{" => brace_depth += 1,
+            "}" => {
+                brace_depth = brace_depth.saturating_sub(1);
+                if brace_depth == 0 {
+                    seg_start = idx + 1;
+                }
+            }
+            "," if brace_depth == 0 => {
+                seg_start = idx + 1;
+            }
+            "=" if brace_depth == 0 && arms[idx + 1].text == ">" => {
+                for pat_tok in &arms[seg_start..idx] {
+                    let pt = pat_tok.text;
+                    if is_plain_ident(pt)
+                        && !is_control_or_non_fn_keyword(pt)
+                        && pt != "_"
+                        && pt.as_bytes()[0].is_ascii_lowercase()
+                    {
+                        local_vars.insert(pt.to_string());
+                        taint
+                            .entry(pt.to_string())
+                            .or_default()
+                            .extend(scrut_taint.iter().copied());
+                    }
+                }
+                idx += 2;
+                continue;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+}
+
+fn match_local_assignment(
+    body: &[Token<'_>],
+    delims: &DelimMaps,
+    idx: usize,
+    language: Language,
+    line_starts: &[usize],
+) -> Option<(Vec<String>, bool, usize, usize)> {
+    let t = body[idx].text;
+
+    // 1. Explicit declaration keywords (`let`, `const`, `var`, `val`, `final`, `auto`)
+    if matches!(t, "let" | "const" | "var" | "val") {
+        let mut j = idx + 1;
+        if j < body.len() && body[j].text == "mut" {
+            j += 1;
+        }
+        let mut lhs_vars = Vec::new();
+        let mut eq_idx = None;
+        let limit = (idx + 32).min(body.len());
+        let mut saw_colon = false;
+        while j < limit {
+            let cur = body[j].text;
+            if cur == ";" {
+                return None;
+            }
+            if cur == ":" {
+                saw_colon = true;
+                j += 1;
+                continue;
+            }
+            if cur == "="
+                && body.get(j + 1).map(|x| x.text) != Some("=")
+                && body.get(j + 1).map(|x| x.text) != Some(">")
+            {
+                eq_idx = Some(j);
+                break;
+            }
+            if !saw_colon
+                && is_var_ident(cur, language)
+                && !is_control_or_non_fn_keyword(cur)
+                && cur != "_"
+                && (!cur.as_bytes()[0].is_ascii_uppercase() || language != Language::Rust)
+            {
+                lhs_vars.push(cur.to_string());
+            }
+            j += 1;
+        }
+        let eq = eq_idx?;
+        if lhs_vars.is_empty() || eq + 1 >= body.len() {
+            return None;
+        }
+        let rhs_end = find_rhs_bound(body, delims, eq + 1, language, line_starts);
+        return Some((lhs_vars, true, eq + 1, rhs_end));
+    }
+
+    // 2. Go short variable declaration `a, b := expr`
+    if language == Language::Go && is_plain_ident(t) && (idx == 0 || body[idx - 1].text != ".") {
+        let line = line_for_offset(line_starts, body[idx].start);
+        let mut j = idx;
+        let mut lhs_vars = Vec::new();
+        while j + 1 < body.len() && line_for_offset(line_starts, body[j].start) == line {
+            if body[j].text == ":" && body[j + 1].text == "=" {
+                if !lhs_vars.is_empty() && j + 2 < body.len() {
+                    let rhs_end = find_rhs_bound(body, delims, j + 2, language, line_starts);
+                    return Some((lhs_vars, true, j + 2, rhs_end));
+                }
+                break;
+            }
+            if is_plain_ident(body[j].text) && body[j].text != "_" {
+                lhs_vars.push(body[j].text.to_string());
+            } else if body[j].text != "," {
+                break;
+            }
+            j += 1;
+        }
+    }
+
+    // 3. Plain assignment `<ident> = <rhs>` (Python, PHP, JS, Rust, Go, Java, C#, C/C++)
+    if is_var_ident(t, language)
+        && !is_control_or_non_fn_keyword(t)
+        && (idx == 0 || !matches!(body[idx - 1].text, "." | "=" | "!" | "<" | ">"))
+    {
+        let mut eq_pos = idx + 1;
+        // Python optional type annotation `x: str = rhs`
+        if language == Language::Python && eq_pos < body.len() && body[eq_pos].text == ":" {
+            let line = line_for_offset(line_starts, body[idx].start);
+            eq_pos += 1;
+            while eq_pos < body.len()
+                && line_for_offset(line_starts, body[eq_pos].start) == line
+                && body[eq_pos].text != "="
+            {
+                eq_pos += 1;
+            }
+        }
+        if eq_pos < body.len()
+            && body[eq_pos].text == "="
+            && body.get(eq_pos + 1).map(|x| x.text) != Some("=")
+            && body.get(eq_pos + 1).map(|x| x.text) != Some(">")
+            && eq_pos + 1 < body.len()
+        {
+            let is_typed_decl = idx > 0 && is_plain_ident(body[idx - 1].text);
+            let rhs_end = find_rhs_bound(body, delims, eq_pos + 1, language, line_starts);
+            return Some((vec![t.to_string()], is_typed_decl, eq_pos + 1, rhs_end));
+        }
+    }
+
+    None
+}
+
+fn find_rhs_bound(
+    body: &[Token<'_>],
+    delims: &DelimMaps,
+    start: usize,
+    language: Language,
+    line_starts: &[usize],
+) -> usize {
+    let start_line = line_for_offset(line_starts, body[start].start);
+    let mut j = start;
+    let limit = (start + 64).min(body.len());
+    while j < limit {
+        let cur = body[j].text;
+        if cur == ";" {
+            return j;
+        }
+        if matches!(language, Language::Python | Language::Go)
+            && line_for_offset(line_starts, body[j].start) > start_line
+        {
+            return j;
+        }
+        match cur {
+            "(" => {
+                if let Some(c) = delims.close_paren[j] {
+                    j = c + 1;
+                } else {
+                    j += 1;
+                }
+            }
+            "[" => {
+                if let Some(c) = delims.close_bracket[j] {
+                    j = c + 1;
+                } else {
+                    j += 1;
+                }
+            }
+            "{" => {
+                // Stop before block `{` of `if let x = rhs { ... }` in Rust, except struct literals.
+                if language == Language::Rust {
+                    return j;
+                }
+                if let Some(c) = delims.close_brace[j] {
+                    j = c + 1;
+                } else {
+                    j += 1;
+                }
+            }
+            _ => j += 1,
+        }
+    }
+    j
+}
+
+/// Inspect receiver chain ending at `dot_or_bracket_idx` (e.g. `CACHE.lock().unwrap().insert` or `self.items.push`)
+/// and return `(state_label, confidence)` if it targets a module global or struct/object field rather than a local scratch variable.
+fn classify_state_chain_before(
+    body: &[Token<'_>],
+    dot_or_bracket_idx: usize,
+    module_globals: &BTreeSet<String>,
+    module_candidates: &BTreeSet<String>,
+    local_vars: &BTreeSet<String>,
+) -> Option<(String, FlowConfidence)> {
+    if dot_or_bracket_idx == 0 {
+        return None;
+    }
+
+    // Walk backward across `.ident`, `()`, `[]`, `?`, `!` to find the root receiver and first field.
+    let mut k = dot_or_bracket_idx;
+    let mut idents_rev: Vec<&str> = Vec::new();
+    let mut steps = 0usize;
+
+    while steps < 16 {
+        steps += 1;
+        if body[k].text == "."
+            || body[k].text == ":"
+            || (k == dot_or_bracket_idx && body[k].text == "[")
+        {
+            if k == 0 {
+                break;
+            }
+            k -= 1;
+            continue;
+        }
+        if body[k].text == ">" && k > 0 && body[k - 1].text == "-" {
+            if k < 2 {
+                break;
+            }
+            k -= 2;
+            continue;
+        }
+        if matches!(body[k].text, "?" | "!") {
+            if k == 0 {
+                break;
+            }
+            k -= 1;
+            continue;
+        }
+        if body[k].text == ")" {
+            let mut depth = 1usize;
+            while k > 0 && depth > 0 {
+                k -= 1;
+                if body[k].text == ")" {
+                    depth += 1;
+                } else if body[k].text == "(" {
+                    depth -= 1;
+                }
+            }
+            if k == 0 {
+                break;
+            }
+            k -= 1;
+            continue;
+        }
+        if body[k].text == "]" && k < dot_or_bracket_idx {
+            let mut depth = 1usize;
+            while k > 0 && depth > 0 {
+                k -= 1;
+                if body[k].text == "]" {
+                    depth += 1;
+                } else if body[k].text == "[" {
+                    depth -= 1;
+                }
+            }
+            if k == 0 {
+                break;
+            }
+            k -= 1;
+            continue;
+        }
+        if is_plain_ident(body[k].text) || body[k].text.starts_with('$') {
+            idents_rev.push(body[k].text);
+            if k > 0 && (body[k - 1].text == "." || body[k - 1].text == ":") {
+                k -= 1;
+                continue;
+            }
+        }
+        break;
+    }
+
+    idents_rev.reverse();
+    let root = *idents_rev.first()?;
+
+    if module_globals.contains(root) {
+        return Some((root.to_string(), FlowConfidence::Direct));
+    }
+    if module_candidates.contains(root) {
+        return Some((root.to_string(), FlowConfidence::Heuristic));
+    }
+
+    // `self.<field>` or `this.<field>` (skipping intermediate `.lock()` / `.write()` / `.unwrap()`)
+    if matches!(root, "self" | "this" | "$this") && idents_rev.len() >= 2 {
+        let field = idents_rev[1];
+        if !matches!(field, "lock" | "write" | "read" | "unwrap" | "expect") {
+            return Some((format!("{root}.{field}"), FlowConfidence::Direct));
+        }
+    }
+
+    // Struct/object field on a non-local receiver (`store.items.insert(...)`, `s.cache.Store(...)`)
+    if !local_vars.contains(root) && idents_rev.len() >= 2 {
+        let second = idents_rev[1];
+        if matches!(second, "lock" | "write") {
+            return Some((root.to_string(), FlowConfidence::Heuristic));
+        }
+        if !matches!(
+            second,
+            "unwrap" | "expect" | "entry" | "or_default" | "or_insert"
+        ) {
+            return Some((format!("{root}.{second}"), FlowConfidence::Heuristic));
+        }
+    }
+
+    None
+}
+
+fn confidence_rank(c: FlowConfidence) -> u8 {
+    match c {
+        FlowConfidence::Direct => 0,
+        FlowConfidence::Summary => 1,
+        FlowConfidence::Heuristic => 2,
+    }
+}
+
+fn normalize_sinks(sinks: &mut Vec<SinkSite>) {
+    sinks.sort_by(|a, b| {
+        a.line
+            .cmp(&b.line)
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.api.cmp(&b.api))
+            .then_with(|| a.function.cmp(&b.function))
+            .then_with(|| confidence_rank(a.confidence).cmp(&confidence_rank(b.confidence)))
+    });
+    sinks.dedup_by(|a, b| {
+        a.line == b.line
+            && a.kind == b.kind
+            && a.api == b.api
+            && a.function == b.function
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rust_dataflow_extracts_sinks_ignores_comments_and_tracks_param_chains() {
+        let src = r#"
+// fs::write("commented_fake.txt", "nope");
+/*
+   Command::new("rm");
+   "INSERT INTO commented_table VALUES (1)"
+*/
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::process::Command;
+use std::sync::{LazyLock, Mutex};
+
+static CACHE: LazyLock<Mutex<HashMap<String, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub fn transform(raw: &str) -> String {
+    let step1 = raw;
+    let step2 = step1.to_string();
+    step2
+}
+
+pub fn save_record(key: String, payload: &str) -> std::io::Result<()> {
+    let note = "fs::write(\"string_literal_not_a_call\", payload)";
+    let _ = note;
+    let cleaned = transform(payload);
+    CACHE.lock().unwrap().insert(key, cleaned.clone());
+    let sql = "INSERT INTO audit_log (payload) VALUES ($1)";
+    let _ = sql;
+    let mut f = OpenOptions::new().write(true).create(true).open("audit.log")?;
+    let _ = &mut f;
+    fs::write("out.json", cleaned)?;
+    Command::new("sync").status()?;
+    Ok(())
+}
+"#;
+
+        let df = analyze_file_dataflow("src/store.rs", Language::Rust, src);
+        assert!(
+            !df.sinks.iter().any(|s| s.detail.contains("commented")),
+            "commented sinks must never match"
+        );
+        assert!(
+            !df.sinks
+                .iter()
+                .any(|s| s.detail.contains("string_literal_not_a_call")),
+            "code inside string literals must not trigger fs::write"
+        );
+
+        // Top-level LazyLock + in-function CACHE mutation + SQL + OpenOptions + fs::write + Command::new
+        assert!(df
+            .sinks
+            .iter()
+            .any(|s| s.kind == SinkKind::MemoryStore && s.api == "LazyLock" && s.function.is_none()));
+        assert!(df.sinks.iter().any(|s| {
+            s.kind == SinkKind::MemoryStore
+                && s.function.as_deref() == Some("save_record")
+                && s.api == "CACHE.insert"
+        }));
+        assert!(df.sinks.iter().any(|s| {
+            s.kind == SinkKind::DbWrite
+                && s.api == "SQL INSERT"
+                && s.confidence == FlowConfidence::Heuristic
+        }));
+        assert!(df.sinks.iter().any(|s| {
+            s.kind == SinkKind::DiskWrite
+                && s.api == "OpenOptions::new"
+                && s.function.as_deref() == Some("save_record")
+        }));
+        assert!(df.sinks.iter().any(|s| {
+            s.kind == SinkKind::DiskWrite
+                && s.api == "fs::write"
+                && s.function.as_deref() == Some("save_record")
+        }));
+        assert!(df.sinks.iter().any(|s| {
+            s.kind == SinkKind::ProcessExec
+                && s.api == "Command::new"
+                && s.function.as_deref() == Some("save_record")
+        }));
+
+        let transform_fn = df
+            .functions
+            .iter()
+            .find(|f| f.name == "transform")
+            .expect("transform summary");
+        assert_eq!(transform_fn.params, vec!["raw"]);
+        assert_eq!(transform_fn.returns_params, vec![0]);
+
+        let save_fn = df
+            .functions
+            .iter()
+            .find(|f| f.name == "save_record")
+            .expect("save_record summary");
+        assert_eq!(save_fn.params, vec!["key", "payload"]);
+        assert_eq!(save_fn.mutates_state, vec!["CACHE"]);
+        let tr_call = save_fn
+            .calls
+            .iter()
+            .find(|c| c.callee == "transform")
+            .expect("call to transform");
+        assert_eq!(tr_call.arg_param_indices, vec![(0, 1)]);
+    }
+
+    #[test]
+    fn ts_python_and_go_extract_sinks_and_function_flows() {
+        let ts_src = r#"
+// fs.writeFileSync("fake.txt", "ignore");
+import fs from 'node:fs';
+const sessionCache = new Map<string, string>();
+
+export const normalize = (input: string) => input;
+
+export async function handleRequest(userId: string, body: string) {
+    const token = process.env.API_TOKEN;
+    const clean = normalize(body);
+    sessionCache.set(userId, clean);
+    localStorage.setItem("draft", clean);
+    await fetch("https://api.example.com/items", { method: "POST", body: clean });
+    fs.promises.writeFile("out.txt", clean);
+    return token;
+}
+"#;
+        let ts_df = analyze_file_dataflow("src/handler.ts", Language::TypeScript, ts_src);
+        assert!(ts_df.sinks.iter().any(|s| s.kind == SinkKind::EnvRead && s.api == "process.env"));
+        assert!(ts_df
+            .sinks
+            .iter()
+            .any(|s| s.kind == SinkKind::MemoryStore && s.api == "new Map"));
+        assert!(ts_df
+            .sinks
+            .iter()
+            .any(|s| s.kind == SinkKind::MemoryStore && s.api == "sessionCache.set"));
+        assert!(ts_df
+            .sinks
+            .iter()
+            .any(|s| s.kind == SinkKind::DbWrite && s.api == "localStorage.setItem"));
+        assert!(ts_df
+            .sinks
+            .iter()
+            .any(|s| s.kind == SinkKind::NetworkWrite && s.api == "fetch"));
+        assert!(ts_df
+            .sinks
+            .iter()
+            .any(|s| s.kind == SinkKind::DiskWrite && s.api == "fs.promises.writeFile"));
+        let norm_fn = ts_df.functions.iter().find(|f| f.name == "normalize").unwrap();
+        assert_eq!(norm_fn.returns_params, vec![0]);
+
+        let py_src = r#"
+# open("commented.txt", "w")
+MEMO = {}
+
+def persist_item(conn, payload):
+    MEMO["last"] = payload
+    conn.execute("UPDATE items SET body = ? WHERE id = 1", (payload,))
+    with open("archive.bin", "wb") as fh:
+        fh.write(payload)
+    return payload
+"#;
+        let py_df = analyze_file_dataflow("app/repo.py", Language::Python, py_src);
+        assert!(py_df
+            .sinks
+            .iter()
+            .any(|s| s.kind == SinkKind::MemoryStore && s.api == "module dict"));
+        assert!(py_df
+            .sinks
+            .iter()
+            .any(|s| s.kind == SinkKind::DbWrite && s.api == ".execute"));
+        assert!(py_df
+            .sinks
+            .iter()
+            .any(|s| s.kind == SinkKind::DiskWrite && s.api == "open"));
+        let py_fn = py_df
+            .functions
+            .iter()
+            .find(|f| f.name == "persist_item")
+            .unwrap();
+        assert_eq!(py_fn.params, vec!["conn", "payload"]);
+        assert_eq!(py_fn.returns_params, vec![1]);
+        assert_eq!(py_fn.mutates_state, vec!["MEMO"]);
+
+        let go_src = r#"
+package store
+
+import (
+    "net/http"
+    "os"
+    "sync"
+)
+
+var cache sync.Map
+
+func SaveAndNotify(key, data string) error {
+    // os.WriteFile("comment.txt", nil, 0600)
+    cache.Store(key, data)
+    _ = os.WriteFile("state.dat", []byte(data), 0600)
+    _, err := http.Post("https://example.com/hook", "text/plain", nil)
+    return err
+}
+"#;
+        let go_df = analyze_file_dataflow("store/save.go", Language::Go, go_src);
+        assert_eq!(go_df.sinks.iter().filter(|s| s.kind == SinkKind::DiskWrite).count(), 1);
+        assert!(go_df
+            .sinks
+            .iter()
+            .any(|s| s.kind == SinkKind::MemoryStore && s.api == "sync.Map"));
+        assert!(go_df
+            .sinks
+            .iter()
+            .any(|s| s.kind == SinkKind::MemoryStore && s.api == "cache.Store"));
+        assert!(go_df
+            .sinks
+            .iter()
+            .any(|s| s.kind == SinkKind::NetworkWrite && s.api == "http.Post"));
+        let go_fn = go_df
+            .functions
+            .iter()
+            .find(|f| f.name == "SaveAndNotify")
+            .unwrap();
+        assert_eq!(go_fn.params, vec!["key", "data"]);
+    }
+}
