@@ -38,7 +38,7 @@
   - Update `format_human_summary` and `help_text()` in `src/query.rs`.
   - Ensure `cargo check --locked` succeeds with zero warnings.
 
-- [ ] Add unit and integration tests for Phase 6 in `tests/graph_tests.rs`:
+- [x] Add unit and integration tests for Phase 6 in `tests/graph_tests.rs`:
   - Test `stores` detecting disk writes, SQL/DB writes, in-memory map/cache mutations, and network/process sinks across Rust, TypeScript, Python, and Go fixtures, verifying comments containing fake sink calls (`// fs::write(...)`) are ignored.
   - Test transitive wrapper detection (e.g., `save_user()` -> `write_atomic()` -> `fs::write` reports `save_user` reaching `disk-write` via `write_atomic` with `confidence: "summary"`).
   - Test `dataflow` forward (`--direction out`) and backward (`--direction in`) tracing across a multi-file 3-hop chain (`handler(req)` -> `transform(data)` -> `persist(payload)` -> disk write + in-memory cache), verifying cycle termination on recursive functions and `<= 8192`-byte JSON compaction.

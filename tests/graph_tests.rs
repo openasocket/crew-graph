@@ -4373,3 +4373,680 @@ fn phase5_externals_and_unresolved_queries_separate_packages_from_broken_local_i
     assert!(loaded.externals.is_empty());
     assert!(loaded.unresolved.is_empty());
 }
+
+#[test]
+fn phase6_stores_multi_language_sinks_and_ignores_comments() {
+    let ws = TempWorkspace::new("phase6-stores-multilang");
+
+    ws.write(
+        "src/rust_sinks.rs",
+        concat!(
+            "use std::collections::HashMap;\n",
+            "use std::fs;\n",
+            "use std::process::Command;\n",
+            "use std::sync::{LazyLock, Mutex};\n",
+            "\n",
+            "static RUST_CACHE: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));\n",
+            "\n",
+            "// fs::write(\"comment_fake.txt\", \"should_be_ignored\");\n",
+            "/* Command::new(\"comment_block_fake\"); */\n",
+            "pub fn save_rust(key: &str, val: &str) {\n",
+            "    let _ = fs::write(\"out.txt\", val);\n",
+            "    db.execute(\"INSERT INTO audit_log (k, v) VALUES (?, ?)\");\n",
+            "    RUST_CACHE.lock().unwrap().insert(key.to_string(), val.to_string());\n",
+            "    let _ = Command::new(\"sh\").arg(\"-c\").arg(\"echo ok\");\n",
+            "}\n",
+        ),
+    );
+
+    ws.write(
+        "src/ts_sinks.ts",
+        concat!(
+            "import * as fs from 'node:fs';\n",
+            "\n",
+            "const tsCache = new Map<string, string>();\n",
+            "// fs.writeFileSync('comment_fake.ts', 'nope');\n",
+            "export async function saveTs(id: string, body: string) {\n",
+            "    fs.writeFileSync('ts-out.json', body);\n",
+            "    await pool.query('UPDATE accounts SET payload = $1 WHERE id = $2');\n",
+            "    tsCache.set(id, body);\n",
+            "    await fetch('https://api.example.com/events', { method: 'POST', body });\n",
+            "}\n",
+        ),
+    );
+
+    ws.write(
+        "src/py_sinks.py",
+        concat!(
+            "from pathlib import Path\n",
+            "import subprocess\n",
+            "\n",
+            "PY_CACHE = {}\n",
+            "# open('comment_fake.txt', 'w')\n",
+            "def save_py(key, payload):\n",
+            "    Path('py-out.txt').write_text(payload)\n",
+            "    cursor.execute('DELETE FROM sessions WHERE key = ?')\n",
+            "    PY_CACHE[key] = payload\n",
+            "    subprocess.run(['echo', 'ok'])\n",
+        ),
+    );
+
+    ws.write(
+        "src/go_sinks.go",
+        concat!(
+            "package sinks\n",
+            "\n",
+            "import (\n",
+            "    \"net/http\"\n",
+            "    \"os\"\n",
+            ")\n",
+            "\n",
+            "var goCache = map[string]string{}\n",
+            "// os.WriteFile(\"comment_fake.go\", nil, 0644)\n",
+            "func SaveGo(k string, data []byte) {\n",
+            "    _ = os.WriteFile(\"go-out.bin\", data, 0644)\n",
+            "    goCache[k] = string(data)\n",
+            "    _, _ = http.Post(\"https://api.example.com/go\", \"application/octet-stream\", nil)\n",
+            "}\n",
+        ),
+    );
+
+    let root = ws.path().to_str().unwrap();
+    let (build_json, _) = parse_cli_json(&["build", "--json", "--root", root]);
+    assert_eq!(build_json.get("ok").and_then(JsonVal::as_bool), Some(true));
+
+    // Full `stores --json` across all four languages.
+    let (stores_json, raw_len) = parse_cli_json(&["stores", "--json", "--root", root]);
+    assert!(raw_len <= MAX_OUTPUT_BYTES);
+    assert_eq!(stores_json.get("command").and_then(JsonVal::as_str), Some("stores"));
+    let sinks = stores_json
+        .get("sinks")
+        .and_then(JsonVal::as_arr)
+        .expect("sinks array");
+
+    let has_sink = |file: &str, kind: &str| -> bool {
+        sinks.iter().any(|s| {
+            s.get("file").and_then(JsonVal::as_str) == Some(file)
+                && s.get("kind").and_then(JsonVal::as_str) == Some(kind)
+        })
+    };
+
+    // Disk writes across Rust, TS, Python, Go.
+    assert!(has_sink("src/rust_sinks.rs", "disk-write"));
+    assert!(has_sink("src/ts_sinks.ts", "disk-write"));
+    assert!(has_sink("src/py_sinks.py", "disk-write"));
+    assert!(has_sink("src/go_sinks.go", "disk-write"));
+
+    // SQL / DB writes.
+    assert!(has_sink("src/rust_sinks.rs", "db-write"));
+    assert!(has_sink("src/ts_sinks.ts", "db-write"));
+    assert!(has_sink("src/py_sinks.py", "db-write"));
+
+    // In-memory state mutations.
+    assert!(has_sink("src/rust_sinks.rs", "memory-store"));
+    assert!(has_sink("src/ts_sinks.ts", "memory-store"));
+    assert!(has_sink("src/py_sinks.py", "memory-store"));
+    assert!(has_sink("src/go_sinks.go", "memory-store"));
+
+    // Network and process sinks.
+    assert!(has_sink("src/rust_sinks.rs", "process-exec"));
+    assert!(has_sink("src/ts_sinks.ts", "network-write"));
+    assert!(has_sink("src/py_sinks.py", "process-exec"));
+    assert!(has_sink("src/go_sinks.go", "network-write"));
+
+    // Fake sink calls inside comments must NEVER be reported.
+    for s in sinks {
+        let file = s.get("file").and_then(JsonVal::as_str).unwrap_or("");
+        let line = s.get("line").and_then(JsonVal::as_usize).unwrap_or(0);
+        let detail = s.get("detail").and_then(JsonVal::as_str).unwrap_or("");
+        assert!(
+            !detail.contains("comment_fake") && !detail.contains("comment_block_fake"),
+            "commented sink leaked: {file}:{line} {detail}"
+        );
+        if file == "src/rust_sinks.rs" {
+            assert_ne!(line, 8, "Rust line comment fake fs::write leaked");
+            assert_ne!(line, 9, "Rust block comment fake Command::new leaked");
+        }
+        if file == "src/ts_sinks.ts" {
+            assert_ne!(line, 4, "TS line comment fake writeFileSync leaked");
+        }
+        if file == "src/py_sinks.py" {
+            assert_ne!(line, 5, "Python comment fake open() leaked");
+        }
+        if file == "src/go_sinks.go" {
+            assert_ne!(line, 9, "Go comment fake os.WriteFile leaked");
+        }
+    }
+
+    // `--sink disk-write --prefix src --direct-only` filters cleanly.
+    let (disk_only, _) = parse_cli_json(&[
+        "stores",
+        "--sink",
+        "disk-write",
+        "--prefix",
+        "src",
+        "--direct-only",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(disk_only.get("sink").and_then(JsonVal::as_str), Some("disk-write"));
+    assert_eq!(
+        disk_only.get("includeWrappers").and_then(JsonVal::as_bool),
+        Some(false)
+    );
+    let disk_sinks = disk_only.get("sinks").and_then(JsonVal::as_arr).unwrap();
+    assert!(disk_sinks.len() >= 4);
+    assert!(disk_sinks
+        .iter()
+        .all(|s| s.get("kind").and_then(JsonVal::as_str) == Some("disk-write")));
+    assert!(disk_only
+        .get("wrappers")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .is_empty());
+
+    // Pagination via `--top` and `--offset`.
+    let (paged, _) = parse_cli_json(&[
+        "stores",
+        "--sink",
+        "disk-write",
+        "--offset",
+        "1",
+        "--top",
+        "2",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(paged.get("offset").and_then(JsonVal::as_usize), Some(1));
+    assert_eq!(
+        paged.get("sinks").and_then(JsonVal::as_arr).unwrap().len(),
+        2
+    );
+
+    // Human output renders cleanly.
+    let human = run_cli(&["stores", "--root", root]);
+    assert!(human.status.success());
+    let human_text = String::from_utf8_lossy(&human.stdout);
+    assert!(human_text.contains("stores:"));
+    assert!(human_text.contains("disk-write"));
+}
+
+#[test]
+fn phase6_stores_transitive_wrapper_detection() {
+    let ws = TempWorkspace::new("phase6-stores-wrappers");
+
+    ws.write(
+        "src/io.rs",
+        concat!(
+            "use std::fs;\n",
+            "pub fn write_atomic(path: &str, payload: &str) {\n",
+            "    let _ = fs::write(path, payload);\n",
+            "}\n",
+        ),
+    );
+    ws.write(
+        "src/users.rs",
+        concat!(
+            "use crate::io::write_atomic;\n",
+            "pub fn save_user(user_json: &str) {\n",
+            "    write_atomic(\"users.json\", user_json);\n",
+            "}\n",
+        ),
+    );
+    ws.write(
+        "src/api.rs",
+        concat!(
+            "use crate::users::save_user;\n",
+            "pub fn create_account(req_body: &str) {\n",
+            "    save_user(req_body);\n",
+            "}\n",
+        ),
+    );
+    ws.write("src/lib.rs", "pub mod api;\npub mod io;\npub mod users;\n");
+
+    let root = ws.path().to_str().unwrap();
+    let _ = parse_cli_json(&["build", "--json", "--root", root]);
+
+    let (stores_json, _) = parse_cli_json(&[
+        "stores",
+        "--sink",
+        "disk-write",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(
+        stores_json.get("includeWrappers").and_then(JsonVal::as_bool),
+        Some(true)
+    );
+
+    let wrappers = stores_json
+        .get("wrappers")
+        .and_then(JsonVal::as_arr)
+        .expect("wrappers array");
+
+    // `save_user` reaches `disk-write` via `write_atomic` with `confidence: "summary"`.
+    let save_user_wrapper = wrappers
+        .iter()
+        .find(|w| w.get("function").and_then(JsonVal::as_str) == Some("save_user"))
+        .expect("save_user wrapper must be reported");
+    assert_eq!(
+        save_user_wrapper.get("file").and_then(JsonVal::as_str),
+        Some("src/users.rs")
+    );
+    assert_eq!(
+        save_user_wrapper.get("kind").and_then(JsonVal::as_str),
+        Some("disk-write")
+    );
+    assert_eq!(
+        save_user_wrapper.get("confidence").and_then(JsonVal::as_str),
+        Some("summary")
+    );
+    assert_eq!(
+        save_user_wrapper.get("sinkFile").and_then(JsonVal::as_str),
+        Some("src/io.rs")
+    );
+    let via_list: Vec<&str> = save_user_wrapper
+        .get("via")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert!(
+        via_list.iter().any(|v| v.contains("write_atomic")),
+        "expected write_atomic in via chain, got {via_list:?}"
+    );
+
+    // Transitive 2-hop wrapper `create_account` -> `save_user` -> `write_atomic`.
+    let create_account_wrapper = wrappers
+        .iter()
+        .find(|w| w.get("function").and_then(JsonVal::as_str) == Some("create_account"))
+        .expect("create_account transitive wrapper must be reported");
+    assert_eq!(
+        create_account_wrapper
+            .get("confidence")
+            .and_then(JsonVal::as_str),
+        Some("summary")
+    );
+    assert_eq!(
+        create_account_wrapper.get("hop").and_then(JsonVal::as_usize),
+        Some(2)
+    );
+
+    // `--direct-only` suppresses wrappers while keeping direct sink in `src/io.rs`.
+    let (direct_only, _) = parse_cli_json(&[
+        "stores",
+        "--sink",
+        "disk-write",
+        "--direct-only",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert!(direct_only
+        .get("wrappers")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        direct_only.get("sinkCount").and_then(JsonVal::as_usize),
+        Some(1)
+    );
+}
+
+#[test]
+fn phase6_dataflow_multifile_chain_cycles_and_budget_compaction() {
+    let ws = TempWorkspace::new("phase6-dataflow-chain");
+
+    ws.write(
+        "src/lib.rs",
+        "pub mod cycle_a;\npub mod cycle_b;\npub mod handler;\npub mod persist;\npub mod transform;\n",
+    );
+    ws.write(
+        "src/handler.rs",
+        concat!(
+            "use crate::transform::transform;\n",
+            "pub fn handler(req: &str) {\n",
+            "    let mode = std::env::var(\"APP_MODE\").unwrap_or_default();\n",
+            "    let combined = req;\n",
+            "    let _ = mode;\n",
+            "    transform(combined);\n",
+            "}\n",
+        ),
+    );
+    ws.write(
+        "src/transform.rs",
+        concat!(
+            "use crate::persist::persist;\n",
+            "pub fn transform(data: &str) {\n",
+            "    let normalized = data;\n",
+            "    persist(normalized);\n",
+            "}\n",
+        ),
+    );
+    ws.write(
+        "src/persist.rs",
+        concat!(
+            "use std::collections::HashMap;\n",
+            "use std::fs;\n",
+            "use std::sync::{LazyLock, Mutex};\n",
+            "\n",
+            "static MEM_STORE: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));\n",
+            "\n",
+            "pub fn persist(payload: &str) {\n",
+            "    let _ = fs::write(\"records.json\", payload);\n",
+            "    MEM_STORE.lock().unwrap().insert(\"latest\".to_string(), payload.to_string());\n",
+            "}\n",
+        ),
+    );
+    // Mutually recursive cycle to verify cycle termination.
+    ws.write(
+        "src/cycle_a.rs",
+        concat!(
+            "use crate::cycle_b::pong;\n",
+            "pub fn ping(x: &str) {\n",
+            "    pong(x);\n",
+            "}\n",
+        ),
+    );
+    ws.write(
+        "src/cycle_b.rs",
+        concat!(
+            "use crate::cycle_a::ping;\n",
+            "pub fn pong(x: &str) {\n",
+            "    ping(x);\n",
+            "}\n",
+        ),
+    );
+
+    let root = ws.path().to_str().unwrap();
+    let _ = parse_cli_json(&["build", "--json", "--root", root]);
+
+    // 1. Forward trace (`--direction out`) from `handler` reaches `transform`, `persist`, disk-write, and memory-store.
+    let (fwd, fwd_raw) = parse_cli_json(&[
+        "dataflow",
+        "handler",
+        "--direction",
+        "out",
+        "--depth",
+        "5",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert!(fwd_raw <= MAX_OUTPUT_BYTES);
+    assert_eq!(fwd.get("command").and_then(JsonVal::as_str), Some("dataflow"));
+    assert_eq!(fwd.get("direction").and_then(JsonVal::as_str), Some("out"));
+    assert_eq!(fwd.get("found").and_then(JsonVal::as_bool), Some(true));
+
+    let fwd_hops = fwd.get("forward").and_then(JsonVal::as_arr).unwrap();
+    let fwd_fns: Vec<&str> = fwd_hops
+        .iter()
+        .filter_map(|h| h.get("function").and_then(JsonVal::as_str))
+        .collect();
+    assert!(fwd_fns.contains(&"transform"), "expected transform in forward hops: {fwd_fns:?}");
+    assert!(fwd_fns.contains(&"persist"), "expected persist in forward hops: {fwd_fns:?}");
+
+    let fwd_sinks = fwd.get("sinks").and_then(JsonVal::as_arr).unwrap();
+    assert!(
+        fwd_sinks
+            .iter()
+            .any(|s| s.get("kind").and_then(JsonVal::as_str) == Some("disk-write")),
+        "expected disk-write sink from handler forward trace"
+    );
+    assert!(
+        fwd_sinks
+            .iter()
+            .any(|s| s.get("kind").and_then(JsonVal::as_str) == Some("memory-store")),
+        "expected memory-store sink from handler forward trace"
+    );
+    assert!(fwd.get("backward").and_then(JsonVal::as_arr).unwrap().is_empty());
+
+    // 2. Backward trace (`--direction in`) from `persist` reaches `transform`, `handler`, and `env-read` source.
+    let (bwd, bwd_raw) = parse_cli_json(&[
+        "dataflow",
+        "persist",
+        "--direction",
+        "in",
+        "--depth",
+        "5",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert!(bwd_raw <= MAX_OUTPUT_BYTES);
+    assert_eq!(bwd.get("direction").and_then(JsonVal::as_str), Some("in"));
+    assert_eq!(bwd.get("found").and_then(JsonVal::as_bool), Some(true));
+
+    let bwd_hops = bwd.get("backward").and_then(JsonVal::as_arr).unwrap();
+    let bwd_fns: Vec<&str> = bwd_hops
+        .iter()
+        .filter_map(|h| h.get("function").and_then(JsonVal::as_str))
+        .collect();
+    assert!(bwd_fns.contains(&"transform"), "expected transform in backward hops: {bwd_fns:?}");
+    assert!(bwd_fns.contains(&"handler"), "expected handler in backward hops: {bwd_fns:?}");
+
+    let bwd_sources = bwd.get("sources").and_then(JsonVal::as_arr).unwrap();
+    assert!(
+        bwd_sources
+            .iter()
+            .any(|s| s.get("kind").and_then(JsonVal::as_str) == Some("env-read")),
+        "expected env-read source in backward trace of persist"
+    );
+    assert!(bwd.get("forward").and_then(JsonVal::as_arr).unwrap().is_empty());
+
+    // 3. `--file` disambiguation + human output.
+    let (scoped, _) = parse_cli_json(&[
+        "dataflow",
+        "transform",
+        "--file",
+        "src/transform.rs",
+        "--direction",
+        "both",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(
+        scoped.get("file").and_then(JsonVal::as_str),
+        Some("src/transform.rs")
+    );
+    assert_eq!(scoped.get("found").and_then(JsonVal::as_bool), Some(true));
+
+    let human = run_cli(&["dataflow", "handler", "--direction", "out", "--root", root]);
+    assert!(human.status.success());
+    let human_text = String::from_utf8_lossy(&human.stdout);
+    assert!(human_text.contains("dataflow(handler"));
+    assert!(human_text.contains("disk-write"));
+
+    // 4. Cycle termination on mutually recursive `ping` <-> `pong`.
+    let (cyc, cyc_raw) = parse_cli_json(&[
+        "dataflow",
+        "ping",
+        "--direction",
+        "both",
+        "--depth",
+        "10",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert!(cyc_raw <= MAX_OUTPUT_BYTES);
+    assert_eq!(cyc.get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(cyc.get("found").and_then(JsonVal::as_bool), Some(true));
+    assert!(cyc
+        .get("forward")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .any(|h| h.get("function").and_then(JsonVal::as_str) == Some("pong")));
+
+    // 5. Large fan-out enforces `<= 8192`-byte JSON compaction and supports `--out`.
+    let big_ws = TempWorkspace::new("phase6-dataflow-budget");
+    let mut big_src = String::from("use std::fs;\npub fn fanout_root(x: &str) {\n");
+    for i in 0..120 {
+        big_src.push_str(&format!("    sink_fn_{i:03}(x);\n"));
+    }
+    big_src.push_str("}\n");
+    for i in 0..120 {
+        big_src.push_str(&format!(
+            "pub fn sink_fn_{i:03}(x: &str) {{ let _ = fs::write(\"out_{i:03}.txt\", x); }}\n"
+        ));
+    }
+    big_ws.write("src/big.rs", &big_src);
+    let big_root = big_ws.path().to_str().unwrap();
+    let _ = parse_cli_json(&["build", "--json", "--root", big_root]);
+
+    let (big_stores, big_stores_raw) = parse_cli_json(&[
+        "stores",
+        "--json",
+        "--out",
+        "reports/full-stores.json",
+        "--root",
+        big_root,
+    ]);
+    assert!(
+        big_stores_raw <= MAX_OUTPUT_BYTES,
+        "stores JSON exceeded 8192 bytes: {}",
+        big_stores_raw
+    );
+    assert_eq!(
+        big_stores.get("truncated").and_then(JsonVal::as_bool),
+        Some(true)
+    );
+    assert!(big_ws.path().join("reports/full-stores.json").is_file());
+
+    let (big_df, big_df_raw) = parse_cli_json(&[
+        "dataflow",
+        "fanout_root",
+        "--direction",
+        "out",
+        "--json",
+        "--root",
+        big_root,
+    ]);
+    assert!(
+        big_df_raw <= MAX_OUTPUT_BYTES,
+        "dataflow JSON exceeded 8192 bytes: {}",
+        big_df_raw
+    );
+    assert_eq!(
+        big_df.get("truncated").and_then(JsonVal::as_bool),
+        Some(true)
+    );
+}
+
+#[test]
+fn phase6_incremental_cache_and_legacy_v1_compat() {
+    let ws = TempWorkspace::new("phase6-cache-and-legacy");
+    ws.write(
+        "src/store.rs",
+        concat!(
+            "use std::fs;\n",
+            "pub fn write_item(data: &str) {\n",
+            "    let _ = fs::write(\"item.txt\", data);\n",
+            "}\n",
+        ),
+    );
+    ws.write(
+        "src/caller.rs",
+        concat!(
+            "use crate::store::write_item;\n",
+            "pub fn run(input: &str) {\n",
+            "    write_item(input);\n",
+            "}\n",
+        ),
+    );
+    ws.write("src/lib.rs", "pub mod caller;\npub mod store;\n");
+
+    let root = ws.path().to_str().unwrap();
+    let _ = parse_cli_json(&["build", "--json", "--root", root]);
+
+    let (stores_first, _) = parse_cli_json(&["stores", "--json", "--root", root]);
+    assert_eq!(
+        stores_first.get("sinkCount").and_then(JsonVal::as_usize),
+        Some(1)
+    );
+    assert_eq!(
+        stores_first.get("wrapperCount").and_then(JsonVal::as_usize),
+        Some(1)
+    );
+
+    // Second incremental build with no file changes must preserve cached summaries & sinks.
+    let (rebuild, _) = parse_cli_json(&["build", "--json", "--root", root]);
+    assert_eq!(rebuild.get("ok").and_then(JsonVal::as_bool), Some(true));
+    let (stores_cached, _) = parse_cli_json(&["stores", "--json", "--root", root]);
+    assert_eq!(
+        stores_cached.get("sinkCount").and_then(JsonVal::as_usize),
+        Some(1)
+    );
+    assert_eq!(
+        stores_cached.get("wrapperCount").and_then(JsonVal::as_usize),
+        Some(1)
+    );
+
+    // Modifying one file + `--refresh` updates its sinks while preserving unchanged files.
+    ws.write(
+        "src/caller.rs",
+        concat!(
+            "use std::process::Command;\n",
+            "use crate::store::write_item;\n",
+            "pub fn run(input: &str) {\n",
+            "    let _ = Command::new(\"echo\").arg(input);\n",
+            "    write_item(input);\n",
+            "}\n",
+        ),
+    );
+    let (stores_refreshed, _) = parse_cli_json(&["stores", "--refresh", "--json", "--root", root]);
+    let refreshed_sinks = stores_refreshed
+        .get("sinks")
+        .and_then(JsonVal::as_arr)
+        .unwrap();
+    assert!(refreshed_sinks
+        .iter()
+        .any(|s| s.get("kind").and_then(JsonVal::as_str) == Some("disk-write")));
+    assert!(refreshed_sinks
+        .iter()
+        .any(|s| s.get("kind").and_then(JsonVal::as_str) == Some("process-exec")));
+
+    // Backward-compatible load of older v1 `.crew/graph.json` without `functions`/`sinks` fields.
+    let legacy_ws = TempWorkspace::new("phase6-legacy-v1");
+    legacy_ws.write("src/app.rs", "pub fn hello() {}\n");
+    let legacy_json_str = concat!(
+        "{",
+        "\"schema\":\"crew.code-graph.v1\",",
+        "\"version\":\"0.1.0\",",
+        "\"owner\":\"crew-graph\",",
+        "\"builtAt\":1,",
+        "\"nodes\":[{\"file\":\"src/app.rs\",\"language\":\"rust\",\"sizeBytes\":18,\"isTest\":false,\"inDegree\":0,\"outDegree\":0}],",
+        "\"edges\":[],",
+        "\"fileCache\":{\"src/app.rs\":{\"mtimeSecs\":1,\"sizeBytes\":18,\"language\":\"rust\",\"imports\":[],\"exports\":[\"hello\"],\"definitions\":[],\"references\":[]}},",
+        "\"symbols\":{},",
+        "\"stats\":{\"nodeCount\":1,\"edgeCount\":0,\"cycleCount\":0,\"symbolCount\":0}",
+        "}\n",
+    );
+    let legacy_parsed = parse_json(legacy_json_str).expect("parse legacy v1 json");
+    let legacy_graph = CodeGraph::from_json_val(&legacy_parsed).expect("deserialize legacy v1 graph");
+    assert!(legacy_graph.file_cache["src/app.rs"].functions.is_empty());
+    assert!(legacy_graph.file_cache["src/app.rs"].sinks.is_empty());
+    legacy_ws.write(GRAPH_REL_PATH, legacy_json_str);
+    let legacy_root = legacy_ws.path().to_str().unwrap();
+
+    let (legacy_stores, _) = parse_cli_json(&["stores", "--json", "--root", legacy_root]);
+    assert_eq!(legacy_stores.get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(
+        legacy_stores.get("sinkCount").and_then(JsonVal::as_usize),
+        Some(0)
+    );
+    assert_eq!(
+        legacy_stores.get("wrapperCount").and_then(JsonVal::as_usize),
+        Some(0)
+    );
+
+    let (legacy_df, _) = parse_cli_json(&["dataflow", "hello", "--json", "--root", legacy_root]);
+    assert_eq!(legacy_df.get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(legacy_df.get("found").and_then(JsonVal::as_bool), Some(false));
+}
