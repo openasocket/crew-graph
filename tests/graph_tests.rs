@@ -8,15 +8,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crew_graph::graph::{
-    build_and_persist, resolve_path_within_root, BuildOptions, GraphError, GRAPH_DIR_NAME,
-    GRAPH_FILE_NAME, GRAPH_REL_PATH,
+    build_and_persist, check_staleness, resolve_path_within_root, BuildOptions, CodeGraph,
+    GraphError, GRAPH_DIR_NAME, GRAPH_FILE_NAME, GRAPH_REL_PATH,
 };
 use crew_graph::json::{parse_json, JsonVal};
 use crew_graph::lang::scan_source;
 use crew_graph::query::{
-    execute_request, parse_cli_args, CliAction, CliError, MAX_OUTPUT_BYTES,
+    execute_request, parse_cli_args, CliAction, CliError, MAX_OUTPUT_BYTES, QUERY_SCHEMA,
 };
-use crew_graph::walk::{Language, WalkError, WalkLimits};
+use crew_graph::walk::{is_test_path, Language, WalkError, WalkLimits};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1307,4 +1307,611 @@ fn solo_persona_to_flashmob_ownership_handoff() {
     let stats_json = parse_json(&String::from_utf8_lossy(&stats_out.stdout)).expect("stats json");
     assert_eq!(stats_json.get("owner").and_then(JsonVal::as_str), Some("crew-flashmob"));
     assert_eq!(stats_json.get("nodeCount").and_then(JsonVal::as_usize), Some(2));
+}
+
+#[test]
+fn freshness_staleness_detection_and_refresh_respecting_owner() {
+    let ws = TempWorkspace::new("freshness-staleness");
+    ws.write("src/a.ts", "import { b } from './b';\nexport const a = b + 1;\n");
+    ws.write("src/b.ts", "export const b = 42;\n");
+    ws.write("src/c.ts", "export const c = 7;\n");
+
+    let root = ws.path().to_str().unwrap();
+
+    // 1. Initial build populates builtAt > 0 and is fresh.
+    let (build_json, _) = parse_cli_json(&["build", "--json", "--root", root]);
+    let built_at = build_json
+        .get("builtAt")
+        .and_then(JsonVal::as_u64)
+        .unwrap_or(0);
+    assert!(built_at > 0, "builtAt must be a positive Unix epoch timestamp");
+    assert_eq!(build_json.get("stale").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(build_json.get("staleFiles").and_then(JsonVal::as_usize), Some(0));
+
+    // 2. Clean query reports stale=false, staleFiles=0.
+    let (clean_stats, _) = parse_cli_json(&["stats", "--json", "--root", root]);
+    assert_eq!(clean_stats.get("stale").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(clean_stats.get("staleFiles").and_then(JsonVal::as_usize), Some(0));
+    assert_eq!(clean_stats.get("builtAt").and_then(JsonVal::as_u64), Some(built_at));
+
+    // 3. Modify src/b.ts (size change), add src/d.ts, delete src/c.ts -> 3 stale files.
+    ws.write("src/b.ts", "export const b = 99999;\nexport const extra = 1;\n");
+    ws.write("src/d.ts", "export const d = 123;\n");
+    fs::remove_file(ws.path().join("src/c.ts")).expect("remove src/c.ts");
+
+    let persisted_val =
+        parse_json(&fs::read_to_string(ws.path().join(GRAPH_REL_PATH)).unwrap()).unwrap();
+    let persisted_graph = CodeGraph::from_json_val(&persisted_val).unwrap();
+    let report = check_staleness(ws.path(), &persisted_graph, WalkLimits::default())
+        .expect("check_staleness");
+    assert!(report.stale);
+    assert_eq!(report.added, 1);
+    assert_eq!(report.modified, 1);
+    assert_eq!(report.removed, 1);
+    assert_eq!(report.stale_files, 3);
+
+    let (stale_stats, _) = parse_cli_json(&["stats", "--json", "--root", root]);
+    assert_eq!(stale_stats.get("stale").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(stale_stats.get("staleFiles").and_then(JsonVal::as_usize), Some(3));
+
+    // 4. --refresh incrementally updates and persists .crew/graph.json.
+    let (refreshed_stats, _) =
+        parse_cli_json(&["stats", "--json", "--refresh", "--root", root]);
+    assert_eq!(refreshed_stats.get("stale").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(refreshed_stats.get("staleFiles").and_then(JsonVal::as_usize), Some(0));
+    assert_eq!(refreshed_stats.get("nodeCount").and_then(JsonVal::as_usize), Some(3));
+
+    // Subsequent non-refresh query is now fresh.
+    let (post_refresh_stats, _) = parse_cli_json(&["stats", "--json", "--root", root]);
+    assert_eq!(post_refresh_stats.get("stale").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(post_refresh_stats.get("staleFiles").and_then(JsonVal::as_usize), Some(0));
+
+    // 5. --refresh with --respect-owner when crew-flashmob owns the graph refreshes in memory
+    //    without overwriting persisted .crew/graph.json.
+    let cfg_dir = TempWorkspace::new("refresh-owner-cfg");
+    fs::write(
+        cfg_dir.path().join("graph-owner.json"),
+        "{\"schemaVersion\":1,\"owner\":\"crew-flashmob\"}\n",
+    )
+    .unwrap();
+    let fm_build = Command::new(bin_path())
+        .env("CREW_CONFIG_DIR", cfg_dir.path())
+        .args(["build", "--json", "--owner", "crew-flashmob", "--root", root])
+        .output()
+        .expect("flashmob build");
+    assert!(fm_build.status.success());
+
+    // Add a new file so disk graph is stale.
+    ws.write("src/e.ts", "export const e = 5;\n");
+
+    let solo_refresh = Command::new(bin_path())
+        .env("CREW_CONFIG_DIR", cfg_dir.path())
+        .args([
+            "stats",
+            "--json",
+            "--refresh",
+            "--owner",
+            "neckbeard",
+            "--respect-owner",
+            "--root",
+            root,
+        ])
+        .output()
+        .expect("solo refresh with respect-owner");
+    assert!(solo_refresh.status.success());
+    let solo_json = parse_json(&String::from_utf8_lossy(&solo_refresh.stdout)).unwrap();
+    assert_eq!(solo_json.get("stale").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(solo_json.get("staleFiles").and_then(JsonVal::as_usize), Some(0));
+    assert_eq!(
+        solo_json.get("nodeCount").and_then(JsonVal::as_usize),
+        Some(4),
+        "in-memory refresh should see the newly added src/e.ts"
+    );
+
+    // Persisted .crew/graph.json remains owned by crew-flashmob and still has 3 nodes.
+    let disk_graph =
+        parse_json(&fs::read_to_string(ws.path().join(GRAPH_REL_PATH)).unwrap()).unwrap();
+    assert_eq!(
+        disk_graph.get("owner").and_then(JsonVal::as_str),
+        Some("crew-flashmob")
+    );
+    assert_eq!(
+        disk_graph
+            .get("nodes")
+            .and_then(JsonVal::as_arr)
+            .map(<[JsonVal]>::len),
+        Some(3),
+        "persisted graph must not be overwritten when --respect-owner yields to crew-flashmob"
+    );
+}
+
+#[test]
+fn test_file_classification_and_test_filters() {
+    // Multi-language is_test_path unit matrix
+    let expected_tests = [
+        "tests/integration.rs",
+        "src/parser_test.rs",
+        "src/__tests__/app.tsx",
+        "src/app.test.ts",
+        "src/app.spec.js",
+        "pkg/auth_test.go",
+        "tests/test_api.py",
+        "pkg/test_helpers.py",
+        "src/test/java/com/acme/AppTest.java",
+        "src/main/java/com/acme/AppTest.java",
+        "spec/user_spec.rb",
+        "lib/order_spec.rb",
+        "Services/BillingTests.cs",
+        "src/EngineSpec.scala",
+    ];
+    for p in expected_tests {
+        assert!(is_test_path(p), "expected is_test_path({p:?}) == true");
+    }
+
+    let expected_prod = [
+        "src/lib.rs",
+        "src/app.ts",
+        "pkg/auth.go",
+        "pkg/utils.py",
+        "src/main/java/com/acme/App.java",
+        "lib/user.rb",
+        "Services/BillingService.cs",
+        "src/Engine.scala",
+        "src/contest.rs",
+        "src/attestation.ts",
+    ];
+    for p in expected_prod {
+        assert!(!is_test_path(p), "expected is_test_path({p:?}) == false");
+    }
+
+    // Integration test for --tests-only, --exclude-tests, and mutual-exclusion usage error
+    let ws = TempWorkspace::new("test-filters");
+    ws.write("src/core.ts", "export const coreVal = 1;\n");
+    ws.write(
+        "src/service.ts",
+        "import { coreVal } from './core';\nexport const svc = coreVal + 1;\n",
+    );
+    ws.write(
+        "tests/core.test.ts",
+        "import { coreVal } from '../src/core';\nexport const t1 = coreVal;\n",
+    );
+    ws.write(
+        "src/service.spec.ts",
+        "import { coreVal } from './core';\nexport const t2 = coreVal;\n",
+    );
+
+    let root = ws.path().to_str().unwrap();
+    let _ = parse_cli_json(&["build", "--json", "--root", root]);
+
+    let (all_rdeps, _) = parse_cli_json(&["rdeps", "src/core.ts", "--json", "--root", root]);
+    assert_eq!(all_rdeps.get("count").and_then(JsonVal::as_usize), Some(3));
+    let dep_items = all_rdeps
+        .get("dependents")
+        .and_then(JsonVal::as_arr)
+        .unwrap();
+    for item in dep_items {
+        let f = item.get("file").and_then(JsonVal::as_str).unwrap();
+        let is_t = item.get("isTest").and_then(JsonVal::as_bool).unwrap();
+        assert_eq!(is_t, is_test_path(f));
+    }
+
+    let (only_tests, _) = parse_cli_json(&[
+        "rdeps",
+        "src/core.ts",
+        "--tests-only",
+        "--json",
+        "--root",
+        root,
+    ]);
+    let test_files: Vec<&str> = only_tests
+        .get("dependents")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert_eq!(test_files, vec!["src/service.spec.ts", "tests/core.test.ts"]);
+
+    let (no_tests, _) = parse_cli_json(&[
+        "rdeps",
+        "src/core.ts",
+        "--exclude-tests",
+        "--json",
+        "--root",
+        root,
+    ]);
+    let prod_files: Vec<&str> = no_tests
+        .get("dependents")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert_eq!(prod_files, vec!["src/service.ts"]);
+
+    // Mutual exclusion rejected as CliError::Usage (exit code 2)
+    assert!(matches!(
+        parse_cli_args(["stats", "--tests-only", "--exclude-tests"]),
+        Err(CliError::Usage(_))
+    ));
+    let conflict_out = run_cli(&[
+        "stats",
+        "--tests-only",
+        "--exclude-tests",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(conflict_out.status.code(), Some(2));
+    let conflict_json =
+        parse_json(String::from_utf8_lossy(&conflict_out.stdout).trim()).unwrap();
+    assert_eq!(conflict_json.get("ok").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        conflict_json
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonVal::as_str),
+        Some("usage")
+    );
+}
+
+#[test]
+fn query_filters_direction_lang_prefix_and_offset_pagination() {
+    let ws = TempWorkspace::new("query-filters");
+    ws.write("src/core/leaf1.ts", "export const l1 = 1;\n");
+    ws.write("src/core/leaf2.ts", "export const l2 = 2;\n");
+    ws.write("src/core/leaf3.ts", "export const l3 = 3;\n");
+    ws.write(
+        "src/core/mid.ts",
+        "import { l1 } from './leaf1';\nimport { l2 } from './leaf2';\nimport { l3 } from './leaf3';\nexport const mid = l1 + l2 + l3;\n",
+    );
+    ws.write(
+        "src/web/a.ts",
+        "import { mid } from '../core/mid';\nexport const a = mid;\n",
+    );
+    ws.write(
+        "src/web/b.ts",
+        "import { mid } from '../core/mid';\nexport const b = mid;\n",
+    );
+    ws.write(
+        "src/core/caller.ts",
+        "import { mid } from './mid';\nexport const c = mid;\n",
+    );
+    ws.write("crates/engine/lib.rs", "mod helper;\npub fn boot() { helper::run(); }\n");
+    ws.write("crates/engine/helper.rs", "pub fn run() {}\n");
+
+    let root = ws.path().to_str().unwrap();
+    let _ = parse_cli_json(&["build", "--json", "--root", root]);
+
+    // 1. blast-radius --direction upstream vs downstream
+    let (up_only, _) = parse_cli_json(&[
+        "blast-radius",
+        "src/core/mid.ts",
+        "--direction",
+        "upstream",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(
+        up_only.get("direction").and_then(JsonVal::as_str),
+        Some("upstream")
+    );
+    assert_eq!(up_only.get("upstreamCount").and_then(JsonVal::as_usize), Some(3));
+    assert_eq!(up_only.get("downstreamCount").and_then(JsonVal::as_usize), Some(0));
+
+    let (down_only, _) = parse_cli_json(&[
+        "blast-radius",
+        "src/core/mid.ts",
+        "--direction",
+        "downstream",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(
+        down_only.get("direction").and_then(JsonVal::as_str),
+        Some("downstream")
+    );
+    assert_eq!(down_only.get("upstreamCount").and_then(JsonVal::as_usize), Some(0));
+    assert_eq!(down_only.get("downstreamCount").and_then(JsonVal::as_usize), Some(3));
+
+    // 2. --lang filtering on stats hotspots
+    let (rust_stats, _) =
+        parse_cli_json(&["stats", "--lang", "rust", "--json", "--root", root]);
+    let rust_hotspots: Vec<&str> = rust_stats
+        .get("hotspots")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert_eq!(
+        rust_hotspots,
+        vec!["crates/engine/helper.rs", "crates/engine/lib.rs"]
+    );
+
+    // 3. --prefix filtering on rdeps and blast-radius
+    let (web_rdeps, _) = parse_cli_json(&[
+        "rdeps",
+        "src/core/mid.ts",
+        "--prefix",
+        "src/web",
+        "--json",
+        "--root",
+        root,
+    ]);
+    let web_files: Vec<&str> = web_rdeps
+        .get("dependents")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert_eq!(web_files, vec!["src/web/a.ts", "src/web/b.ts"]);
+
+    // 4. --offset + --top pagination across deps, rdeps, blast-radius, stats
+    let (deps_page, _) = parse_cli_json(&[
+        "deps",
+        "src/core/mid.ts",
+        "--offset",
+        "1",
+        "--top",
+        "1",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(deps_page.get("offset").and_then(JsonVal::as_usize), Some(1));
+    let deps_page_files: Vec<&str> = deps_page
+        .get("dependencies")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert_eq!(deps_page_files, vec!["src/core/leaf2.ts"]);
+
+    let (rdeps_page, _) = parse_cli_json(&[
+        "rdeps",
+        "src/core/mid.ts",
+        "--offset",
+        "2",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(rdeps_page.get("offset").and_then(JsonVal::as_usize), Some(2));
+    let rdeps_page_files: Vec<&str> = rdeps_page
+        .get("dependents")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert_eq!(rdeps_page_files, vec!["src/web/b.ts"]);
+
+    let (br_page, _) = parse_cli_json(&[
+        "blast-radius",
+        "src/core/mid.ts",
+        "--direction",
+        "downstream",
+        "--offset",
+        "1",
+        "--top",
+        "1",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(br_page.get("offset").and_then(JsonVal::as_usize), Some(1));
+    let br_down_files: Vec<&str> = br_page
+        .get("downstream")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert_eq!(br_down_files, vec!["src/core/leaf2.ts"]);
+
+    let (stats_page0, _) = parse_cli_json(&[
+        "stats",
+        "--lang",
+        "typescript",
+        "--top",
+        "2",
+        "--json",
+        "--root",
+        root,
+    ]);
+    let (stats_page1, _) = parse_cli_json(&[
+        "stats",
+        "--lang",
+        "typescript",
+        "--offset",
+        "1",
+        "--top",
+        "1",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(stats_page1.get("offset").and_then(JsonVal::as_usize), Some(1));
+    let page0_second = stats_page0
+        .get("hotspots")
+        .and_then(JsonVal::as_arr)
+        .unwrap()[1]
+        .get("file")
+        .and_then(JsonVal::as_str)
+        .unwrap();
+    let page1_first = stats_page1
+        .get("hotspots")
+        .and_then(JsonVal::as_arr)
+        .unwrap()[0]
+        .get("file")
+        .and_then(JsonVal::as_str)
+        .unwrap();
+    assert_eq!(page0_second, page1_first);
+}
+
+#[test]
+fn structured_json_error_envelopes_are_valid_and_bounded() {
+    let ws = TempWorkspace::new("json-errors");
+    ws.write("src/main.rs", "fn main() {}\n");
+    let root = ws.path().to_str().unwrap();
+
+    let assert_json_err = |args: &[&str], expected_exit: i32, expected_code: &str| {
+        let out = run_cli(args);
+        assert_eq!(
+            out.status.code(),
+            Some(expected_exit),
+            "unexpected exit code for {:?}\nstdout: {}\nstderr: {}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.len() <= MAX_OUTPUT_BYTES,
+            "error JSON exceeded 8192 bytes"
+        );
+        let text = String::from_utf8(out.stdout).expect("utf-8 error stdout");
+        let parsed = parse_json(text.trim()).expect("valid error JSON");
+        assert_eq!(parsed.get("ok").and_then(JsonVal::as_bool), Some(false));
+        assert_eq!(
+            parsed.get("schema").and_then(JsonVal::as_str),
+            Some(QUERY_SCHEMA)
+        );
+        let err_obj = parsed.get("error").expect("error object");
+        assert_eq!(
+            err_obj.get("code").and_then(JsonVal::as_str),
+            Some(expected_code)
+        );
+        assert!(
+            !err_obj
+                .get("message")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("")
+                .is_empty()
+        );
+    };
+
+    // 1. Unknown flag
+    assert_json_err(&["stats", "--bogus-flag", "--json", "--root", root], 2, "usage");
+
+    // 2. Invalid --lang value
+    assert_json_err(
+        &["stats", "--lang", "not-a-real-lang", "--json", "--root", root],
+        2,
+        "usage",
+    );
+
+    // 3. Path traversal
+    assert_json_err(
+        &["deps", "../outside.rs", "--json", "--root", root],
+        1,
+        "path_traversal",
+    );
+
+    // 4. Symlink refusal on `.crew` (Unix)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = TempWorkspace::new("json-err-outside");
+        symlink(outside.path(), ws.path().join(GRAPH_DIR_NAME)).unwrap();
+        assert_json_err(
+            &["build", "--json", "--root", root],
+            1,
+            "symlink_refused",
+        );
+        fs::remove_file(ws.path().join(GRAPH_DIR_NAME)).unwrap();
+    }
+
+    // 5. Without --json, errors stay plain text on stderr and stdout stays empty.
+    let plain_err = run_cli(&["stats", "--bogus-flag", "--root", root]);
+    assert_eq!(plain_err.status.code(), Some(2));
+    assert!(plain_err.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&plain_err.stderr).contains("unknown flag"));
+}
+
+#[test]
+fn backward_compatible_deserialization_of_v1_graph_missing_built_at_and_is_test() {
+    let ws = TempWorkspace::new("v1-compat");
+    ws.write("src/app.ts", "export const app = 1;\n");
+    ws.write("tests/app.test.ts", "import { app } from '../src/app';\nexport const t = app;\n");
+
+    // Older v1 graph JSON omitting `builtAt` and omitting `isTest` on every node.
+    let legacy_json = r#"{
+  "schema": "crew.code-graph.v1",
+  "version": "0.1.0",
+  "owner": "crew-graph",
+  "nodes": [
+    {
+      "id": "src/app.ts",
+      "file": "src/app.ts",
+      "language": "typescript",
+      "sizeBytes": 22,
+      "mtimeSecs": 1700000000,
+      "fanIn": 1,
+      "fanOut": 0,
+      "instability": 0.0,
+      "exports": ["app"],
+      "definitions": 1
+    },
+    {
+      "id": "tests/app.test.ts",
+      "file": "tests/app.test.ts",
+      "language": "typescript",
+      "sizeBytes": 56,
+      "mtimeSecs": 1700000000,
+      "fanIn": 0,
+      "fanOut": 1,
+      "instability": 1.0,
+      "exports": ["t"],
+      "definitions": 1
+    }
+  ],
+  "edges": [
+    {
+      "from": "tests/app.test.ts",
+      "to": "src/app.ts",
+      "relation": "imports",
+      "weight": 1
+    }
+  ],
+  "fileCache": {},
+  "symbols": {},
+  "stats": {
+    "nodeCount": 2,
+    "edgeCount": 1,
+    "cycleCount": 0,
+    "symbolCount": 0,
+    "cacheHits": 0,
+    "rescanned": 2,
+    "byLanguage": { "typescript": 2 }
+  }
+}"#;
+
+    let parsed_val = parse_json(legacy_json).expect("parse legacy v1 json");
+    let graph = CodeGraph::from_json_val(&parsed_val).expect("deserialize legacy v1 graph");
+    assert_eq!(graph.built_at, 0);
+    assert!(!graph.node("src/app.ts").unwrap().is_test);
+    assert!(graph.node("tests/app.test.ts").unwrap().is_test);
+
+    // Also verify loading that legacy graph via CLI works cleanly and emits builtAt=0 and isTest.
+    ws.write(GRAPH_REL_PATH, legacy_json);
+    let root = ws.path().to_str().unwrap();
+    let (stats_json, _) = parse_cli_json(&["stats", "--json", "--root", root]);
+    assert_eq!(stats_json.get("builtAt").and_then(JsonVal::as_u64), Some(0));
+    let hotspots = stats_json
+        .get("hotspots")
+        .and_then(JsonVal::as_arr)
+        .unwrap();
+    let mut is_test_by_file = BTreeMap::new();
+    for h in hotspots {
+        let f = h.get("file").and_then(JsonVal::as_str).unwrap().to_string();
+        let t = h.get("isTest").and_then(JsonVal::as_bool).unwrap();
+        is_test_by_file.insert(f, t);
+    }
+    assert_eq!(is_test_by_file.get("src/app.ts"), Some(&false));
+    assert_eq!(is_test_by_file.get("tests/app.test.ts"), Some(&true));
 }
