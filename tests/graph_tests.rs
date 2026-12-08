@@ -16,8 +16,8 @@ use crew_graph::graph::{
 use crew_graph::json::{parse_json, JsonVal};
 use crew_graph::lang::scan_source;
 use crew_graph::query::{
-    execute_request, parse_cli_args, read_paths_from_reader, CliAction, CliError, MAX_OUTPUT_BYTES,
-    QUERY_SCHEMA,
+    execute_request, parse_cli_args, read_paths_from_reader, sanitize_dot_label,
+    sanitize_mermaid_label, CliAction, CliError, MAX_OUTPUT_BYTES, QUERY_SCHEMA,
 };
 use crew_graph::walk::{is_test_path, Language, WalkError, WalkLimits};
 
@@ -3287,4 +3287,650 @@ fn orphans_and_dead_exports_audit_entrypoints_tests_and_reexports() {
     );
     assert_eq!(g_direct.module_rollup(0).level, 1);
     assert_eq!(g_direct.module_rollup(42).level, 8);
+}
+
+#[test]
+fn overlap_disjoint_and_colliding_slices_via_cli() {
+    let ws = TempWorkspace::new("phase4-overlap");
+
+    // Two completely isolated islands for disjoint check
+    ws.write("src/island_a/a.ts", "export function islandA() { return 1; }\n");
+    ws.write("src/island_b/b.ts", "export function islandB() { return 2; }\n");
+
+    // Connected components sharing a core module and a boundary edge
+    ws.write("src/core/config.ts", "export const API_URL = 'https://example.test';\n");
+    ws.write(
+        "src/billing/calc.ts",
+        "import { API_URL } from '../core/config';\nexport function calcTotal() { return API_URL.length; }\n",
+    );
+    ws.write(
+        "src/auth/token.ts",
+        "import { API_URL } from '../core/config';\nexport function issueToken() { return API_URL; }\n",
+    );
+    ws.write(
+        "src/ui/checkout.ts",
+        "import { calcTotal } from '../billing/calc';\nexport function renderCheckout() { return calcTotal(); }\n",
+    );
+
+    let root = ws.path().to_str().unwrap();
+    let _ = parse_cli_json(&["build", "--json", "--root", root]);
+
+    // 1. Disjoint file sets -> conflicts=false, no shared files/blast/boundary edges
+    let (disjoint, _) = parse_cli_json(&[
+        "overlap",
+        "src/island_a/a.ts",
+        "--vs",
+        "src/island_b/b.ts",
+        "--depth",
+        "3",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(disjoint.get("conflicts").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(disjoint.get("sharedFileCount").and_then(JsonVal::as_usize), Some(0));
+    assert_eq!(disjoint.get("sharedBlastCount").and_then(JsonVal::as_usize), Some(0));
+    assert_eq!(disjoint.get("boundaryEdgeCount").and_then(JsonVal::as_usize), Some(0));
+
+    // 2. Direct shared file collision
+    let (direct, _) = parse_cli_json(&[
+        "overlap",
+        "src/billing/calc.ts",
+        "src/ui/checkout.ts",
+        "--vs",
+        "src/billing/calc.ts",
+        "src/island_b/b.ts",
+        "--depth",
+        "1",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(direct.get("conflicts").and_then(JsonVal::as_bool), Some(true));
+    let shared_files: Vec<&str> = direct
+        .get("sharedFiles")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert_eq!(shared_files, vec!["src/billing/calc.ts"]);
+
+    // 3. Shared downstream blast-radius collision (`src/core/config.ts`)
+    let (blast_overlap, _) = parse_cli_json(&[
+        "overlap",
+        "src/billing/calc.ts",
+        "--vs",
+        "src/auth/token.ts",
+        "--depth",
+        "2",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(blast_overlap.get("conflicts").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(blast_overlap.get("sharedFileCount").and_then(JsonVal::as_usize), Some(0));
+    let shared_down: Vec<&str> = blast_overlap
+        .get("sharedDownstream")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert_eq!(shared_down, vec!["src/core/config.ts"]);
+    let blast_files: Vec<&str> = blast_overlap
+        .get("sharedBlastRadius")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert!(blast_files.contains(&"src/core/config.ts"));
+
+    // 4. Direct boundary edge between slices (`src/ui/checkout.ts -> src/billing/calc.ts`)
+    let (boundary, _) = parse_cli_json(&[
+        "overlap",
+        "src/ui/checkout.ts",
+        "--vs",
+        "src/billing/calc.ts",
+        "--depth",
+        "1",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(boundary.get("conflicts").and_then(JsonVal::as_bool), Some(true));
+    let boundary_pairs: Vec<(&str, &str)> = boundary
+        .get("boundaryEdges")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e.get("from").and_then(JsonVal::as_str).unwrap(),
+                e.get("to").and_then(JsonVal::as_str).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        boundary_pairs,
+        vec![("src/ui/checkout.ts", "src/billing/calc.ts")]
+    );
+
+    // 5. Human summary mode
+    let human = run_cli(&[
+        "overlap",
+        "src/ui/checkout.ts",
+        "--vs",
+        "src/billing/calc.ts",
+        "--depth",
+        "1",
+        "--root",
+        root,
+    ]);
+    assert!(human.status.success());
+    let human_text = String::from_utf8_lossy(&human.stdout);
+    assert!(human_text.contains("overlap: conflicts=true"));
+    assert!(human_text.contains("boundary: src/ui/checkout.ts -> src/billing/calc.ts"));
+}
+
+#[test]
+fn subgraph_internal_and_boundary_contract_edges_via_cli() {
+    let ws = TempWorkspace::new("phase4-subgraph");
+
+    ws.write(
+        "src/app/router.ts",
+        "import { createOrder } from '../orders/service';\nexport function handlePost() { return createOrder(); }\n",
+    );
+    ws.write(
+        "src/orders/service.ts",
+        "import { validateOrder } from './validator';\nimport { queryDb } from '../db/client';\nexport function createOrder() { return validateOrder() && queryDb(); }\n",
+    );
+    ws.write(
+        "src/orders/validator.ts",
+        "export function validateOrder() { return true; }\n",
+    );
+    ws.write(
+        "src/db/client.ts",
+        "export function queryDb() { return true; }\n",
+    );
+
+    let root = ws.path().to_str().unwrap();
+    let _ = parse_cli_json(&["build", "--json", "--root", root]);
+
+    // Depth 0: exact seed slice (`service.ts` + `validator.ts`)
+    let (sub0, _) = parse_cli_json(&[
+        "subgraph",
+        "src/orders/service.ts",
+        "src/orders/validator.ts",
+        "--depth",
+        "0",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(sub0.get("found").and_then(JsonVal::as_bool), Some(true));
+    let nodes0: Vec<&str> = sub0
+        .get("nodes")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|n| n.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert_eq!(nodes0, vec!["src/orders/service.ts", "src/orders/validator.ts"]);
+
+    let internal0 = sub0.get("internalEdges").and_then(JsonVal::as_arr).unwrap();
+    assert_eq!(internal0.len(), 1);
+    assert_eq!(
+        internal0[0].get("from").and_then(JsonVal::as_str),
+        Some("src/orders/service.ts")
+    );
+    assert_eq!(
+        internal0[0].get("to").and_then(JsonVal::as_str),
+        Some("src/orders/validator.ts")
+    );
+    let internal_syms: Vec<&str> = internal0[0]
+        .get("symbols")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert!(internal_syms.contains(&"validateOrder"));
+
+    let inbound0 = sub0.get("boundaryInbound").and_then(JsonVal::as_arr).unwrap();
+    assert_eq!(inbound0.len(), 1);
+    assert_eq!(
+        inbound0[0].get("from").and_then(JsonVal::as_str),
+        Some("src/app/router.ts")
+    );
+    assert_eq!(
+        inbound0[0].get("to").and_then(JsonVal::as_str),
+        Some("src/orders/service.ts")
+    );
+    let inbound_syms: Vec<&str> = inbound0[0]
+        .get("symbols")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert!(inbound_syms.contains(&"createOrder"));
+
+    let outbound0 = sub0.get("boundaryOutbound").and_then(JsonVal::as_arr).unwrap();
+    assert_eq!(outbound0.len(), 1);
+    assert_eq!(
+        outbound0[0].get("from").and_then(JsonVal::as_str),
+        Some("src/orders/service.ts")
+    );
+    assert_eq!(
+        outbound0[0].get("to").and_then(JsonVal::as_str),
+        Some("src/db/client.ts")
+    );
+    let outbound_syms: Vec<&str> = outbound0[0]
+        .get("symbols")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert!(outbound_syms.contains(&"queryDb"));
+
+    // Depth 1 around `service.ts` pulls in all 4 nodes with 0 boundary edges left
+    let (sub1, _) = parse_cli_json(&[
+        "subgraph",
+        "src/orders/service.ts",
+        "--depth",
+        "1",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(sub1.get("nodeCount").and_then(JsonVal::as_usize), Some(4));
+    assert_eq!(sub1.get("internalEdgeCount").and_then(JsonVal::as_usize), Some(3));
+    assert_eq!(sub1.get("boundaryInboundCount").and_then(JsonVal::as_usize), Some(0));
+    assert_eq!(sub1.get("boundaryOutboundCount").and_then(JsonVal::as_usize), Some(0));
+
+    // Human summary
+    let human = run_cli(&[
+        "subgraph",
+        "src/orders/service.ts",
+        "src/orders/validator.ts",
+        "--depth",
+        "0",
+        "--root",
+        root,
+    ]);
+    assert!(human.status.success());
+    assert!(String::from_utf8_lossy(&human.stdout).contains(
+        "subgraph: 2 nodes, 1 internal edges, 1 inbound boundary edges, 1 outbound boundary edges"
+    ));
+}
+
+#[test]
+fn diff_against_baseline_detects_cycles_edges_removed_exports_and_rejects_unsafe_paths() {
+    let ws = TempWorkspace::new("phase4-diff");
+
+    ws.write(
+        "src/a.ts",
+        "import { helperB } from './b';\nexport function alpha() { return helperB(); }\n",
+    );
+    ws.write(
+        "src/b.ts",
+        "export function helperB() { return 1; }\nexport function legacyExport() { return 2; }\n",
+    );
+    ws.write("src/c.ts", "export function gamma() { return 3; }\n");
+
+    let root = ws.path().to_str().unwrap();
+    let _ = parse_cli_json(&["build", "--json", "--root", root]);
+
+    // Save baseline graph snapshot inside workspace
+    let baseline_bytes = fs::read(ws.path().join(GRAPH_REL_PATH)).expect("read baseline graph");
+    fs::create_dir_all(ws.path().join("snapshots")).expect("create snapshots dir");
+    fs::write(ws.path().join("snapshots/baseline.json"), &baseline_bytes).expect("write baseline");
+
+    // Mutate workspace: introduce a cycle (b -> a), add edge (a -> c), remove `legacyExport`
+    ws.write(
+        "src/a.ts",
+        "import { helperB } from './b';\nimport { gamma } from './c';\nexport function alpha() { return helperB() + gamma(); }\n",
+    );
+    ws.write(
+        "src/b.ts",
+        "import { alpha } from './a';\nexport function helperB() { return alpha(); }\n",
+    );
+    let _ = parse_cli_json(&["build", "--force", "--json", "--root", root]);
+
+    let (diff_json, _) = parse_cli_json(&[
+        "diff",
+        "--against",
+        "snapshots/baseline.json",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(diff_json.get("hasChanges").and_then(JsonVal::as_bool), Some(true));
+
+    // Verify added edges (`b -> a` and `a -> c`)
+    let added_edges: Vec<(&str, &str)> = diff_json
+        .get("addedEdges")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e.get("from").and_then(JsonVal::as_str).unwrap(),
+                e.get("to").and_then(JsonVal::as_str).unwrap(),
+            )
+        })
+        .collect();
+    assert!(added_edges.contains(&("src/a.ts", "src/c.ts")));
+    assert!(added_edges.contains(&("src/b.ts", "src/a.ts")));
+
+    // Verify newly introduced cycle (`src/a.ts`, `src/b.ts`)
+    let new_cycles = diff_json.get("newCycles").and_then(JsonVal::as_arr).unwrap();
+    assert_eq!(new_cycles.len(), 1);
+    let cycle_nodes: Vec<&str> = new_cycles[0]
+        .get("nodes")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert_eq!(cycle_nodes, vec!["src/a.ts", "src/b.ts"]);
+
+    // Verify removed export (`legacyExport` from `src/b.ts`)
+    let removed_exports = diff_json
+        .get("removedExports")
+        .and_then(JsonVal::as_arr)
+        .unwrap();
+    assert!(removed_exports.iter().any(|re| {
+        re.get("file").and_then(JsonVal::as_str) == Some("src/b.ts")
+            && re.get("name").and_then(JsonVal::as_str) == Some("legacyExport")
+            && re.get("fileRemoved").and_then(JsonVal::as_bool) == Some(false)
+    }));
+
+    // Human summary mode
+    let human = run_cli(&[
+        "diff",
+        "--against",
+        "snapshots/baseline.json",
+        "--root",
+        root,
+    ]);
+    assert!(human.status.success());
+    let human_text = String::from_utf8_lossy(&human.stdout);
+    assert!(human_text.contains("diff (against snapshots/baseline.json):"));
+    assert!(human_text.contains("+1/-0 cycles"));
+
+    // Reject `..`-escaped `--against` path (fail-closed)
+    let trav = run_cli(&[
+        "diff",
+        "--against",
+        "../outside-baseline.json",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert!(!trav.status.success());
+    let trav_json = parse_json(String::from_utf8_lossy(&trav.stdout).trim()).expect("error json");
+    assert_eq!(trav_json.get("ok").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        trav_json
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonVal::as_str),
+        Some("path_traversal")
+    );
+
+    // Reject symlinked `--against` path (fail-closed)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let link_path = ws.path().join("snapshots/symlink-baseline.json");
+        symlink(ws.path().join("snapshots/baseline.json"), &link_path).expect("create symlink");
+        let sym_out = run_cli(&[
+            "diff",
+            "--against",
+            "snapshots/symlink-baseline.json",
+            "--json",
+            "--root",
+            root,
+        ]);
+        assert!(!sym_out.status.success());
+        let sym_json =
+            parse_json(String::from_utf8_lossy(&sym_out.stdout).trim()).expect("symlink error json");
+        assert_eq!(sym_json.get("ok").and_then(JsonVal::as_bool), Some(false));
+        assert_eq!(
+            sym_json
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonVal::as_str),
+            Some("symlink_refused")
+        );
+    }
+}
+
+#[test]
+fn batch_jsonl_executes_heterogeneous_queries_with_per_line_errors_and_8kib_cap() {
+    let ws = TempWorkspace::new("phase4-batch");
+
+    ws.write(
+        "src/index.ts",
+        "import { compute } from './math';\nexport function run() { return compute(4); }\n",
+    );
+    ws.write(
+        "src/math.ts",
+        "export function compute(x: number) { return x * 2; }\n",
+    );
+    ws.write(
+        "src/util.ts",
+        "export function noop() { return 0; }\n",
+    );
+
+    let root = ws.path().to_str().unwrap();
+    let _ = parse_cli_json(&["build", "--json", "--root", root]);
+
+    let batch_input = [
+        r#"{"id":"q1","cmd":"deps","files":["src/index.ts"]}"#,
+        r#"{"id":"q2","cmd":"symbol","name":"compute"}"#,
+        r#"{not valid json"#,
+        r#"{"cmd":"nonexistent-cmd"}"#,
+        r#"{"cmd":"deps","files":["../escape.ts"]}"#,
+        r#"{"id":"q6","cmd":"stats"}"#,
+        r#"{"id":"q7","cmd":"subgraph","files":["src/math.ts"],"depth":1}"#,
+    ]
+    .join("\n");
+
+    let out = run_cli_with_stdin(&["batch", "--json", "--root", root], batch_input.as_bytes());
+    assert!(
+        out.status.success(),
+        "batch CLI failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).expect("valid UTF-8");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 7, "expected one JSONL line per batch request");
+
+    for (idx, line) in lines.iter().enumerate() {
+        assert!(
+            line.len() + 1 <= MAX_OUTPUT_BYTES,
+            "batch line {idx} exceeded {MAX_OUTPUT_BYTES} bytes ({} bytes)",
+            line.len() + 1
+        );
+    }
+
+    let r0 = parse_json(lines[0]).expect("line 0 json");
+    assert_eq!(r0.get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(r0.get("id").and_then(JsonVal::as_str), Some("q1"));
+    assert_eq!(r0.get("command").and_then(JsonVal::as_str), Some("deps"));
+
+    let r1 = parse_json(lines[1]).expect("line 1 json");
+    assert_eq!(r1.get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(r1.get("id").and_then(JsonVal::as_str), Some("q2"));
+    assert_eq!(r1.get("definitionCount").and_then(JsonVal::as_usize), Some(1));
+
+    // Malformed JSON -> graceful per-line error object
+    let r2 = parse_json(lines[2]).expect("line 2 error json");
+    assert_eq!(r2.get("ok").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        r2.get("error").and_then(|e| e.get("code")).and_then(JsonVal::as_str),
+        Some("usage")
+    );
+
+    // Unknown command -> graceful per-line error object
+    let r3 = parse_json(lines[3]).expect("line 3 error json");
+    assert_eq!(r3.get("ok").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        r3.get("error").and_then(|e| e.get("code")).and_then(JsonVal::as_str),
+        Some("usage")
+    );
+
+    // Path traversal inside batch line -> graceful per-line path_traversal error
+    let r4 = parse_json(lines[4]).expect("line 4 error json");
+    assert_eq!(r4.get("ok").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        r4.get("error").and_then(|e| e.get("code")).and_then(JsonVal::as_str),
+        Some("path_traversal")
+    );
+
+    let r5 = parse_json(lines[5]).expect("line 5 json");
+    assert_eq!(r5.get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(r5.get("id").and_then(JsonVal::as_str), Some("q6"));
+    assert_eq!(r5.get("nodeCount").and_then(JsonVal::as_usize), Some(3));
+
+    let r6 = parse_json(lines[6]).expect("line 6 json");
+    assert_eq!(r6.get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(r6.get("id").and_then(JsonVal::as_str), Some("q7"));
+    assert_eq!(r6.get("nodeCount").and_then(JsonVal::as_usize), Some(2));
+
+    // Human summary mode
+    let human = run_cli_with_stdin(&["batch", "--root", root], batch_input.as_bytes());
+    assert!(human.status.success());
+    assert!(String::from_utf8_lossy(&human.stdout)
+        .contains("batch: 7 queries executed (4 ok, 3 errors)"));
+}
+
+#[test]
+fn export_mermaid_and_dot_modules_neighborhood_sanitization_and_atomic_out() {
+    let ws = TempWorkspace::new("phase4-export");
+
+    ws.write(
+        "src/app/main.ts",
+        "import { startEngine } from '../core/engine';\nimport { weirdFn } from '../weird/a[b](c);d';\nexport function main() { return startEngine() + weirdFn(); }\n",
+    );
+    ws.write(
+        "src/core/engine.ts",
+        "import { formatOut } from '../util/fmt';\nexport function startEngine() { return formatOut('ok'); }\n",
+    );
+    ws.write(
+        "src/util/fmt.ts",
+        "export function formatOut(s: string) { return s; }\n",
+    );
+    ws.write(
+        "src/weird/a[b](c);d.ts",
+        "export function weirdFn() { return 'x'; }\n",
+    );
+
+    let root = ws.path().to_str().unwrap();
+    let _ = parse_cli_json(&["build", "--json", "--root", root]);
+
+    // 1. Full module view (Mermaid)
+    let mmd_mod = run_cli(&["export", "--format", "mermaid", "--level", "2", "--root", root]);
+    assert!(mmd_mod.status.success());
+    let mmd_mod_str = String::from_utf8(mmd_mod.stdout).expect("utf8 mermaid");
+    assert!(mmd_mod_str.starts_with("flowchart LR\n"));
+    assert!(mmd_mod_str.contains("\"src/app\""));
+    assert!(mmd_mod_str.contains("\"src/core\""));
+    assert!(mmd_mod_str.contains("\"src/util\""));
+    assert!(mmd_mod_str.contains(" --> "));
+
+    // 2. Full module view (Graphviz DOT)
+    let dot_mod = run_cli(&["export", "--format", "dot", "--level", "2", "--root", root]);
+    assert!(dot_mod.status.success());
+    let dot_mod_str = String::from_utf8(dot_mod.stdout).expect("utf8 dot");
+    assert!(dot_mod_str.starts_with("digraph crew_graph {\n"));
+    assert!(dot_mod_str.contains("rankdir=LR;"));
+    assert!(dot_mod_str.contains("label=\"src/app\""));
+    assert!(dot_mod_str.contains(" -> "));
+    assert!(dot_mod_str.trim_end().ends_with('}'));
+
+    // 3. Single-file neighborhood view (Mermaid + label sanitization)
+    let mmd_nb = run_cli(&[
+        "export",
+        "--format",
+        "mermaid",
+        "src/app/main.ts",
+        "--depth",
+        "1",
+        "--root",
+        root,
+    ]);
+    assert!(mmd_nb.status.success());
+    let mmd_nb_str = String::from_utf8(mmd_nb.stdout).expect("utf8 nb mermaid");
+    assert!(mmd_nb_str.starts_with("flowchart LR\n"));
+    assert!(mmd_nb_str.contains("\"src/app/main.ts\""));
+    assert!(mmd_nb_str.contains("\"src/core/engine.ts\""));
+    // Special chars `[`, `]`, `(`, `)`, `;` in filename must be entity-escaped in Mermaid labels
+    assert!(mmd_nb_str.contains("src/weird/a&#91;b&#93;&#40;c&#41;&#59;d.ts"));
+    assert!(!mmd_nb_str.contains("a[b](c);d.ts"));
+
+    // 4. Single-file neighborhood view (DOT) + atomic `--out` write
+    let (dot_nb_json, _) = parse_cli_json(&[
+        "export",
+        "--format",
+        "dot",
+        "src/core/engine.ts",
+        "--depth",
+        "1",
+        "--out",
+        "diagrams/engine.dot",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(dot_nb_json.get("format").and_then(JsonVal::as_str), Some("dot"));
+    assert_eq!(dot_nb_json.get("scope").and_then(JsonVal::as_str), Some("neighborhood"));
+    assert_eq!(
+        dot_nb_json.get("outPath").and_then(JsonVal::as_str),
+        Some("diagrams/engine.dot")
+    );
+    let written_dot =
+        fs::read_to_string(ws.path().join("diagrams/engine.dot")).expect("read exported dot");
+    assert!(written_dot.starts_with("digraph crew_graph {\n"));
+    assert!(written_dot.contains("label=\"src/app/main.ts\""));
+    assert!(written_dot.contains("label=\"src/core/engine.ts\""));
+    assert!(written_dot.contains("label=\"src/util/fmt.ts\""));
+
+    // Atomic `--out` in raw (non-JSON) Mermaid mode
+    let raw_out = run_cli(&[
+        "export",
+        "--format",
+        "mermaid",
+        "--out",
+        "diagrams/modules.mmd",
+        "--root",
+        root,
+    ]);
+    assert!(raw_out.status.success());
+    let written_mmd =
+        fs::read_to_string(ws.path().join("diagrams/modules.mmd")).expect("read exported mmd");
+    assert!(written_mmd.starts_with("flowchart LR\n"));
+
+    // 5. Direct unit assertions on hostile Mermaid/DOT label sanitization
+    let hostile = "foo\"]; click n0 \"javascript:alert(1)\"\n<script>&|`;\\";
+    let safe_mmd = sanitize_mermaid_label(hostile);
+    assert!(!safe_mmd.contains('"'));
+    assert!(!safe_mmd.contains('\n'));
+    assert!(!safe_mmd.contains('['));
+    assert!(!safe_mmd.contains(']'));
+    assert!(!safe_mmd.contains('<'));
+    assert!(!safe_mmd.contains('>'));
+    assert!(!safe_mmd.contains('|'));
+    assert!(!safe_mmd.contains('`'));
+    assert!(!safe_mmd.contains('\\'));
+    assert!(safe_mmd.contains("&quot;&#93;&#59; click"));
+    assert!(safe_mmd.contains("&lt;script&gt;"));
+
+    let safe_dot = sanitize_dot_label("a\"b\\c\nd");
+    assert_eq!(safe_dot, "a\\\"b\\\\c d");
 }

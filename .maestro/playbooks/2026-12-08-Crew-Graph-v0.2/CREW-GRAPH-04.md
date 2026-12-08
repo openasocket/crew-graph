@@ -21,7 +21,7 @@
   - Update `format_human_summary` and `help_text()` for all five subcommands.
   - Ensure `cargo check --locked` succeeds with zero warnings.
 
-- [ ] Add unit and integration tests for Phase 4 in `tests/graph_tests.rs`:
+- [x] Add unit and integration tests for Phase 4 in `tests/graph_tests.rs`:
   - Test `overlap` on both disjoint and colliding file sets (verifying shared blast-radius files and boundary edges).
   - Test `subgraph` verifying `internalEdges`, `boundaryInbound`, and `boundaryOutbound`.
   - Test `diff --against <baseline.json>` detecting a newly introduced cycle, an added edge, a removed export, and rejecting symlinked or `..`-escaped `--against` paths.
