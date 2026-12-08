@@ -2,10 +2,27 @@
 
 use std::process;
 
-use crew_graph::query::{execute_request, help_text, parse_cli_args, CliAction, CliError};
+use crew_graph::query::{
+    args_request_json, execute_request, format_error_json, help_text, parse_cli_args, CliAction,
+    CliError,
+};
+
+fn emit_error_and_exit(err: &CliError, json_mode: bool) -> ! {
+    let exit_code = match err {
+        CliError::Usage(_) => 2,
+        CliError::Graph(_) => 1,
+    };
+    if json_mode {
+        println!("{}", format_error_json(err));
+    } else {
+        eprintln!("crew-graph: {err}");
+    }
+    process::exit(exit_code);
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let json_mode = args_request_json(&args);
     match parse_cli_args(&args) {
         Ok(CliAction::Help) => {
             print!("{}", help_text());
@@ -18,17 +35,11 @@ fn main() {
                 println!("{output}");
             }
             Err(err) => {
-                eprintln!("crew-graph: {err}");
-                process::exit(1);
+                emit_error_and_exit(&err, req.json || json_mode);
             }
         },
-        Err(CliError::Usage(msg)) => {
-            eprintln!("crew-graph: {msg}");
-            process::exit(2);
-        }
-        Err(CliError::Graph(err)) => {
-            eprintln!("crew-graph: {err}");
-            process::exit(1);
+        Err(err) => {
+            emit_error_and_exit(&err, json_mode);
         }
     }
 }

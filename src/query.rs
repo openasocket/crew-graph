@@ -5,12 +5,14 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::graph::{
-    active_flashmob_owner, build_and_persist, load_or_build_with_options,
+    active_flashmob_owner, build_and_persist, load_or_refresh_with_options,
     resolve_path_within_root, validate_owner_id, write_atomic_within_root, BuildOptions,
-    CodeGraph, GraphError, FLASHMOB_OWNER, GRAPH_REL_PATH,
+    CodeGraph, GraphError, StalenessReport, FLASHMOB_OWNER, GRAPH_REL_PATH,
 };
 use crate::json::JsonVal;
-use crate::walk::{validate_root_dir, WalkLimits};
+use crate::walk::{
+    is_test_path, normalize_rel_path, validate_root_dir, Language, WalkError, WalkLimits,
+};
 
 /// Hard default UTF-8 stdout budget for every CLI response (`8 KiB`).
 pub const MAX_OUTPUT_BYTES: usize = 8192;
@@ -58,6 +60,96 @@ pub enum CliAction {
     Run(CliRequest),
 }
 
+/// Direction filter for `blast-radius` traversal output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BlastDirection {
+    Upstream,
+    Downstream,
+    #[default]
+    Both,
+}
+
+impl BlastDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BlastDirection::Upstream => "upstream",
+            BlastDirection::Downstream => "downstream",
+            BlastDirection::Both => "both",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "upstream" => Some(BlastDirection::Upstream),
+            "downstream" => Some(BlastDirection::Downstream),
+            "both" => Some(BlastDirection::Both),
+            _ => None,
+        }
+    }
+}
+
+/// Optional query result filters and pagination applied prior to compaction.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueryFilters {
+    pub direction: BlastDirection,
+    pub lang: Option<Language>,
+    pub prefix: Option<String>,
+    pub offset: usize,
+    pub tests_only: bool,
+    pub exclude_tests: bool,
+}
+
+impl QueryFilters {
+    fn from_request(req: &CliRequest) -> Self {
+        Self {
+            direction: req.direction,
+            lang: req.lang,
+            prefix: req.prefix.clone(),
+            offset: req.offset,
+            tests_only: req.tests_only,
+            exclude_tests: req.exclude_tests,
+        }
+    }
+
+    fn has_item_filter(&self) -> bool {
+        self.lang.is_some() || self.prefix.is_some() || self.tests_only || self.exclude_tests
+    }
+
+    fn matches_file(&self, file: &str, lang_opt: Option<&str>, is_test: bool) -> bool {
+        if let Some(want_lang) = self.lang {
+            if lang_opt != Some(want_lang.as_str()) {
+                return false;
+            }
+        }
+        if let Some(ref pref) = self.prefix {
+            let matches_prefix = file == pref.as_str()
+                || (file.len() > pref.len()
+                    && file.starts_with(pref.as_str())
+                    && file.as_bytes()[pref.len()] == b'/');
+            if !matches_prefix {
+                return false;
+            }
+        }
+        if self.tests_only && !is_test {
+            return false;
+        }
+        if self.exclude_tests && is_test {
+            return false;
+        }
+        true
+    }
+
+    fn matches_graph_file(&self, graph: &CodeGraph, file: &str) -> bool {
+        match graph.node(file) {
+            Some(node) => self.matches_file(file, Some(node.language.as_str()), node.is_test),
+            None => {
+                let lang = Language::from_path(Path::new(file)).map(Language::as_str);
+                self.matches_file(file, lang, is_test_path(file))
+            }
+        }
+    }
+}
+
 /// Validated execution parameters for a graph CLI invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliRequest {
@@ -65,6 +157,13 @@ pub struct CliRequest {
     pub root: PathBuf,
     pub top: Option<usize>,
     pub depth: usize,
+    pub direction: BlastDirection,
+    pub lang: Option<Language>,
+    pub prefix: Option<String>,
+    pub offset: usize,
+    pub tests_only: bool,
+    pub exclude_tests: bool,
+    pub refresh: bool,
     pub out: Option<String>,
     pub owner: Option<String>,
     pub respect_owner: bool,
@@ -146,15 +245,107 @@ pub fn help_text() -> &'static str {
         "OPTIONS:\n",
         "  --root <dir>                 Project root directory (default: .)\n",
         "  --depth <n>                  Max hop depth for blast-radius (default: 3)\n",
+        "  --direction <dir>            blast-radius direction: upstream, downstream, or both\n",
+        "  --lang <id>                  Filter results to a single language id (e.g. rust, typescript)\n",
+        "  --prefix <rel-dir>           Filter results to files under a relative directory prefix\n",
+        "  --offset <n>                 Skip the first <n> items before applying --top\n",
+        "  --tests-only                 Include only test files in query results\n",
+        "  --exclude-tests              Exclude test files from query results\n",
+        "  --refresh                    Incrementally refresh graph before running query\n",
         "  --top <n>                    Cap array lengths to <n> items\n",
         "  --out <path>                 Write full untruncated JSON report inside --root\n",
         "  --owner <id>                 Record graph owner slug (e.g. crew-flashmob, neckbeard)\n",
         "  --respect-owner              Yield writes if crew-flashmob owns the graph\n",
-        "  --json                       Emit compact <= 8192-byte UTF-8 JSON\n",
+        "  --json                       Emit compact <= 8192-byte UTF-8 JSON (including errors)\n",
         "  --force                      Ignore mtime/size cache and rescan all files\n",
         "  -h, --help                   Show this help message\n",
         "  -V, --version                Show version information\n"
     )
+}
+
+/// Detect whether `--json` was requested in raw CLI arguments (before `--`), even if parsing fails.
+pub fn args_request_json<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    for arg in args {
+        let s = arg.as_ref();
+        if s == "--" {
+            break;
+        }
+        if s == "--json" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Map a [`CliError`] to a stable machine-readable error code.
+pub fn error_code_for_cli_error(err: &CliError) -> &'static str {
+    match err {
+        CliError::Usage(_) => "usage",
+        CliError::Graph(GraphError::InvalidSchema(_)) | CliError::Graph(GraphError::Json(_)) => {
+            "schema"
+        }
+        CliError::Graph(GraphError::Walk(walk_err)) => match walk_err {
+            WalkError::SymlinkRefused(_) => "symlink_refused",
+            WalkError::PathTraversal(_) => "path_traversal",
+            WalkError::InvalidPath(_) => "usage",
+            WalkError::NotADirectory(_) | WalkError::NotARegularFile(_) => "not_found",
+            WalkError::Io { source, .. }
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                "not_found"
+            }
+            WalkError::Io { .. } | WalkError::FileTooLarge { .. } => "io",
+        },
+    }
+}
+
+/// Format a [`CliError`] as a bounded single-line `<= 8192`-byte JSON error envelope.
+pub fn format_error_json(err: &CliError) -> String {
+    let code = error_code_for_cli_error(err);
+    let raw_msg = err.to_string();
+    let budget = MAX_OUTPUT_BYTES.saturating_sub(1);
+
+    let build_env = |msg: &str| -> String {
+        let mut err_obj = BTreeMap::new();
+        err_obj.insert("code".to_string(), JsonVal::from(code));
+        err_obj.insert("message".to_string(), JsonVal::from(msg));
+
+        let mut root = BTreeMap::new();
+        root.insert("ok".to_string(), JsonVal::from(false));
+        root.insert("schema".to_string(), JsonVal::from(QUERY_SCHEMA));
+        root.insert("error".to_string(), JsonVal::Obj(err_obj));
+        JsonVal::Obj(root).to_compact_string()
+    };
+
+    let serialized = build_env(&raw_msg);
+    if serialized.len() <= budget {
+        return serialized;
+    }
+
+    // Binary search the longest UTF-8 char prefix of `raw_msg` that fits within `budget`.
+    let chars: Vec<char> = raw_msg.chars().collect();
+    let mut low = 0usize;
+    let mut high = chars.len();
+    let mut best = build_env("...");
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        let mut candidate_msg: String = chars[..mid].iter().collect();
+        candidate_msg.push_str("...");
+        let candidate = build_env(&candidate_msg);
+        if candidate.len() <= budget {
+            best = candidate;
+            low = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            high = mid - 1;
+        }
+    }
+    best
 }
 
 /// Parse command-line arguments (excluding `argv[0]`).
@@ -187,6 +378,13 @@ where
     let mut root = PathBuf::from(".");
     let mut top: Option<usize> = None;
     let mut depth: Option<usize> = None;
+    let mut direction: Option<BlastDirection> = None;
+    let mut lang: Option<Language> = None;
+    let mut prefix: Option<String> = None;
+    let mut offset: usize = 0;
+    let mut tests_only = false;
+    let mut exclude_tests = false;
+    let mut refresh = false;
     let mut out: Option<String> = None;
     let mut owner: Option<String> = None;
     let mut respect_owner = false;
@@ -221,6 +419,77 @@ where
         }
         if arg == "--respect-owner" {
             respect_owner = true;
+            idx += 1;
+            continue;
+        }
+        if arg == "--refresh" {
+            refresh = true;
+            idx += 1;
+            continue;
+        }
+        if arg == "--tests-only" {
+            tests_only = true;
+            idx += 1;
+            continue;
+        }
+        if arg == "--exclude-tests" {
+            exclude_tests = true;
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--direction=") {
+            direction = Some(parse_direction_flag(val)?);
+            idx += 1;
+            continue;
+        }
+        if arg == "--direction" {
+            idx += 1;
+            let val = raw_args.get(idx).ok_or_else(|| {
+                CliError::Usage("--direction requires one of: upstream, downstream, both".into())
+            })?;
+            direction = Some(parse_direction_flag(val)?);
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--lang=") {
+            lang = Some(parse_lang_flag(val)?);
+            idx += 1;
+            continue;
+        }
+        if arg == "--lang" {
+            idx += 1;
+            let val = raw_args
+                .get(idx)
+                .ok_or_else(|| CliError::Usage("--lang requires a language identifier".into()))?;
+            lang = Some(parse_lang_flag(val)?);
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--prefix=") {
+            prefix = Some(parse_prefix_flag(val)?);
+            idx += 1;
+            continue;
+        }
+        if arg == "--prefix" {
+            idx += 1;
+            let val = raw_args
+                .get(idx)
+                .ok_or_else(|| CliError::Usage("--prefix requires a relative directory".into()))?;
+            prefix = Some(parse_prefix_flag(val)?);
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--offset=") {
+            offset = parse_usize_flag("--offset", val)?;
+            idx += 1;
+            continue;
+        }
+        if arg == "--offset" {
+            idx += 1;
+            let val = raw_args
+                .get(idx)
+                .ok_or_else(|| CliError::Usage("--offset requires a non-negative integer".into()))?;
+            offset = parse_usize_flag("--offset", val)?;
             idx += 1;
             continue;
         }
@@ -376,6 +645,16 @@ where
             "--depth is only supported with the 'blast-radius' subcommand".into(),
         ));
     }
+    if direction.is_some() && !matches!(command, Subcommand::BlastRadius { .. }) {
+        return Err(CliError::Usage(
+            "--direction is only supported with the 'blast-radius' subcommand".into(),
+        ));
+    }
+    if tests_only && exclude_tests {
+        return Err(CliError::Usage(
+            "--tests-only and --exclude-tests cannot be used together".into(),
+        ));
+    }
 
     let clamped_depth = depth.unwrap_or(DEFAULT_BLAST_DEPTH).min(MAX_BLAST_DEPTH);
 
@@ -384,12 +663,44 @@ where
         root,
         top,
         depth: clamped_depth,
+        direction: direction.unwrap_or(BlastDirection::Both),
+        lang,
+        prefix,
+        offset,
+        tests_only,
+        exclude_tests,
+        refresh,
         out,
         owner,
         respect_owner,
         json,
         force,
     }))
+}
+
+fn parse_direction_flag(raw: &str) -> Result<BlastDirection, CliError> {
+    BlastDirection::parse(raw).ok_or_else(|| {
+        CliError::Usage(format!(
+            "invalid --direction '{raw}': expected upstream, downstream, or both"
+        ))
+    })
+}
+
+fn parse_lang_flag(raw: &str) -> Result<Language, CliError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    Language::from_id(&trimmed).ok_or_else(|| {
+        CliError::Usage(format!(
+            "invalid --lang '{raw}': unknown language identifier"
+        ))
+    })
+}
+
+fn parse_prefix_flag(raw: &str) -> Result<String, CliError> {
+    let trimmed = raw.trim().trim_end_matches('/').trim_end_matches('\\');
+    if trimmed.is_empty() {
+        return Err(CliError::Usage("--prefix requires a non-empty relative directory".into()));
+    }
+    normalize_rel_path(trimmed).map_err(|err| CliError::Graph(GraphError::Walk(err)))
 }
 
 fn parse_usize_flag(flag: &str, raw: &str) -> Result<usize, CliError> {
@@ -468,8 +779,9 @@ pub fn execute_request(req: &CliRequest) -> Result<String, CliError> {
     }
 
     let query_read_only = flashmob_owner.is_some();
+    let filters = QueryFilters::from_request(req);
 
-    let (graph, payload) = match &req.command {
+    let (graph, staleness_opt, mut payload) = match &req.command {
         Subcommand::Build => {
             let g = build_and_persist(
                 &resolved_root,
@@ -480,75 +792,83 @@ pub fn execute_request(req: &CliRequest) -> Result<String, CliError> {
                 },
             )?;
             let p = build_payload(&g);
-            (g, p)
+            (g, None, p)
         }
         Subcommand::Deps { file } => {
             let target_rel =
                 resolve_path_within_root(&resolved_root, file).map_err(GraphError::from)?;
-            let g = load_or_build_with_options(
+            let (g, stale) = load_or_refresh_with_options(
                 &resolved_root,
+                req.refresh,
                 req.force,
                 req.owner.clone(),
                 query_read_only,
             )?;
-            let p = deps_payload(&g, &target_rel);
-            (g, p)
+            let p = deps_payload_filtered(&g, &target_rel, &filters);
+            (g, stale, p)
         }
         Subcommand::Rdeps { file } => {
             let target_rel =
                 resolve_path_within_root(&resolved_root, file).map_err(GraphError::from)?;
-            let g = load_or_build_with_options(
+            let (g, stale) = load_or_refresh_with_options(
                 &resolved_root,
+                req.refresh,
                 req.force,
                 req.owner.clone(),
                 query_read_only,
             )?;
-            let p = rdeps_payload(&g, &target_rel);
-            (g, p)
+            let p = rdeps_payload_filtered(&g, &target_rel, &filters);
+            (g, stale, p)
         }
         Subcommand::BlastRadius { file } => {
             let target_rel =
                 resolve_path_within_root(&resolved_root, file).map_err(GraphError::from)?;
-            let g = load_or_build_with_options(
+            let (g, stale) = load_or_refresh_with_options(
                 &resolved_root,
+                req.refresh,
                 req.force,
                 req.owner.clone(),
                 query_read_only,
             )?;
-            let p = blast_radius_payload(&g, &target_rel, req.depth);
-            (g, p)
+            let p = blast_radius_payload_filtered(&g, &target_rel, req.depth, &filters);
+            (g, stale, p)
         }
         Subcommand::Cycles => {
-            let g = load_or_build_with_options(
+            let (g, stale) = load_or_refresh_with_options(
                 &resolved_root,
+                req.refresh,
                 req.force,
                 req.owner.clone(),
                 query_read_only,
             )?;
-            let p = cycles_payload(&g);
-            (g, p)
+            let p = cycles_payload_filtered(&g, &filters);
+            (g, stale, p)
         }
         Subcommand::Symbol { name } => {
-            let g = load_or_build_with_options(
+            let (g, stale) = load_or_refresh_with_options(
                 &resolved_root,
+                req.refresh,
                 req.force,
                 req.owner.clone(),
                 query_read_only,
             )?;
-            let p = symbol_payload(&g, name);
-            (g, p)
+            let p = symbol_payload_filtered(&g, name, &filters);
+            (g, stale, p)
         }
         Subcommand::Stats => {
-            let g = load_or_build_with_options(
+            let (g, stale) = load_or_refresh_with_options(
                 &resolved_root,
+                req.refresh,
                 req.force,
                 req.owner.clone(),
                 query_read_only,
             )?;
-            let p = stats_payload(&g);
-            (g, p)
+            let p = stats_payload_filtered(&g, &filters);
+            (g, stale, p)
         }
     };
+
+    attach_freshness_meta(&mut payload, &graph, staleness_opt.as_ref());
 
     let compacted = compact_json_payload(
         &payload,
@@ -568,6 +888,23 @@ pub fn execute_request(req: &CliRequest) -> Result<String, CliError> {
     }
 }
 
+/// Attach `builtAt`, `stale`, and `staleFiles` metadata to a query response envelope.
+pub fn attach_freshness_meta(
+    payload: &mut JsonVal,
+    graph: &CodeGraph,
+    staleness: Option<&StalenessReport>,
+) {
+    if let Some(obj) = payload.as_obj_mut() {
+        obj.insert("builtAt".to_string(), JsonVal::from(graph.built_at));
+        let (stale, stale_files) = match staleness {
+            Some(report) => (report.stale, report.stale_files),
+            None => (false, 0),
+        };
+        obj.insert("stale".to_string(), JsonVal::from(stale));
+        obj.insert("staleFiles".to_string(), JsonVal::from(stale_files));
+    }
+}
+
 pub fn build_payload(graph: &CodeGraph) -> JsonVal {
     let mut m = base_envelope("build");
     m.insert("graphPath".to_string(), JsonVal::from(GRAPH_REL_PATH));
@@ -577,10 +914,20 @@ pub fn build_payload(graph: &CodeGraph) -> JsonVal {
 }
 
 pub fn deps_payload(graph: &CodeGraph, target_rel: &str) -> JsonVal {
+    deps_payload_filtered(graph, target_rel, &QueryFilters::default())
+}
+
+pub fn deps_payload_filtered(
+    graph: &CodeGraph,
+    target_rel: &str,
+    filters: &QueryFilters,
+) -> JsonVal {
     let node_opt = graph.node(target_rel);
     let edges = graph.direct_deps(target_rel);
     let deps_arr: Vec<JsonVal> = edges
         .into_iter()
+        .filter(|edge| filters.matches_graph_file(graph, &edge.to))
+        .skip(filters.offset)
         .map(|edge| {
             let mut em = BTreeMap::new();
             em.insert("file".to_string(), JsonVal::from(edge.to.as_str()));
@@ -616,16 +963,29 @@ pub fn deps_payload(graph: &CodeGraph, target_rel: &str) -> JsonVal {
         m.insert("fanOut".to_string(), JsonVal::from(0usize));
         m.insert("instability".to_string(), JsonVal::from(0.0));
     }
+    if filters.offset > 0 {
+        m.insert("offset".to_string(), JsonVal::from(filters.offset));
+    }
     m.insert("count".to_string(), JsonVal::from(deps_arr.len()));
     m.insert("dependencies".to_string(), JsonVal::Arr(deps_arr));
     JsonVal::Obj(m)
 }
 
 pub fn rdeps_payload(graph: &CodeGraph, target_rel: &str) -> JsonVal {
+    rdeps_payload_filtered(graph, target_rel, &QueryFilters::default())
+}
+
+pub fn rdeps_payload_filtered(
+    graph: &CodeGraph,
+    target_rel: &str,
+    filters: &QueryFilters,
+) -> JsonVal {
     let node_opt = graph.node(target_rel);
     let edges = graph.direct_rdeps(target_rel);
     let rdeps_arr: Vec<JsonVal> = edges
         .into_iter()
+        .filter(|edge| filters.matches_graph_file(graph, &edge.from))
+        .skip(filters.offset)
         .map(|edge| {
             let mut em = BTreeMap::new();
             em.insert("file".to_string(), JsonVal::from(edge.from.as_str()));
@@ -661,25 +1021,66 @@ pub fn rdeps_payload(graph: &CodeGraph, target_rel: &str) -> JsonVal {
         m.insert("fanOut".to_string(), JsonVal::from(0usize));
         m.insert("instability".to_string(), JsonVal::from(0.0));
     }
+    if filters.offset > 0 {
+        m.insert("offset".to_string(), JsonVal::from(filters.offset));
+    }
     m.insert("count".to_string(), JsonVal::from(rdeps_arr.len()));
     m.insert("dependents".to_string(), JsonVal::Arr(rdeps_arr));
     JsonVal::Obj(m)
 }
 
 pub fn blast_radius_payload(graph: &CodeGraph, target_rel: &str, max_depth: usize) -> JsonVal {
+    blast_radius_payload_filtered(graph, target_rel, max_depth, &QueryFilters::default())
+}
+
+pub fn blast_radius_payload_filtered(
+    graph: &CodeGraph,
+    target_rel: &str,
+    max_depth: usize,
+    filters: &QueryFilters,
+) -> JsonVal {
     let br = graph.blast_radius(target_rel, max_depth);
+
+    let include_upstream = matches!(
+        filters.direction,
+        BlastDirection::Upstream | BlastDirection::Both
+    );
+    let include_downstream = matches!(
+        filters.direction,
+        BlastDirection::Downstream | BlastDirection::Both
+    );
+
+    let filtered_upstream: Vec<_> = if include_upstream {
+        br.upstream
+            .iter()
+            .filter(|h| filters.matches_file(&h.file, Some(h.language.as_str()), h.is_test))
+            .skip(filters.offset)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let filtered_downstream: Vec<_> = if include_downstream {
+        br.downstream
+            .iter()
+            .filter(|h| filters.matches_file(&h.file, Some(h.language.as_str()), h.is_test))
+            .skip(filters.offset)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let mut distinct = BTreeSet::new();
-    for h in &br.upstream {
+    for h in &filtered_upstream {
         distinct.insert(h.file.as_str());
     }
-    for h in &br.downstream {
+    for h in &filtered_downstream {
         distinct.insert(h.file.as_str());
     }
     let impacted_count = distinct.len();
 
-    let upstream_arr: Vec<JsonVal> = br
-        .upstream
-        .iter()
+    let upstream_arr: Vec<JsonVal> = filtered_upstream
+        .into_iter()
         .map(|h| {
             let mut hm = BTreeMap::new();
             hm.insert("file".to_string(), JsonVal::from(h.file.as_str()));
@@ -691,9 +1092,8 @@ pub fn blast_radius_payload(graph: &CodeGraph, target_rel: &str, max_depth: usiz
         })
         .collect();
 
-    let downstream_arr: Vec<JsonVal> = br
-        .downstream
-        .iter()
+    let downstream_arr: Vec<JsonVal> = filtered_downstream
+        .into_iter()
         .map(|h| {
             let mut hm = BTreeMap::new();
             hm.insert("file".to_string(), JsonVal::from(h.file.as_str()));
@@ -710,6 +1110,13 @@ pub fn blast_radius_payload(graph: &CodeGraph, target_rel: &str, max_depth: usiz
     m.insert("found".to_string(), JsonVal::from(br.found));
     m.insert("maxDepth".to_string(), JsonVal::from(br.max_depth));
     m.insert(
+        "direction".to_string(),
+        JsonVal::from(filters.direction.as_str()),
+    );
+    if filters.offset > 0 {
+        m.insert("offset".to_string(), JsonVal::from(filters.offset));
+    }
+    m.insert(
         "upstreamCount".to_string(),
         JsonVal::from(upstream_arr.len()),
     );
@@ -724,9 +1131,20 @@ pub fn blast_radius_payload(graph: &CodeGraph, target_rel: &str, max_depth: usiz
 }
 
 pub fn cycles_payload(graph: &CodeGraph) -> JsonVal {
+    cycles_payload_filtered(graph, &QueryFilters::default())
+}
+
+pub fn cycles_payload_filtered(graph: &CodeGraph, filters: &QueryFilters) -> JsonVal {
     let cycles = graph.find_cycles();
     let cycles_arr: Vec<JsonVal> = cycles
         .iter()
+        .filter(|c| {
+            !filters.has_item_filter()
+                || c.nodes
+                    .iter()
+                    .any(|node_file| filters.matches_graph_file(graph, node_file))
+        })
+        .skip(filters.offset)
         .map(|c| {
             let mut cm = BTreeMap::new();
             cm.insert("kind".to_string(), JsonVal::from(c.kind.as_str()));
@@ -748,18 +1166,32 @@ pub fn cycles_payload(graph: &CodeGraph) -> JsonVal {
         "edgeCount".to_string(),
         JsonVal::from(graph.stats.edge_count),
     );
+    if filters.offset > 0 {
+        m.insert("offset".to_string(), JsonVal::from(filters.offset));
+    }
     m.insert("cycleCount".to_string(), JsonVal::from(cycles_arr.len()));
     m.insert("cycles".to_string(), JsonVal::Arr(cycles_arr));
     JsonVal::Obj(m)
 }
 
 pub fn symbol_payload(graph: &CodeGraph, name: &str) -> JsonVal {
+    symbol_payload_filtered(graph, name, &QueryFilters::default())
+}
+
+pub fn symbol_payload_filtered(
+    graph: &CodeGraph,
+    name: &str,
+    filters: &QueryFilters,
+) -> JsonVal {
     let mut defs_arr: Vec<JsonVal> = Vec::new();
     let mut referenced_set: BTreeSet<String> = BTreeSet::new();
     let mut exported_by_set: BTreeSet<String> = BTreeSet::new();
 
     if let Some(entry) = graph.symbols.get(name) {
         for d in &entry.definitions {
+            if !filters.matches_graph_file(graph, &d.file) {
+                continue;
+            }
             let mut dm = BTreeMap::new();
             dm.insert("file".to_string(), JsonVal::from(d.file.as_str()));
             dm.insert("name".to_string(), JsonVal::from(d.name.as_str()));
@@ -772,12 +1204,17 @@ pub fn symbol_payload(graph: &CodeGraph, name: &str) -> JsonVal {
             }
         }
         for r in &entry.referenced_in {
-            referenced_set.insert(r.clone());
+            if filters.matches_graph_file(graph, r) {
+                referenced_set.insert(r.clone());
+            }
         }
     }
 
     // Also inspect per-file exports and references in `file_cache` (captures re-exports & imported refs).
     for (rel_path, cached) in &graph.file_cache {
+        if !filters.matches_graph_file(graph, rel_path) {
+            continue;
+        }
         if cached
             .scanned
             .exports
@@ -810,17 +1247,23 @@ pub fn symbol_payload(graph: &CodeGraph, name: &str) -> JsonVal {
         }
     }
 
+    let defs_arr: Vec<JsonVal> = defs_arr.into_iter().skip(filters.offset).collect();
     let exported_by: Vec<JsonVal> = exported_by_set
         .iter()
+        .skip(filters.offset)
         .map(|s| JsonVal::from(s.as_str()))
         .collect();
     let referenced_in: Vec<JsonVal> = referenced_set
         .iter()
+        .skip(filters.offset)
         .map(|s| JsonVal::from(s.as_str()))
         .collect();
 
     let mut m = base_envelope("symbol");
     m.insert("symbol".to_string(), JsonVal::from(name));
+    if filters.offset > 0 {
+        m.insert("offset".to_string(), JsonVal::from(filters.offset));
+    }
     m.insert(
         "definitionCount".to_string(),
         JsonVal::from(defs_arr.len()),
@@ -837,10 +1280,17 @@ pub fn symbol_payload(graph: &CodeGraph, name: &str) -> JsonVal {
 }
 
 pub fn stats_payload(graph: &CodeGraph) -> JsonVal {
+    stats_payload_filtered(graph, &QueryFilters::default())
+}
+
+pub fn stats_payload_filtered(graph: &CodeGraph, filters: &QueryFilters) -> JsonVal {
     let mut hotspots: Vec<_> = graph
         .nodes
         .iter()
-        .filter(|n| n.fan_in + n.fan_out > 0)
+        .filter(|n| {
+            n.fan_in + n.fan_out > 0
+                && filters.matches_file(&n.file, Some(n.language.as_str()), n.is_test)
+        })
         .collect();
     hotspots.sort_by(|a, b| {
         let deg_a = a.fan_in + a.fan_out;
@@ -853,6 +1303,7 @@ pub fn stats_payload(graph: &CodeGraph) -> JsonVal {
 
     let hotspots_arr: Vec<JsonVal> = hotspots
         .into_iter()
+        .skip(filters.offset)
         .take(50)
         .map(|n| {
             let mut hm = BTreeMap::new();
@@ -870,6 +1321,9 @@ pub fn stats_payload(graph: &CodeGraph) -> JsonVal {
     let mut m = base_envelope("stats");
     m.insert("graphPath".to_string(), JsonVal::from(GRAPH_REL_PATH));
     m.insert("owner".to_string(), JsonVal::from(graph.owner.as_str()));
+    if filters.offset > 0 {
+        m.insert("offset".to_string(), JsonVal::from(filters.offset));
+    }
     insert_core_stats(&mut m, graph);
     m.insert("hotspots".to_string(), JsonVal::Arr(hotspots_arr));
     JsonVal::Obj(m)
@@ -1058,6 +1512,10 @@ pub fn compact_json_payload(
             "ok",
             "schema",
             "command",
+            "builtAt",
+            "stale",
+            "staleFiles",
+            "offset",
             "truncated",
             "omitted",
             "fullReportPath",
@@ -1485,6 +1943,13 @@ mod tests {
                 root: PathBuf::from("my-proj"),
                 top: Some(10),
                 depth: 4,
+                direction: BlastDirection::Both,
+                lang: None,
+                prefix: None,
+                offset: 0,
+                tests_only: false,
+                exclude_tests: false,
+                refresh: false,
                 out: Some("reports/blast.json".to_string()),
                 owner: None,
                 respect_owner: false,
@@ -1543,6 +2008,13 @@ mod tests {
             root: tmp.clone(),
             top: None,
             depth: 3,
+            direction: BlastDirection::Both,
+            lang: None,
+            prefix: None,
+            offset: 0,
+            tests_only: false,
+            exclude_tests: false,
+            refresh: false,
             out: Some("../escape.json".to_string()),
             owner: None,
             respect_owner: false,
