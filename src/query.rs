@@ -5,11 +5,13 @@ use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::dataflow::{FlowDirection, SinkKind, SinkSite};
 use crate::graph::{
     active_flashmob_owner, build_and_persist, diff_graphs, load_or_refresh_with_options,
     resolve_path_within_root, validate_owner_id, write_atomic_within_root, BlastHop, BuildOptions,
-    CodeGraph, EdgeRecord, GraphError, PathEdgeStep, StalenessReport, FLASHMOB_OWNER,
-    GRAPH_REL_PATH, MAX_GRAPH_READ_BYTES,
+    CodeGraph, DataflowBoundary, DataflowHop, DataflowOrigin, EdgeRecord, GraphError,
+    PathEdgeStep, StalenessReport, WrapperSink, DEFAULT_DATAFLOW_DEPTH, FLASHMOB_OWNER,
+    GRAPH_REL_PATH, MAX_DATAFLOW_DEPTH, MAX_GRAPH_READ_BYTES,
 };
 use crate::json::JsonVal;
 use crate::lang::{ImportKind, LocalResolver, SymbolKind};
@@ -109,6 +111,11 @@ pub enum Subcommand {
     Unresolved {
         file: Option<String>,
     },
+    Stores,
+    Dataflow {
+        symbol: String,
+        file: Option<String>,
+    },
 }
 
 impl Subcommand {
@@ -134,6 +141,8 @@ impl Subcommand {
             Subcommand::Export { .. } => "export",
             Subcommand::Externals { .. } => "externals",
             Subcommand::Unresolved { .. } => "unresolved",
+            Subcommand::Stores => "stores",
+            Subcommand::Dataflow { .. } => "dataflow",
         }
     }
 }
@@ -251,6 +260,9 @@ pub struct CliRequest {
     pub depth: usize,
     pub level: usize,
     pub direction: BlastDirection,
+    pub flow_direction: FlowDirection,
+    pub sink: Option<SinkKind>,
+    pub direct_only: bool,
     pub lang: Option<Language>,
     pub prefix: Option<String>,
     pub file: Option<String>,
@@ -352,19 +364,23 @@ pub fn help_text() -> &'static str {
         "  batch                        Execute up to 256 newline-delimited JSON queries from stdin\n",
         "  export --format <fmt> [tgt]  Export bounded Mermaid flowchart or Graphviz DOT diagram\n",
         "  externals [file]             List external/stdlib package dependencies and importing files\n",
-        "  unresolved [file]            List unresolved local/relative import specifiers\n\n",
+        "  unresolved [file]            List unresolved local/relative import specifiers\n",
+        "  stores                       List detected storage/state/network/process sinks and wrappers\n",
+        "  dataflow <symbol>            Trace forward/backward cross-function dataflow around <symbol>\n\n",
         "OPTIONS:\n",
         "  --root <dir>                 Project root directory (default: .)\n",
-        "  --depth <n>                  Max hop depth for blast-radius/overlap/subgraph/export (default: 3)\n",
+        "  --depth <n>                  Max hop depth for blast-radius/overlap/subgraph/export/dataflow\n",
         "  --level <n>                  Directory prefix depth 1..=8 for modules/export (default: 2)\n",
         "  --vs                         Separator between file set A and set B for overlap\n",
         "  --against <path>             Relative path to baseline graph.json for diff\n",
         "  --format <mermaid|dot>       Output diagram format for export\n",
         "  --package <name>             Filter externals to a single package name (e.g. serde, react)\n",
-        "  --direction <dir>            blast-radius direction: upstream, downstream, or both\n",
+        "  --sink <kind>                Filter stores by sink kind (disk-write, db-write, memory-store, ...)\n",
+        "  --direct-only                Exclude transitive wrapper functions from stores output\n",
+        "  --direction <dir>            Direction: blast-radius (upstream|downstream|both) or dataflow (in|out|both)\n",
         "  --lang <id>                  Filter results to a single language id (e.g. rust, typescript)\n",
         "  --prefix <dir|str>           Filter by relative directory prefix (or symbol prefix for symbols)\n",
-        "  --file <path>                Filter symbols to a specific relative file path\n",
+        "  --file <path>                Filter symbols or dataflow to a specific relative file path\n",
         "  --kind <symbol-kind>         Filter symbols by kind (e.g. function, struct, class, interface)\n",
         "  --exported-only              Include only exported symbol definitions\n",
         "  --strict                     Restrict symbol referencedIn to edge-confirmed references\n",
@@ -492,7 +508,7 @@ where
 
     if raw_args.is_empty() {
         return Err(CliError::Usage(
-            "missing command (expected: build, deps, rdeps, blast-radius, path, outline, cycles, symbol, symbols, modules, orphans, dead-exports, stats, overlap, subgraph, diff, batch, export, externals, unresolved; pass --help for usage)".into(),
+            "missing command (expected: build, deps, rdeps, blast-radius, path, outline, cycles, symbol, symbols, modules, orphans, dead-exports, stats, overlap, subgraph, diff, batch, export, externals, unresolved, stores, dataflow; pass --help for usage)".into(),
         ));
     }
 
@@ -500,7 +516,9 @@ where
     let mut top: Option<usize> = None;
     let mut depth: Option<usize> = None;
     let mut level: Option<usize> = None;
-    let mut direction: Option<BlastDirection> = None;
+    let mut raw_direction: Option<String> = None;
+    let mut sink: Option<SinkKind> = None;
+    let mut direct_only = false;
     let mut lang: Option<Language> = None;
     let mut raw_prefix: Option<String> = None;
     let mut file: Option<String> = None;
@@ -583,6 +601,25 @@ where
             idx += 1;
             continue;
         }
+        if arg == "--direct-only" {
+            direct_only = true;
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--sink=") {
+            sink = Some(parse_sink_flag(val)?);
+            idx += 1;
+            continue;
+        }
+        if arg == "--sink" {
+            idx += 1;
+            let val = raw_args
+                .get(idx)
+                .ok_or_else(|| CliError::Usage("--sink requires a sink kind identifier".into()))?;
+            sink = Some(parse_sink_flag(val)?);
+            idx += 1;
+            continue;
+        }
         if let Some(val) = arg.strip_prefix("--kind=") {
             kind = Some(parse_kind_flag(val)?);
             idx += 1;
@@ -640,16 +677,19 @@ where
             continue;
         }
         if let Some(val) = arg.strip_prefix("--direction=") {
-            direction = Some(parse_direction_flag(val)?);
+            raw_direction = Some(val.to_string());
             idx += 1;
             continue;
         }
         if arg == "--direction" {
             idx += 1;
             let val = raw_args.get(idx).ok_or_else(|| {
-                CliError::Usage("--direction requires one of: upstream, downstream, both".into())
+                CliError::Usage(
+                    "--direction requires a direction value (upstream|downstream|both or in|out|both)"
+                        .into(),
+                )
             })?;
-            direction = Some(parse_direction_flag(val)?);
+            raw_direction = Some(val.clone());
             idx += 1;
             continue;
         }
@@ -1016,9 +1056,20 @@ where
                 file: positionals.get(1).cloned(),
             }
         }
+        "stores" => {
+            expect_arg_count("stores", &positionals, 1)?;
+            Subcommand::Stores
+        }
+        "dataflow" => {
+            expect_arg_count("dataflow", &positionals, 2)?;
+            Subcommand::Dataflow {
+                symbol: positionals[1].clone(),
+                file: file.take(),
+            }
+        }
         other => {
             return Err(CliError::Usage(format!(
-                "unknown subcommand '{other}' (expected: build, deps, rdeps, blast-radius, path, outline, cycles, symbol, symbols, modules, orphans, dead-exports, stats, overlap, subgraph, diff, batch, export, externals, unresolved)"
+                "unknown subcommand '{other}' (expected: build, deps, rdeps, blast-radius, path, outline, cycles, symbol, symbols, modules, orphans, dead-exports, stats, overlap, subgraph, diff, batch, export, externals, unresolved, stores, dataflow)"
             )));
         }
     };
@@ -1029,6 +1080,21 @@ where
         }
         Some(raw) => Some(parse_prefix_flag(&raw)?),
         None => None,
+    };
+
+    let (direction, flow_direction) = match (&command, raw_direction.as_deref()) {
+        (Subcommand::BlastRadius { .. }, Some(raw)) => {
+            (parse_direction_flag(raw)?, FlowDirection::Both)
+        }
+        (Subcommand::Dataflow { .. }, Some(raw)) => {
+            (BlastDirection::Both, parse_flow_direction_flag(raw)?)
+        }
+        (_, None) => (BlastDirection::Both, FlowDirection::Both),
+        (_, Some(_)) => {
+            return Err(CliError::Usage(
+                "--direction is only supported with 'blast-radius' and 'dataflow'".into(),
+            ));
+        }
     };
 
     if vs_split_pos.is_some() && !matches!(command, Subcommand::Overlap { .. }) {
@@ -1051,9 +1117,19 @@ where
             "--package is only supported with the 'externals' subcommand".into(),
         ));
     }
+    if sink.is_some() && !matches!(command, Subcommand::Stores) {
+        return Err(CliError::Usage(
+            "--sink is only supported with the 'stores' subcommand".into(),
+        ));
+    }
+    if direct_only && !matches!(command, Subcommand::Stores) {
+        return Err(CliError::Usage(
+            "--direct-only is only supported with the 'stores' subcommand".into(),
+        ));
+    }
     if file.is_some() && !matches!(command, Subcommand::Symbols) {
         return Err(CliError::Usage(
-            "--file is only supported with the 'symbols' subcommand".into(),
+            "--file is only supported with 'symbols' and 'dataflow'".into(),
         ));
     }
 
@@ -1064,10 +1140,11 @@ where
                 | Subcommand::Overlap { .. }
                 | Subcommand::Subgraph { .. }
                 | Subcommand::Export { .. }
+                | Subcommand::Dataflow { .. }
         )
     {
         return Err(CliError::Usage(
-            "--depth is only supported with 'blast-radius', 'overlap', 'subgraph', and 'export'"
+            "--depth is only supported with 'blast-radius', 'overlap', 'subgraph', 'export', and 'dataflow'"
                 .into(),
         ));
     }
@@ -1076,11 +1153,6 @@ where
     {
         return Err(CliError::Usage(
             "--level is only supported with 'modules' and 'export'".into(),
-        ));
-    }
-    if direction.is_some() && !matches!(command, Subcommand::BlastRadius { .. }) {
-        return Err(CliError::Usage(
-            "--direction is only supported with the 'blast-radius' subcommand".into(),
         ));
     }
     if stdin
@@ -1104,7 +1176,13 @@ where
         ));
     }
 
-    let clamped_depth = depth.unwrap_or(DEFAULT_BLAST_DEPTH).min(MAX_BLAST_DEPTH);
+    let clamped_depth = if matches!(command, Subcommand::Dataflow { .. }) {
+        depth
+            .unwrap_or(DEFAULT_DATAFLOW_DEPTH)
+            .min(MAX_DATAFLOW_DEPTH)
+    } else {
+        depth.unwrap_or(DEFAULT_BLAST_DEPTH).min(MAX_BLAST_DEPTH)
+    };
     let clamped_level = level
         .unwrap_or(DEFAULT_MODULE_LEVEL)
         .clamp(MIN_MODULE_LEVEL, MAX_MODULE_LEVEL);
@@ -1115,7 +1193,10 @@ where
         top,
         depth: clamped_depth,
         level: clamped_level,
-        direction: direction.unwrap_or(BlastDirection::Both),
+        direction,
+        flow_direction,
+        sink,
+        direct_only,
         lang,
         prefix,
         file,
@@ -1170,6 +1251,22 @@ fn parse_direction_flag(raw: &str) -> Result<BlastDirection, CliError> {
     BlastDirection::parse(raw).ok_or_else(|| {
         CliError::Usage(format!(
             "invalid --direction '{raw}': expected upstream, downstream, or both"
+        ))
+    })
+}
+
+fn parse_flow_direction_flag(raw: &str) -> Result<FlowDirection, CliError> {
+    FlowDirection::parse(raw).ok_or_else(|| {
+        CliError::Usage(format!(
+            "invalid --direction '{raw}': expected in, out, or both"
+        ))
+    })
+}
+
+fn parse_sink_flag(raw: &str) -> Result<SinkKind, CliError> {
+    SinkKind::parse(raw).ok_or_else(|| {
+        CliError::Usage(format!(
+            "invalid --sink '{raw}': expected disk-write, disk-read, db-write, db-read, memory-store, network-write, network-read, process-exec, or env-read"
         ))
     })
 }
@@ -1654,6 +1751,40 @@ pub fn execute_request_with_stdin<R: Read>(
                 query_read_only,
             )?;
             let p = unresolved_payload_filtered(&g, file_rel.as_deref(), &filters);
+            (g, stale, p)
+        }
+        Subcommand::Stores => {
+            let (g, stale) = load_or_refresh_with_options(
+                &resolved_root,
+                req.refresh,
+                req.force,
+                req.owner.clone(),
+                query_read_only,
+            )?;
+            let p = stores_payload_filtered(&g, req.sink, !req.direct_only, &filters);
+            (g, stale, p)
+        }
+        Subcommand::Dataflow { symbol, file } => {
+            let file_rel = match file {
+                Some(raw) => Some(
+                    resolve_path_within_root(&resolved_root, raw).map_err(GraphError::from)?,
+                ),
+                None => None,
+            };
+            let (g, stale) = load_or_refresh_with_options(
+                &resolved_root,
+                req.refresh,
+                req.force,
+                req.owner.clone(),
+                query_read_only,
+            )?;
+            let p = dataflow_payload(
+                &g,
+                symbol,
+                file_rel.as_deref(),
+                req.flow_direction,
+                req.depth,
+            );
             (g, stale, p)
         }
     };
@@ -3008,6 +3139,289 @@ pub fn unresolved_payload_filtered(
     JsonVal::Obj(m)
 }
 
+fn sink_site_json(site: &SinkSite) -> JsonVal {
+    let mut sm = BTreeMap::new();
+    sm.insert("file".to_string(), JsonVal::from(site.file.as_str()));
+    if let Some(ref func) = site.function {
+        sm.insert("function".to_string(), JsonVal::from(func.as_str()));
+    }
+    sm.insert("line".to_string(), JsonVal::from(site.line));
+    sm.insert("kind".to_string(), JsonVal::from(site.kind.as_str()));
+    sm.insert("api".to_string(), JsonVal::from(site.api.as_str()));
+    sm.insert(
+        "confidence".to_string(),
+        JsonVal::from(site.confidence.as_str()),
+    );
+    if !site.detail.is_empty() {
+        sm.insert("detail".to_string(), JsonVal::from(site.detail.as_str()));
+    }
+    JsonVal::Obj(sm)
+}
+
+fn wrapper_sink_json(wrapper: &WrapperSink) -> JsonVal {
+    let mut wm = BTreeMap::new();
+    wm.insert("file".to_string(), JsonVal::from(wrapper.file.as_str()));
+    wm.insert(
+        "function".to_string(),
+        JsonVal::from(wrapper.function.as_str()),
+    );
+    wm.insert("line".to_string(), JsonVal::from(wrapper.line));
+    wm.insert("kind".to_string(), JsonVal::from(wrapper.kind.as_str()));
+    wm.insert("api".to_string(), JsonVal::from(wrapper.api.as_str()));
+    wm.insert(
+        "confidence".to_string(),
+        JsonVal::from(wrapper.confidence.as_str()),
+    );
+    wm.insert("hop".to_string(), JsonVal::from(wrapper.hop));
+    wm.insert(
+        "via".to_string(),
+        JsonVal::Arr(
+            wrapper
+                .via
+                .iter()
+                .map(|v| JsonVal::from(v.as_str()))
+                .collect(),
+        ),
+    );
+    wm.insert(
+        "sinkFile".to_string(),
+        JsonVal::from(wrapper.sink_file.as_str()),
+    );
+    if let Some(ref sf) = wrapper.sink_function {
+        wm.insert("sinkFunction".to_string(), JsonVal::from(sf.as_str()));
+    }
+    wm.insert("sinkLine".to_string(), JsonVal::from(wrapper.sink_line));
+    JsonVal::Obj(wm)
+}
+
+pub fn stores_payload(
+    graph: &CodeGraph,
+    filter_kind: Option<SinkKind>,
+    include_wrappers: bool,
+) -> JsonVal {
+    stores_payload_filtered(graph, filter_kind, include_wrappers, &QueryFilters::default())
+}
+
+pub fn stores_payload_filtered(
+    graph: &CodeGraph,
+    filter_kind: Option<SinkKind>,
+    include_wrappers: bool,
+    filters: &QueryFilters,
+) -> JsonVal {
+    let report = graph.query_stores(filter_kind, filters.prefix.as_deref(), include_wrappers);
+
+    let extra_file_filter = filters.lang.is_some() || filters.tests_only || filters.exclude_tests;
+    let filtered_sinks: Vec<&SinkSite> = report
+        .sinks
+        .iter()
+        .filter(|s| !extra_file_filter || filters.matches_graph_file(graph, &s.file))
+        .collect();
+    let filtered_wrappers: Vec<&WrapperSink> = report
+        .wrappers
+        .iter()
+        .filter(|w| !extra_file_filter || filters.matches_graph_file(graph, &w.file))
+        .collect();
+
+    let mut by_kind_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for s in &filtered_sinks {
+        *by_kind_counts
+            .entry(s.kind.as_str().to_string())
+            .or_insert(0) += 1;
+    }
+
+    let sinks_arr: Vec<JsonVal> = filtered_sinks
+        .into_iter()
+        .skip(filters.offset)
+        .map(sink_site_json)
+        .collect();
+    let wrappers_arr: Vec<JsonVal> = filtered_wrappers
+        .into_iter()
+        .skip(filters.offset)
+        .map(wrapper_sink_json)
+        .collect();
+
+    let by_kind_obj: BTreeMap<String, JsonVal> = by_kind_counts
+        .into_iter()
+        .map(|(k, v)| (k, JsonVal::from(v)))
+        .collect();
+
+    let mut m = base_envelope("stores");
+    if let Some(kind) = filter_kind {
+        m.insert("sink".to_string(), JsonVal::from(kind.as_str()));
+    }
+    if let Some(ref pref) = filters.prefix {
+        m.insert("prefix".to_string(), JsonVal::from(pref.as_str()));
+    }
+    m.insert(
+        "includeWrappers".to_string(),
+        JsonVal::from(include_wrappers),
+    );
+    if filters.offset > 0 {
+        m.insert("offset".to_string(), JsonVal::from(filters.offset));
+    }
+    m.insert("sinkCount".to_string(), JsonVal::from(sinks_arr.len()));
+    m.insert(
+        "wrapperCount".to_string(),
+        JsonVal::from(wrappers_arr.len()),
+    );
+    m.insert("byKind".to_string(), JsonVal::Obj(by_kind_obj));
+    m.insert("sinks".to_string(), JsonVal::Arr(sinks_arr));
+    m.insert("wrappers".to_string(), JsonVal::Arr(wrappers_arr));
+    JsonVal::Obj(m)
+}
+
+fn dataflow_origin_json(o: &DataflowOrigin) -> JsonVal {
+    let mut om = BTreeMap::new();
+    om.insert("file".to_string(), JsonVal::from(o.file.as_str()));
+    om.insert("name".to_string(), JsonVal::from(o.name.as_str()));
+    om.insert("line".to_string(), JsonVal::from(o.line));
+    om.insert("endLine".to_string(), JsonVal::from(o.end_line));
+    om.insert(
+        "params".to_string(),
+        JsonVal::Arr(o.params.iter().map(|p| JsonVal::from(p.as_str())).collect()),
+    );
+    om.insert(
+        "returnsParams".to_string(),
+        JsonVal::Arr(o.returns_params.iter().copied().map(JsonVal::from).collect()),
+    );
+    om.insert(
+        "mutatesState".to_string(),
+        JsonVal::Arr(
+            o.mutates_state
+                .iter()
+                .map(|s| JsonVal::from(s.as_str()))
+                .collect(),
+        ),
+    );
+    om.insert("isEntrypoint".to_string(), JsonVal::from(o.is_entrypoint));
+    JsonVal::Obj(om)
+}
+
+fn dataflow_hop_json(h: &DataflowHop) -> JsonVal {
+    let mut hm = BTreeMap::new();
+    hm.insert("file".to_string(), JsonVal::from(h.file.as_str()));
+    hm.insert("function".to_string(), JsonVal::from(h.function.as_str()));
+    hm.insert("line".to_string(), JsonVal::from(h.line));
+    hm.insert("callLine".to_string(), JsonVal::from(h.call_line));
+    hm.insert("hop".to_string(), JsonVal::from(h.hop));
+    hm.insert(
+        "via".to_string(),
+        JsonVal::Arr(h.via.iter().map(|v| JsonVal::from(v.as_str())).collect()),
+    );
+    hm.insert(
+        "argParamIndices".to_string(),
+        JsonVal::Arr(
+            h.arg_param_indices
+                .iter()
+                .map(|(arg_idx, param_idx)| {
+                    JsonVal::Arr(vec![JsonVal::from(*arg_idx), JsonVal::from(*param_idx)])
+                })
+                .collect(),
+        ),
+    );
+    hm.insert(
+        "confidence".to_string(),
+        JsonVal::from(h.confidence.as_str()),
+    );
+    hm.insert("isEntrypoint".to_string(), JsonVal::from(h.is_entrypoint));
+    if !h.mutates_state.is_empty() {
+        hm.insert(
+            "mutatesState".to_string(),
+            JsonVal::Arr(
+                h.mutates_state
+                    .iter()
+                    .map(|s| JsonVal::from(s.as_str()))
+                    .collect(),
+            ),
+        );
+    }
+    JsonVal::Obj(hm)
+}
+
+fn dataflow_boundary_json(b: &DataflowBoundary) -> JsonVal {
+    let mut bm = BTreeMap::new();
+    bm.insert("file".to_string(), JsonVal::from(b.file.as_str()));
+    if let Some(ref func) = b.function {
+        bm.insert("function".to_string(), JsonVal::from(func.as_str()));
+    }
+    bm.insert("line".to_string(), JsonVal::from(b.line));
+    bm.insert("kind".to_string(), JsonVal::from(b.kind.as_str()));
+    bm.insert("api".to_string(), JsonVal::from(b.api.as_str()));
+    if !b.detail.is_empty() {
+        bm.insert("detail".to_string(), JsonVal::from(b.detail.as_str()));
+    }
+    bm.insert("hop".to_string(), JsonVal::from(b.hop));
+    bm.insert(
+        "via".to_string(),
+        JsonVal::Arr(b.via.iter().map(|v| JsonVal::from(v.as_str())).collect()),
+    );
+    bm.insert(
+        "confidence".to_string(),
+        JsonVal::from(b.confidence.as_str()),
+    );
+    JsonVal::Obj(bm)
+}
+
+pub fn dataflow_payload(
+    graph: &CodeGraph,
+    symbol: &str,
+    file: Option<&str>,
+    direction: FlowDirection,
+    max_depth: usize,
+) -> JsonVal {
+    let trace = graph.trace_dataflow(symbol, file, direction, max_depth);
+
+    let mut m = base_envelope("dataflow");
+    m.insert("symbol".to_string(), JsonVal::from(trace.symbol.as_str()));
+    if let Some(ref f) = trace.file_filter {
+        m.insert("file".to_string(), JsonVal::from(f.as_str()));
+    }
+    m.insert(
+        "direction".to_string(),
+        JsonVal::from(trace.direction.as_str()),
+    );
+    m.insert("maxDepth".to_string(), JsonVal::from(trace.max_depth));
+    m.insert("found".to_string(), JsonVal::from(trace.found));
+    m.insert(
+        "originCount".to_string(),
+        JsonVal::from(trace.origins.len()),
+    );
+    m.insert(
+        "forwardCount".to_string(),
+        JsonVal::from(trace.forward.len()),
+    );
+    m.insert("sinkCount".to_string(), JsonVal::from(trace.sinks.len()));
+    m.insert(
+        "backwardCount".to_string(),
+        JsonVal::from(trace.backward.len()),
+    );
+    m.insert(
+        "sourceCount".to_string(),
+        JsonVal::from(trace.sources.len()),
+    );
+    m.insert(
+        "origins".to_string(),
+        JsonVal::Arr(trace.origins.iter().map(dataflow_origin_json).collect()),
+    );
+    m.insert(
+        "forward".to_string(),
+        JsonVal::Arr(trace.forward.iter().map(dataflow_hop_json).collect()),
+    );
+    m.insert(
+        "sinks".to_string(),
+        JsonVal::Arr(trace.sinks.iter().map(dataflow_boundary_json).collect()),
+    );
+    m.insert(
+        "backward".to_string(),
+        JsonVal::Arr(trace.backward.iter().map(dataflow_hop_json).collect()),
+    );
+    m.insert(
+        "sources".to_string(),
+        JsonVal::Arr(trace.sources.iter().map(dataflow_boundary_json).collect()),
+    );
+    JsonVal::Obj(m)
+}
+
 pub fn stats_payload(graph: &CodeGraph) -> JsonVal {
     stats_payload_filtered(graph, &QueryFilters::default())
 }
@@ -3863,6 +4277,50 @@ fn execute_batch_line(
             };
             (
                 unresolved_payload_filtered(graph, file_rel.as_deref(), &filters),
+                item_top,
+            )
+        }
+        "stores" => {
+            let filter_kind = match obj.get("sink").and_then(JsonVal::as_str) {
+                Some(raw_s) => Some(parse_sink_flag(raw_s)?),
+                None => None,
+            };
+            let direct_only = obj
+                .get("directOnly")
+                .or_else(|| obj.get("direct_only"))
+                .and_then(JsonVal::as_bool)
+                .unwrap_or(false);
+            (
+                stores_payload_filtered(graph, filter_kind, !direct_only, &filters),
+                item_top,
+            )
+        }
+        "dataflow" => {
+            let sym = obj
+                .get("symbol")
+                .and_then(JsonVal::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CliError::Usage("batch 'dataflow': requires non-empty 'symbol' string".into())
+                })?;
+            let file_rel = match obj.get("file").and_then(JsonVal::as_str) {
+                Some(raw_f) => {
+                    Some(resolve_path_within_root(resolved_root, raw_f).map_err(GraphError::from)?)
+                }
+                None => None,
+            };
+            let flow_dir = match obj.get("direction").and_then(JsonVal::as_str) {
+                Some(raw_d) => parse_flow_direction_flag(raw_d)?,
+                None => FlowDirection::Both,
+            };
+            let flow_depth = obj
+                .get("depth")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(DEFAULT_DATAFLOW_DEPTH)
+                .min(MAX_DATAFLOW_DEPTH);
+            (
+                dataflow_payload(graph, sym, file_rel.as_deref(), flow_dir, flow_depth),
                 item_top,
             )
         }
@@ -5046,6 +5504,156 @@ fn format_human_summary(
                 }
             }
         }
+        Subcommand::Stores => {
+            let sink_count = payload
+                .get("sinkCount")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            let wrapper_count = payload
+                .get("wrapperCount")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            let kind_summary = payload
+                .get("byKind")
+                .and_then(JsonVal::as_obj)
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| v.as_usize().map(|n| format!("{k}={n}")))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            if kind_summary.is_empty() {
+                lines.push(format!(
+                    "stores: {sink_count} direct sinks, {wrapper_count} wrappers"
+                ));
+            } else {
+                lines.push(format!(
+                    "stores: {sink_count} direct sinks ({kind_summary}), {wrapper_count} wrappers"
+                ));
+            }
+            if let Some(sarr) = payload.get("sinks").and_then(JsonVal::as_arr) {
+                for s in sarr.iter().take(30) {
+                    let file = s.get("file").and_then(JsonVal::as_str).unwrap_or("?");
+                    let line = s.get("line").and_then(JsonVal::as_usize).unwrap_or(0);
+                    let kind = s.get("kind").and_then(JsonVal::as_str).unwrap_or("?");
+                    let api = s.get("api").and_then(JsonVal::as_str).unwrap_or("?");
+                    let conf = s.get("confidence").and_then(JsonVal::as_str).unwrap_or("?");
+                    let func_part = s
+                        .get("function")
+                        .and_then(JsonVal::as_str)
+                        .map(|f| format!(" in {f}"))
+                        .unwrap_or_default();
+                    lines.push(format!("  [{conf}] {kind} {file}:{line}{func_part} ({api})"));
+                }
+            }
+            if let Some(warr) = payload.get("wrappers").and_then(JsonVal::as_arr) {
+                if !warr.is_empty() {
+                    lines.push("wrappers:".to_string());
+                    for w in warr.iter().take(20) {
+                        let file = w.get("file").and_then(JsonVal::as_str).unwrap_or("?");
+                        let line = w.get("line").and_then(JsonVal::as_usize).unwrap_or(0);
+                        let func = w.get("function").and_then(JsonVal::as_str).unwrap_or("?");
+                        let kind = w.get("kind").and_then(JsonVal::as_str).unwrap_or("?");
+                        let conf = w.get("confidence").and_then(JsonVal::as_str).unwrap_or("?");
+                        let sink_file = w.get("sinkFile").and_then(JsonVal::as_str).unwrap_or("?");
+                        let sink_line = w.get("sinkLine").and_then(JsonVal::as_usize).unwrap_or(0);
+                        let via: Vec<&str> = w
+                            .get("via")
+                            .and_then(JsonVal::as_arr)
+                            .map(|arr| arr.iter().filter_map(JsonVal::as_str).collect())
+                            .unwrap_or_default();
+                        lines.push(format!(
+                            "  [{conf}] {kind} {file}:{line} {func} via [{}] -> {sink_file}:{sink_line}",
+                            via.join(" -> ")
+                        ));
+                    }
+                }
+            }
+        }
+        Subcommand::Dataflow { symbol, .. } => {
+            let dir = payload
+                .get("direction")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("both");
+            let depth = payload
+                .get("maxDepth")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(DEFAULT_DATAFLOW_DEPTH);
+            let found = payload
+                .get("found")
+                .and_then(JsonVal::as_bool)
+                .unwrap_or(false);
+            let fwd_cnt = payload
+                .get("forwardCount")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            let sink_cnt = payload
+                .get("sinkCount")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            let bwd_cnt = payload
+                .get("backwardCount")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            let src_cnt = payload
+                .get("sourceCount")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            lines.push(format!(
+                "dataflow({symbol}, direction={dir}, depth={depth}): found={found}, forward={fwd_cnt}, sinks={sink_cnt}, backward={bwd_cnt}, sources={src_cnt}"
+            ));
+            if let Some(oarr) = payload.get("origins").and_then(JsonVal::as_arr) {
+                for o in oarr.iter().take(10) {
+                    let file = o.get("file").and_then(JsonVal::as_str).unwrap_or("?");
+                    let name = o.get("name").and_then(JsonVal::as_str).unwrap_or("?");
+                    let line = o.get("line").and_then(JsonVal::as_usize).unwrap_or(0);
+                    lines.push(format!("  origin: {file}:{line} {name}"));
+                }
+            }
+            if let Some(farr) = payload.get("forward").and_then(JsonVal::as_arr) {
+                for h in farr.iter().take(15) {
+                    let file = h.get("file").and_then(JsonVal::as_str).unwrap_or("?");
+                    let func = h.get("function").and_then(JsonVal::as_str).unwrap_or("?");
+                    let line = h.get("line").and_then(JsonVal::as_usize).unwrap_or(0);
+                    let hop = h.get("hop").and_then(JsonVal::as_usize).unwrap_or(0);
+                    let conf = h.get("confidence").and_then(JsonVal::as_str).unwrap_or("?");
+                    lines.push(format!("  out[{hop}] [{conf}] {file}:{line} {func}"));
+                }
+            }
+            if let Some(sarr) = payload.get("sinks").and_then(JsonVal::as_arr) {
+                for s in sarr.iter().take(15) {
+                    let file = s.get("file").and_then(JsonVal::as_str).unwrap_or("?");
+                    let line = s.get("line").and_then(JsonVal::as_usize).unwrap_or(0);
+                    let kind = s.get("kind").and_then(JsonVal::as_str).unwrap_or("?");
+                    let api = s.get("api").and_then(JsonVal::as_str).unwrap_or("?");
+                    let hop = s.get("hop").and_then(JsonVal::as_usize).unwrap_or(0);
+                    let conf = s.get("confidence").and_then(JsonVal::as_str).unwrap_or("?");
+                    lines.push(format!("  sink[{hop}] [{conf}] {kind} {file}:{line} ({api})"));
+                }
+            }
+            if let Some(barr) = payload.get("backward").and_then(JsonVal::as_arr) {
+                for h in barr.iter().take(15) {
+                    let file = h.get("file").and_then(JsonVal::as_str).unwrap_or("?");
+                    let func = h.get("function").and_then(JsonVal::as_str).unwrap_or("?");
+                    let line = h.get("line").and_then(JsonVal::as_usize).unwrap_or(0);
+                    let hop = h.get("hop").and_then(JsonVal::as_usize).unwrap_or(0);
+                    let conf = h.get("confidence").and_then(JsonVal::as_str).unwrap_or("?");
+                    lines.push(format!("  in[{hop}] [{conf}] {file}:{line} {func}"));
+                }
+            }
+            if let Some(srcarr) = payload.get("sources").and_then(JsonVal::as_arr) {
+                for s in srcarr.iter().take(15) {
+                    let file = s.get("file").and_then(JsonVal::as_str).unwrap_or("?");
+                    let line = s.get("line").and_then(JsonVal::as_usize).unwrap_or(0);
+                    let kind = s.get("kind").and_then(JsonVal::as_str).unwrap_or("?");
+                    let api = s.get("api").and_then(JsonVal::as_str).unwrap_or("?");
+                    let hop = s.get("hop").and_then(JsonVal::as_usize).unwrap_or(0);
+                    let conf = s.get("confidence").and_then(JsonVal::as_str).unwrap_or("?");
+                    lines.push(format!("  source[{hop}] [{conf}] {kind} {file}:{line} ({api})"));
+                }
+            }
+        }
     }
 
     if let Some(ref out_rel) = compacted.full_report_path {
@@ -5124,6 +5732,9 @@ mod tests {
                 depth: 4,
                 level: DEFAULT_MODULE_LEVEL,
                 direction: BlastDirection::Both,
+                flow_direction: FlowDirection::Both,
+                sink: None,
+                direct_only: false,
                 lang: None,
                 prefix: None,
                 file: None,
@@ -5202,6 +5813,9 @@ mod tests {
             depth: 3,
             level: DEFAULT_MODULE_LEVEL,
             direction: BlastDirection::Both,
+            flow_direction: FlowDirection::Both,
+            sink: None,
+            direct_only: false,
             lang: None,
             prefix: None,
             file: None,

@@ -31,7 +31,7 @@
 
 <!-- MAESTRO:MODEL tier="medium" effort="medium" reason="Exposing stores and dataflow CLI subcommands and human/JSON formatting follows existing patterns in src/query.rs." -->
 
-- [ ] Expose `stores` and `dataflow` CLI subcommands in `src/query.rs`:
+- [x] Expose `stores` and `dataflow` CLI subcommands in `src/query.rs`:
   - Add `Subcommand::Stores` (`crew-graph stores [--sink <disk-write|disk-read|db-write|db-read|memory-store|network-write|network-read|process-exec|env-read>] [--prefix <dir>] [--direct-only] [--top <n>] [--offset <n>] --json`).
   - Add `Subcommand::Dataflow { symbol: String, file: Option<String> }` (`crew-graph dataflow <function-or-symbol> [--file <rel-path>] [--direction <in|out|both>] [--depth <n>] [--top <n>] --json`).
   - Ensure both commands obey `--refresh`, `--respect-owner`, `--out`, and the hard `<= 8192`-byte UTF-8 stdout budget via `compact_json_payload`.
