@@ -3934,3 +3934,442 @@ fn export_mermaid_and_dot_modules_neighborhood_sanitization_and_atomic_out() {
     let safe_dot = sanitize_dot_label("a\"b\\c\nd");
     assert_eq!(safe_dot, "a\\\"b\\\\c d");
 }
+
+#[test]
+fn phase5_tsconfig_jsonc_baseurl_and_wildcard_paths_resolution() {
+    let ws = TempWorkspace::new("phase5-tsconfig-jsonc");
+
+    // JSONC with `//` line comments, `/* ... */` block comments, and trailing commas
+    ws.write(
+        "tsconfig.json",
+        r#"{
+  // Base configuration for monorepo aliases
+  "compilerOptions": {
+    /* Resolve non-relative paths from repo root */
+    "baseUrl": ".",
+    "paths": {
+      "@core/*": ["packages/core/src/*",],
+    },
+  },
+}
+"#,
+    );
+    ws.write(
+        "packages/core/src/math.ts",
+        "export function add(a: number, b: number) { return a + b; }\n",
+    );
+    ws.write(
+        "packages/core/src/index.ts",
+        "export { add } from './math';\n",
+    );
+    ws.write(
+        "apps/web/src/app.ts",
+        concat!(
+            "import { add } from '@core/math';\n",
+            "import * as core from 'packages/core/src';\n",
+            "export function run() { return add(1, 2) + Number(Boolean(core)); }\n",
+        ),
+    );
+
+    let root = ws.path().to_str().unwrap();
+    let _ = parse_cli_json(&["build", "--json", "--root", root]);
+
+    let (deps_json, _) = parse_cli_json(&["deps", "apps/web/src/app.ts", "--json", "--root", root]);
+    let dep_files: Vec<&str> = deps_json
+        .get("dependencies")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|e| e.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert_eq!(
+        dep_files,
+        vec!["packages/core/src/index.ts", "packages/core/src/math.ts"]
+    );
+
+    let (unres_json, _) = parse_cli_json(&["unresolved", "--json", "--root", root]);
+    assert_eq!(unres_json.get("count").and_then(JsonVal::as_usize), Some(0));
+}
+
+#[test]
+fn phase5_package_json_and_cargo_workspace_cross_package_resolution() {
+    let ws = TempWorkspace::new("phase5-workspaces");
+
+    // Node/JS workspace
+    ws.write(
+        "package.json",
+        r#"{
+  "name": "acme-monorepo",
+  "private": true,
+  "workspaces": ["packages/*", "apps/*"]
+}
+"#,
+    );
+    ws.write(
+        "packages/ui/package.json",
+        r#"{
+  "name": "@acme/ui",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./button": "./src/button.ts"
+  }
+}
+"#,
+    );
+    ws.write(
+        "packages/ui/src/index.ts",
+        "export { Button } from './button';\n",
+    );
+    ws.write(
+        "packages/ui/src/button.ts",
+        "export function Button() { return 'btn'; }\n",
+    );
+    ws.write(
+        "apps/web/package.json",
+        r#"{"name": "@acme/web", "private": true}"#,
+    );
+    ws.write(
+        "apps/web/src/main.ts",
+        concat!(
+            "import * as ui from '@acme/ui';\n",
+            "import { Button } from '@acme/ui/button';\n",
+            "export const view = [ui, Button];\n",
+        ),
+    );
+
+    // Rust Cargo multi-crate workspace
+    ws.write(
+        "Cargo.toml",
+        concat!(
+            "[workspace]\n",
+            "members = [\"crates/*\"]\n",
+        ),
+    );
+    ws.write(
+        "crates/engine/Cargo.toml",
+        concat!(
+            "[package]\n",
+            "name = \"acme-engine\"\n",
+            "version = \"0.1.0\"\n",
+        ),
+    );
+    ws.write(
+        "crates/engine/src/lib.rs",
+        "pub mod graph;\npub fn init() {}\n",
+    );
+    ws.write(
+        "crates/engine/src/graph.rs",
+        "pub struct Engine;\n",
+    );
+    ws.write(
+        "crates/cli/Cargo.toml",
+        concat!(
+            "[package]\n",
+            "name = \"acme-cli\"\n",
+            "version = \"0.1.0\"\n",
+        ),
+    );
+    ws.write(
+        "crates/cli/src/main.rs",
+        concat!(
+            "use acme_engine::graph::Engine;\n",
+            "use acme_engine::init;\n",
+            "fn main() { init(); let _ = Engine; }\n",
+        ),
+    );
+
+    let root = ws.path().to_str().unwrap();
+    let _ = parse_cli_json(&["build", "--json", "--root", root]);
+
+    let (js_deps, _) = parse_cli_json(&["deps", "apps/web/src/main.ts", "--json", "--root", root]);
+    let js_targets: Vec<&str> = js_deps
+        .get("dependencies")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|e| e.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert_eq!(
+        js_targets,
+        vec!["packages/ui/src/button.ts", "packages/ui/src/index.ts"]
+    );
+
+    let (rs_deps, _) =
+        parse_cli_json(&["deps", "crates/cli/src/main.rs", "--json", "--root", root]);
+    let rs_targets: Vec<&str> = rs_deps
+        .get("dependencies")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|e| e.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert_eq!(
+        rs_targets,
+        vec!["crates/engine/src/graph.rs", "crates/engine/src/lib.rs"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn phase5_workspace_config_symlinks_outside_root_are_refused() {
+    use std::os::unix::fs::symlink;
+
+    let outside = TempWorkspace::new("phase5-outside-secret");
+    outside.write("secret.json", r#"{"compilerOptions":{"baseUrl":"."}}"#);
+    outside.write("secret.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+
+    for (config_name, target_file) in [
+        ("tsconfig.json", "secret.json"),
+        ("package.json", "secret.json"),
+        ("Cargo.toml", "secret.toml"),
+    ] {
+        let ws = TempWorkspace::new(&format!("phase5-symlink-{}", config_name.replace('.', "-")));
+        ws.write("src/app.ts", "export const ok = 1;\n");
+        symlink(outside.path().join(target_file), ws.path().join(config_name))
+            .expect("create malicious config symlink");
+
+        let err = build_and_persist(ws.path(), BuildOptions::default())
+            .expect_err(&format!("symlinked {config_name} must be refused"));
+        assert!(
+            matches!(err, GraphError::Walk(WalkError::SymlinkRefused(_))),
+            "expected SymlinkRefused for {config_name}, got: {err}"
+        );
+
+        let root = ws.path().to_str().unwrap();
+        let out = run_cli(&["build", "--json", "--root", root]);
+        assert!(!out.status.success(), "CLI must fail on symlinked {config_name}");
+        let stdout_str = String::from_utf8(out.stdout).expect("utf8 error json");
+        let parsed = parse_json(&stdout_str).expect("valid error json");
+        assert_eq!(
+            parsed.get("error").and_then(|e| e.get("code")).and_then(JsonVal::as_str),
+            Some("symlink_refused")
+        );
+    }
+}
+
+#[test]
+fn phase5_externals_and_unresolved_queries_separate_packages_from_broken_local_imports() {
+    let ws = TempWorkspace::new("phase5-externals-unresolved");
+
+    ws.write("src/util.ts", "export const VERSION = '1.0';\n");
+    ws.write(
+        "src/app.ts",
+        concat!(
+            "import React from 'react';\n",
+            "import { readFile } from 'node:fs/promises';\n",
+            "import { Button } from '@acme/design/button';\n",
+            "import { VERSION } from './util';\n",
+            "import { missing } from './does-not-exist';\n",
+            "import { ghost } from '@/missing-alias';\n",
+            "export const info = [React, readFile, Button, VERSION, missing, ghost];\n",
+        ),
+    );
+    ws.write(
+        "src/worker.ts",
+        concat!(
+            "import fs from 'node:fs';\n",
+            "import { render } from 'react/dom';\n",
+            "export const w = [fs, render];\n",
+        ),
+    );
+    ws.write(
+        "src/lib.rs",
+        concat!(
+            "mod missing_mod;\n",
+            "use serde::Serialize;\n",
+            "use reqwest::Client;\n",
+            "use crate::ghost_mod::Ghost;\n",
+            "pub fn run(_c: Client) {}\n",
+        ),
+    );
+    ws.write(
+        "src/fetch.py",
+        concat!(
+            "import requests.sessions\n",
+            "from . import missing_sibling\n",
+            "def get(): return requests.sessions\n",
+        ),
+    );
+    ws.write(
+        "src/server.go",
+        concat!(
+            "package main\n",
+            "import (\n",
+            "    \"net/http\"\n",
+            "    \"github.com/acme/sdk/v2/client\"\n",
+            ")\n",
+            "func main() { _ = http.StatusOK; _ = client.New }\n",
+        ),
+    );
+    ws.write(
+        "src/native.cpp",
+        concat!(
+            "#include <stdio.h>\n",
+            "#include \"missing_header.h\"\n",
+            "int init() { return 0; }\n",
+        ),
+    );
+
+    let root = ws.path().to_str().unwrap();
+    let _ = parse_cli_json(&["build", "--json", "--root", root]);
+
+    // 1. `externals --json` lists normalized external/stdlib packages with usage counts & files.
+    let (ext_json, _) = parse_cli_json(&["externals", "--json", "--root", root]);
+    assert_eq!(ext_json.get("command").and_then(JsonVal::as_str), Some("externals"));
+    let pkg_map: BTreeMap<String, (usize, Vec<String>)> = ext_json
+        .get("packages")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .map(|p| {
+            let name = p.get("package").and_then(JsonVal::as_str).unwrap().to_string();
+            let count = p.get("count").and_then(JsonVal::as_usize).unwrap();
+            let files = p
+                .get("files")
+                .and_then(JsonVal::as_arr)
+                .unwrap()
+                .iter()
+                .filter_map(JsonVal::as_str)
+                .map(str::to_string)
+                .collect();
+            (name, (count, files))
+        })
+        .collect();
+
+    assert_eq!(
+        pkg_map.get("node:fs"),
+        Some(&(2, vec!["src/app.ts".to_string(), "src/worker.ts".to_string()]))
+    );
+    assert_eq!(
+        pkg_map.get("react"),
+        Some(&(2, vec!["src/app.ts".to_string(), "src/worker.ts".to_string()]))
+    );
+    assert_eq!(
+        pkg_map.get("@acme/design"),
+        Some(&(1, vec!["src/app.ts".to_string()]))
+    );
+    assert_eq!(
+        pkg_map.get("serde"),
+        Some(&(1, vec!["src/lib.rs".to_string()]))
+    );
+    assert_eq!(
+        pkg_map.get("reqwest"),
+        Some(&(1, vec!["src/lib.rs".to_string()]))
+    );
+    assert_eq!(
+        pkg_map.get("requests"),
+        Some(&(1, vec!["src/fetch.py".to_string()]))
+    );
+    assert_eq!(
+        pkg_map.get("net/http"),
+        Some(&(1, vec!["src/server.go".to_string()]))
+    );
+    assert_eq!(
+        pkg_map.get("github.com/acme/sdk"),
+        Some(&(1, vec!["src/server.go".to_string()]))
+    );
+    // Local / broken imports must NEVER leak into `externals`
+    assert!(!pkg_map.contains_key("./util"));
+    assert!(!pkg_map.contains_key("./does-not-exist"));
+    assert!(!pkg_map.contains_key("@/missing-alias"));
+    assert!(!pkg_map.contains_key("crate"));
+    assert!(!pkg_map.contains_key("missing_header.h"));
+
+    // 2. `externals --package <pkg> --json` filters to a single package.
+    let (pkg_only, _) =
+        parse_cli_json(&["externals", "--package", "reqwest", "--json", "--root", root]);
+    assert_eq!(pkg_only.get("package").and_then(JsonVal::as_str), Some("reqwest"));
+    assert_eq!(pkg_only.get("packageCount").and_then(JsonVal::as_usize), Some(1));
+    let pkg_only_arr = pkg_only.get("packages").and_then(JsonVal::as_arr).unwrap();
+    assert_eq!(
+        pkg_only_arr[0].get("files").and_then(JsonVal::as_arr).unwrap()[0].as_str(),
+        Some("src/lib.rs")
+    );
+
+    // 3. `externals <file> --json` scopes to a single file.
+    let (file_ext, _) = parse_cli_json(&["externals", "src/lib.rs", "--json", "--root", root]);
+    assert_eq!(file_ext.get("file").and_then(JsonVal::as_str), Some("src/lib.rs"));
+    assert_eq!(file_ext.get("found").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(file_ext.get("packageCount").and_then(JsonVal::as_usize), Some(2));
+
+    // 4. `unresolved --json` returns only broken local/relative imports with file, line, raw, kind.
+    let (unres_json, _) = parse_cli_json(&["unresolved", "--json", "--root", root]);
+    assert_eq!(unres_json.get("command").and_then(JsonVal::as_str), Some("unresolved"));
+    let unres_items: Vec<(String, usize, String, String)> = unres_json
+        .get("unresolved")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .map(|u| {
+            (
+                u.get("file").and_then(JsonVal::as_str).unwrap().to_string(),
+                u.get("line").and_then(JsonVal::as_usize).unwrap(),
+                u.get("raw").and_then(JsonVal::as_str).unwrap().to_string(),
+                u.get("kind").and_then(JsonVal::as_str).unwrap().to_string(),
+            )
+        })
+        .collect();
+
+    assert!(unres_items.contains(&(
+        "src/app.ts".to_string(),
+        5,
+        "./does-not-exist".to_string(),
+        "js_module".to_string()
+    )));
+    assert!(unres_items.contains(&(
+        "src/app.ts".to_string(),
+        6,
+        "@/missing-alias".to_string(),
+        "js_module".to_string()
+    )));
+    assert!(unres_items.contains(&(
+        "src/lib.rs".to_string(),
+        1,
+        "missing_mod".to_string(),
+        "rust_mod".to_string()
+    )));
+    assert!(unres_items.contains(&(
+        "src/lib.rs".to_string(),
+        4,
+        "crate::ghost_mod::Ghost".to_string(),
+        "rust_use".to_string()
+    )));
+    assert!(unres_items.contains(&(
+        "src/native.cpp".to_string(),
+        2,
+        "missing_header.h".to_string(),
+        "relative_or_path".to_string()
+    )));
+    assert!(unres_items
+        .iter()
+        .any(|(f, _, _, k)| f == "src/fetch.py" && k == "python_from"));
+    // Resolved local imports and external packages must NOT appear in `unresolved`
+    assert!(!unres_items.iter().any(|(_, _, r, _)| r == "./util" || r == "react" || r == "serde::Serialize"));
+
+    // 5. `unresolved <file> --json` scopes to a single file.
+    let (file_unres, _) = parse_cli_json(&["unresolved", "src/app.ts", "--json", "--root", root]);
+    assert_eq!(file_unres.get("count").and_then(JsonVal::as_usize), Some(2));
+
+    // 6. Human summaries render cleanly.
+    let ext_human = run_cli(&["externals", "--root", root]);
+    assert!(ext_human.status.success());
+    let ext_text = String::from_utf8_lossy(&ext_human.stdout);
+    assert!(ext_text.contains("externals:"));
+    assert!(ext_text.contains("node:fs"));
+
+    let unres_human = run_cli(&["unresolved", "--root", root]);
+    assert!(unres_human.status.success());
+    let unres_text = String::from_utf8_lossy(&unres_human.stdout);
+    assert!(unres_text.contains("unresolved:"));
+    assert!(unres_text.contains("./does-not-exist"));
+
+    // 7. Older v1 `graph.json` without `externals`/`unresolved` keys deserializes cleanly with empty defaults.
+    let legacy_v1 = parse_json(
+        r#"{"schema":"crew.code-graph.v1","version":"0.1.0","owner":"crew-graph","builtAt":1,"nodes":[],"edges":[],"fileCache":{},"symbols":{},"stats":{"nodeCount":0,"edgeCount":0,"cycleCount":0,"symbolCount":0}}"#,
+    )
+    .expect("parse legacy v1 json");
+    let loaded = CodeGraph::from_json_val(&legacy_v1).expect("load legacy v1 graph");
+    assert!(loaded.externals.is_empty());
+    assert!(loaded.unresolved.is_empty());
+}

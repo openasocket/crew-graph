@@ -24,7 +24,7 @@
   - Update `format_human_summary` and `help_text()` in `src/query.rs`.
   - Ensure `cargo check --locked` succeeds with zero warnings.
 
-- [ ] Add unit and integration tests for Phase 5 in `tests/graph_tests.rs`:
+- [x] Add unit and integration tests for Phase 5 in `tests/graph_tests.rs`:
   - Test `tsconfig.json` JSONC comments, `baseUrl`, and wildcard `paths` alias resolution (`@core/*` -> `packages/core/src/*`).
   - Test `package.json` workspace cross-package resolution and `Cargo.toml` multi-crate workspace `use other_crate::...` resolution.
   - Test symlink refusal on malicious `tsconfig.json` / `Cargo.toml` / `package.json` symlinks pointing outside `--root`.
