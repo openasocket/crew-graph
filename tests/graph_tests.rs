@@ -1,0 +1,1310 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crew_graph::graph::{
+    build_and_persist, resolve_path_within_root, BuildOptions, GraphError, GRAPH_DIR_NAME,
+    GRAPH_FILE_NAME, GRAPH_REL_PATH,
+};
+use crew_graph::json::{parse_json, JsonVal};
+use crew_graph::lang::scan_source;
+use crew_graph::query::{
+    execute_request, parse_cli_args, CliAction, CliError, MAX_OUTPUT_BYTES,
+};
+use crew_graph::walk::{Language, WalkError, WalkLimits};
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempWorkspace {
+    root: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(label: &str) -> Self {
+        let pid = std::process::id();
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "crew-graph-it-{label}-{pid}-{seq}-{nanos}"
+        ));
+        fs::create_dir_all(&root).expect("create temp workspace");
+        Self { root }
+    }
+
+    fn path(&self) -> &Path {
+        &self.root
+    }
+
+    fn write(&self, rel: &str, content: &str) {
+        let full = self.root.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        fs::write(full, content).expect("write fixture file");
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn bin_path() -> &'static str {
+    env!("CARGO_BIN_EXE_crew-graph")
+}
+
+fn run_cli(args: &[&str]) -> std::process::Output {
+    Command::new(bin_path())
+        .args(args)
+        .output()
+        .expect("spawn crew-graph binary")
+}
+
+fn parse_cli_json(args: &[&str]) -> (JsonVal, usize) {
+    let out = run_cli(args);
+    assert!(
+        out.status.success(),
+        "CLI failed for {:?}\nstdout: {}\nstderr: {}",
+        args,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let byte_len = out.stdout.len();
+    assert!(
+        byte_len <= MAX_OUTPUT_BYTES,
+        "CLI stdout exceeded {MAX_OUTPUT_BYTES} bytes ({byte_len} bytes) for {:?}",
+        args
+    );
+    let text = String::from_utf8(out.stdout).expect("stdout must be valid UTF-8");
+    let parsed = parse_json(text.trim()).expect("stdout must be valid JSON");
+    assert_eq!(
+        parsed.get("ok").and_then(JsonVal::as_bool),
+        Some(true),
+        "expected ok=true in JSON response: {text}"
+    );
+    (parsed, byte_len)
+}
+
+#[test]
+fn all_25_languages_strip_comments_strings_and_extract_imports_and_symbols() {
+    struct LangCase {
+        lang: Language,
+        src: &'static str,
+        expected_imports: &'static [&'static str],
+        forbidden_imports: &'static [&'static str],
+        expected_defs: &'static [&'static str],
+        forbidden_defs: &'static [&'static str],
+    }
+
+    let cases = vec![
+        LangCase {
+            lang: Language::JavaScript,
+            src: r#"
+// import fakeLine from './fake_line.js';
+/* require('./fake_block.js') */
+const decoy = "require('./fake_str.js'); function fakeJs() {}";
+const util = require('./util.cjs');
+import { helper } from './helper.mjs';
+export function runJs() { return helper(util); }
+"#,
+            expected_imports: &["./util.cjs", "./helper.mjs"],
+            forbidden_imports: &["./fake_line.js", "./fake_block.js", "./fake_str.js"],
+            expected_defs: &["runJs"],
+            forbidden_defs: &["fakeJs"],
+        },
+        LangCase {
+            lang: Language::TypeScript,
+            src: r#"
+// import { ghost } from './ghost';
+const s = `import('./fake_tpl')`;
+import type { Config } from './config';
+export { initCore } from './core';
+export interface ServiceSpec { name: string; }
+export class EngineRunner {}
+"#,
+            expected_imports: &["./config", "./core"],
+            forbidden_imports: &["./ghost", "./fake_tpl"],
+            expected_defs: &["ServiceSpec", "EngineRunner"],
+            forbidden_defs: &[],
+        },
+        LangCase {
+            lang: Language::Vue,
+            src: r#"
+<template><div>Vue's template</div></template>
+<!-- <script>import './fake_vue.ts'</script> -->
+<script setup lang="ts">
+// import './fake_vue_comment.ts'
+import Widget from './Widget.vue';
+export function mountVue() { return Widget; }
+</script>
+"#,
+            expected_imports: &["./Widget.vue"],
+            forbidden_imports: &["./fake_vue.ts", "./fake_vue_comment.ts"],
+            expected_defs: &["mountVue"],
+            forbidden_defs: &[],
+        },
+        LangCase {
+            lang: Language::Svelte,
+            src: r#"
+<!-- <script>import './fake_svelte.js'</script> -->
+<script lang="ts">
+/* import './fake_svelte_block.js' */
+import Store from './store.ts';
+export const svelteReady = true;
+</script>
+<main>{svelteReady}</main>
+"#,
+            expected_imports: &["./store.ts"],
+            forbidden_imports: &["./fake_svelte.js", "./fake_svelte_block.js"],
+            expected_defs: &["svelteReady"],
+            forbidden_defs: &[],
+        },
+        LangCase {
+            lang: Language::Astro,
+            src: r#"---
+// import FakeAstro from './fake_astro.astro';
+import BaseLayout from './BaseLayout.astro';
+export const astroTitle = "import './fake_astro_str.js'";
+---
+<BaseLayout><h1>{astroTitle}</h1></BaseLayout>
+"#,
+            expected_imports: &["./BaseLayout.astro"],
+            forbidden_imports: &["./fake_astro.astro", "./fake_astro_str.js"],
+            expected_defs: &["astroTitle"],
+            forbidden_defs: &[],
+        },
+        LangCase {
+            lang: Language::Rust,
+            src: r##"
+// use crate::fake_line;
+/* outer /* nested mod fake_nested; */ */
+const RAW: &str = r#"mod fake_raw; fn fake_rs() {}"#;
+mod engine;
+use crate::engine::Runner;
+pub struct GraphCore;
+pub fn boot_rust() -> Runner { todo!() }
+"##,
+            expected_imports: &["engine", "crate::engine::Runner"],
+            forbidden_imports: &["crate::fake_line", "fake_nested", "fake_raw"],
+            expected_defs: &["GraphCore", "boot_rust"],
+            forbidden_defs: &["fake_rs"],
+        },
+        LangCase {
+            lang: Language::Python,
+            src: r#"
+"""
+import fake_docstring
+def fake_py(): pass
+"""
+# from .fake_comment import ghost
+from .utils import clean
+import pkg.core
+async def run_py():
+    return clean()
+class PyWorker:
+    pass
+"#,
+            expected_imports: &["utils", "pkg.core"],
+            forbidden_imports: &["fake_docstring", "fake_comment"],
+            expected_defs: &["run_py", "PyWorker"],
+            forbidden_defs: &["fake_py"],
+        },
+        LangCase {
+            lang: Language::Go,
+            src: r#"
+package service
+// import "fake/comment"
+/* import "fake/block" */
+import (
+    "fmt"
+    "example.com/app/internal/store"
+)
+const note = `import "fake/raw"`
+type GoEngine struct{}
+func RunGo() { fmt.Println(store.Name) }
+"#,
+            expected_imports: &["fmt", "example.com/app/internal/store"],
+            forbidden_imports: &["fake/comment", "fake/block", "fake/raw"],
+            expected_defs: &["GoEngine", "RunGo"],
+            forbidden_defs: &[],
+        },
+        LangCase {
+            lang: Language::Java,
+            src: r#"
+package com.example.app;
+// import com.example.FakeLine;
+/* import com.example.FakeBlock; */
+import com.example.core.JavaCore;
+public class JavaApp {
+    String s = "import com.example.FakeStr;";
+    public void start() {}
+}
+"#,
+            expected_imports: &["com.example.core.JavaCore"],
+            forbidden_imports: &[
+                "com.example.FakeLine",
+                "com.example.FakeBlock",
+                "com.example.FakeStr",
+            ],
+            expected_defs: &["JavaApp"],
+            forbidden_defs: &[],
+        },
+        LangCase {
+            lang: Language::Kotlin,
+            src: r#"
+package com.example.kt
+/* outer /* nested import com.example.FakeKt */ */
+import com.example.kt.KtHelper
+object KtRegistry
+fun launchKt() = KtHelper()
+"#,
+            expected_imports: &["com.example.kt.KtHelper"],
+            forbidden_imports: &["com.example.FakeKt"],
+            expected_defs: &["KtRegistry", "launchKt"],
+            forbidden_defs: &[],
+        },
+        LangCase {
+            lang: Language::Scala,
+            src: r#"
+package com.example.sc
+// import com.example.FakeScala
+import com.example.sc.ScalaCore
+trait ScalaService
+def runScala(): Unit = ()
+"#,
+            expected_imports: &["com.example.sc.ScalaCore"],
+            forbidden_imports: &["com.example.FakeScala"],
+            expected_defs: &["ScalaService", "runScala"],
+            forbidden_defs: &[],
+        },
+        LangCase {
+            lang: Language::C,
+            src: r#"
+// #include "fake_c_line.h"
+/* #include "fake_c_block.h" */
+#include "core_c.h"
+struct CNode { int id; };
+int run_c(void) { return 0; }
+"#,
+            expected_imports: &["core_c.h"],
+            forbidden_imports: &["fake_c_line.h", "fake_c_block.h"],
+            expected_defs: &["CNode", "run_c"],
+            forbidden_defs: &[],
+        },
+        LangCase {
+            lang: Language::Cpp,
+            src: r#"
+// #include "fake_cpp.hpp"
+#include "engine/cpp_core.hpp"
+class CppGraph {
+public:
+    int count;
+};
+int run_cpp() { return 1; }
+"#,
+            expected_imports: &["engine/cpp_core.hpp"],
+            forbidden_imports: &["fake_cpp.hpp"],
+            expected_defs: &["CppGraph", "run_cpp"],
+            forbidden_defs: &[],
+        },
+        LangCase {
+            lang: Language::ObjC,
+            src: r#"
+/* #import "FakeObjC.h" */
+#import "ObjCCore.h"
+@interface ObjCRunner
+@end
+"#,
+            expected_imports: &["ObjCCore.h"],
+            forbidden_imports: &["FakeObjC.h"],
+            expected_defs: &["ObjCRunner"],
+            forbidden_defs: &[],
+        },
+        LangCase {
+            lang: Language::CSharp,
+            src: r#"
+// using Fake.Namespace;
+namespace App.Runner;
+using App.Core;
+public record CSharpEvent(string Id);
+public class CSharpEngine {}
+"#,
+            expected_imports: &["App.Core"],
+            forbidden_imports: &["Fake.Namespace"],
+            expected_defs: &["CSharpEvent", "CSharpEngine"],
+            forbidden_defs: &[],
+        },
+        LangCase {
+            lang: Language::Ruby,
+            src: r#"
+# require_relative './fake_ruby'
+msg = "require './fake_ruby_str'"
+require_relative './ruby_core'
+module RubyApp
+  class RubyRunner
+    def execute
+      msg
+    end
+  end
+end
+"#,
+            expected_imports: &["./ruby_core"],
+            forbidden_imports: &["./fake_ruby", "./fake_ruby_str"],
+            expected_defs: &["RubyApp", "RubyRunner", "execute"],
+            forbidden_defs: &[],
+        },
+        LangCase {
+            lang: Language::Php,
+            src: r#"<?php
+// use App\Fake\Ghost;
+/* require_once './fake_php.php'; */
+namespace App\Http;
+use App\Core\PhpAuth;
+require_once './bootstrap.php';
+class PhpController {
+    function handle() {}
+}
+"#,
+            expected_imports: &["App\\Core\\PhpAuth", "./bootstrap.php"],
+            forbidden_imports: &["App\\Fake\\Ghost", "./fake_php.php"],
+            expected_defs: &["PhpController", "handle"],
+            forbidden_defs: &[],
+        },
+        LangCase {
+            lang: Language::Swift,
+            src: r#"
+/* nested /* import FakeSwift */ */
+import SwiftCore
+protocol SwiftRunnable {}
+struct SwiftEngine: SwiftRunnable {}
+func bootSwift() {}
+"#,
+            expected_imports: &["SwiftCore"],
+            forbidden_imports: &["FakeSwift"],
+            expected_defs: &["SwiftRunnable", "SwiftEngine", "bootSwift"],
+            forbidden_defs: &[],
+        },
+        LangCase {
+            lang: Language::Dart,
+            src: r#"
+// import 'fake_dart.dart';
+import 'package:demo/core/dart_core.dart';
+export 'widgets/dart_card.dart';
+class DartApp {}
+mixin DartMixin {}
+"#,
+            expected_imports: &["package:demo/core/dart_core.dart", "widgets/dart_card.dart"],
+            forbidden_imports: &["fake_dart.dart"],
+            expected_defs: &["DartApp", "DartMixin"],
+            forbidden_defs: &[],
+        },
+        LangCase {
+            lang: Language::Elixir,
+            src: r#"
+defmodule Demo.Web do
+  # alias Demo.FakeLine
+  @doc """
+  alias Demo.FakeDoc
+  """
+  alias Demo.Core.Worker
+  def run_ex(), do: Worker
+end
+"#,
+            expected_imports: &["Demo.Core.Worker"],
+            forbidden_imports: &["Demo.FakeLine", "Demo.FakeDoc"],
+            expected_defs: &["Demo.Web", "run_ex"],
+            forbidden_defs: &[],
+        },
+        LangCase {
+            lang: Language::Zig,
+            src: r#"
+// const fake = @import("./fake.zig");
+const util = @import("./zig_util.zig");
+pub const ZigNode = struct { id: u32 };
+pub fn runZig() void {}
+"#,
+            expected_imports: &["./zig_util.zig"],
+            forbidden_imports: &["./fake.zig"],
+            expected_defs: &["ZigNode", "runZig"],
+            forbidden_defs: &[],
+        },
+        LangCase {
+            lang: Language::Lua,
+            src: r#"
+--[[
+  require("fake.lua.block")
+]]
+-- dofile("fake_lua_line.lua")
+local core = require("app.lua_core")
+dofile("scripts/lua_init.lua")
+function start_lua() return core end
+"#,
+            expected_imports: &["app.lua_core", "scripts/lua_init.lua"],
+            forbidden_imports: &["fake.lua.block", "fake_lua_line.lua"],
+            expected_defs: &["start_lua"],
+            forbidden_defs: &[],
+        },
+        LangCase {
+            lang: Language::Shell,
+            src: r#"#!/usr/bin/env bash
+# source ./fake_shell.sh
+echo "source ./fake_quoted.sh"
+source ./lib/sh_common.sh
+. ./lib/sh_env.sh
+deploy_service() {
+  echo "ok"
+}
+"#,
+            expected_imports: &["./lib/sh_common.sh", "./lib/sh_env.sh"],
+            forbidden_imports: &["./fake_shell.sh", "./fake_quoted.sh"],
+            expected_defs: &["deploy_service"],
+            forbidden_defs: &[],
+        },
+        LangCase {
+            lang: Language::Protobuf,
+            src: r#"
+// import "fake_proto.proto";
+syntax = "proto3";
+package api.v1;
+import "common/shared.proto";
+message PingRequest { string id = 1; }
+service PingService {
+  rpc Ping(PingRequest) returns (PingRequest);
+}
+"#,
+            expected_imports: &["common/shared.proto"],
+            forbidden_imports: &["fake_proto.proto"],
+            expected_defs: &["PingRequest", "PingService", "Ping"],
+            forbidden_defs: &[],
+        },
+        LangCase {
+            lang: Language::Terraform,
+            src: r#"
+# module "fake_mod" { source = "./modules/fake" }
+/* module "fake_block" { source = "./modules/fake_block" } */
+module "network" {
+  source = "./modules/network"
+}
+resource "aws_vpc" "main" {}
+output "vpc_arn" { value = module.network.arn }
+"#,
+            expected_imports: &["./modules/network"],
+            forbidden_imports: &["./modules/fake", "./modules/fake_block"],
+            expected_defs: &["network", "aws_vpc.main"],
+            forbidden_defs: &["fake_mod", "fake_block"],
+        },
+    ];
+
+    // Confirm we covered all 25 distinct Language variants.
+    let covered: BTreeSet<Language> = cases.iter().map(|c| c.lang).collect();
+    assert_eq!(covered.len(), 25, "test matrix must cover all 25 languages");
+
+    for case in cases {
+        let scanned = scan_source(case.lang, case.src);
+        let imports: Vec<&str> = scanned.imports.iter().map(|i| i.raw.as_str()).collect();
+        let defs: Vec<&str> = scanned.definitions.iter().map(|d| d.name.as_str()).collect();
+
+        for expected in case.expected_imports {
+            assert!(
+                imports.contains(expected),
+                "{:?}: missing expected import {:?}; got {:?}",
+                case.lang,
+                expected,
+                imports
+            );
+        }
+        for forbidden in case.forbidden_imports {
+            assert!(
+                !imports.contains(forbidden),
+                "{:?}: comment/string decoy import {:?} leaked into {:?}",
+                case.lang,
+                forbidden,
+                imports
+            );
+        }
+        for expected in case.expected_defs {
+            assert!(
+                defs.contains(expected),
+                "{:?}: missing expected definition {:?}; got {:?}",
+                case.lang,
+                expected,
+                defs
+            );
+        }
+        for forbidden in case.forbidden_defs {
+            assert!(
+                !defs.contains(forbidden),
+                "{:?}: comment/string decoy definition {:?} leaked into {:?}",
+                case.lang,
+                forbidden,
+                defs
+            );
+        }
+    }
+}
+
+#[test]
+fn end_to_end_polyglot_workspace_resolves_edges_and_reports_all_languages() {
+    let ws = TempWorkspace::new("polyglot");
+
+    // 25 languages, each with at least one file and local edges across major stacks.
+    ws.write("web/app.js", "import { fmt } from './fmt.ts';\nexport function bootJs() { return fmt(); }\n");
+    ws.write("web/fmt.ts", "export function fmt(): string { return 'ok'; }\n");
+    ws.write("web/App.vue", "<script setup lang=\"ts\">\nimport { fmt } from './fmt.ts';\nexport const vueOk = fmt();\n</script>\n");
+    ws.write("web/Panel.svelte", "<script lang=\"ts\">\nimport { fmt } from './fmt.ts';\nexport const svelteOk = fmt();\n</script>\n");
+    ws.write("web/Page.astro", "---\nimport { fmt } from './fmt.ts';\nexport const astroOk = fmt();\n---\n<p>{astroOk}</p>\n");
+    ws.write("rs/lib.rs", "mod core_mod;\npub fn rs_entry() { core_mod::work(); }\n");
+    ws.write("rs/core_mod.rs", "pub fn work() {}\n");
+    ws.write("py/app.py", "from .helper import py_helper\ndef py_main():\n    return py_helper()\n");
+    ws.write("py/helper.py", "def py_helper():\n    return 1\n");
+    ws.write("go/cmd/main.go", "package main\nimport \"example.com/poly/go/pkg\"\nfunc main() { pkg.GoHelp() }\n");
+    ws.write("go/pkg/help.go", "package pkg\nfunc GoHelp() {}\n");
+    ws.write("jvm/src/main/java/com/acme/App.java", "package com.acme;\nimport com.acme.Core;\npublic class App {}\n");
+    ws.write("jvm/src/main/java/com/acme/Core.java", "package com.acme;\npublic class Core {}\n");
+    ws.write("jvm/src/main/kotlin/com/acme/KtMain.kt", "package com.acme\nfun ktMain() {}\n");
+    ws.write("jvm/src/main/scala/com/acme/ScMain.scala", "package com.acme\nobject ScMain\n");
+    ws.write("native_c/main.c", "#include \"util.h\"\nint main(void) { return 0; }\n");
+    ws.write("native_c/util.h", "int c_util(void);\n");
+    ws.write("native_cpp/app.cpp", "#include \"engine.hpp\"\nint cpp_main() { return 0; }\n");
+    ws.write("native_cpp/engine.hpp", "class CppEngine {};\n");
+    ws.write("objc/Main.m", "#import \"../native_c/util.h\"\n@interface ObjcApp\n@end\n");
+    ws.write("cs/Program.cs", "namespace Demo;\npublic class Program {}\n");
+    ws.write("rb/main.rb", "require_relative './lib'\nclass RbMain; end\n");
+    ws.write("rb/lib.rb", "module RbLib; end\n");
+    ws.write("php/src/Index.php", "<?php\nrequire_once './Helper.php';\nclass Index {}\n");
+    ws.write("php/src/Helper.php", "<?php\nclass Helper {}\n");
+    ws.write("swift/App.swift", "struct SwiftApp {}\n");
+    ws.write("dart/lib/main.dart", "import 'package:poly/util.dart';\nclass DartMain {}\n");
+    ws.write("dart/lib/util.dart", "class DartUtil {}\n");
+    ws.write("elixir/lib/demo/web.ex", "defmodule Demo.Web do\n  alias Demo.Core\nend\n");
+    ws.write("elixir/lib/demo/core.ex", "defmodule Demo.Core do\nend\n");
+    ws.write("zig/main.zig", "const u = @import(\"./util.zig\");\npub fn main() void {}\n");
+    ws.write("zig/util.zig", "pub fn help() void {}\n");
+    ws.write("lua/init.lua", "local c = require(\"config\")\nfunction lua_main() return c end\n");
+    ws.write("lua/config.lua", "return {}\n");
+    ws.write("scripts/deploy.sh", "#!/usr/bin/env bash\nsource ./common.sh\ndeploy() { :; }\n");
+    ws.write("scripts/common.sh", "#!/usr/bin/env bash\ncommon_fn() { :; }\n");
+    ws.write("proto/api.proto", "syntax = \"proto3\";\nimport \"common.proto\";\nmessage Req {}\n");
+    ws.write("proto/common.proto", "syntax = \"proto3\";\nmessage Shared {}\n");
+    ws.write("infra/main.tf", "module \"vpc\" {\n  source = \"./modules/vpc\"\n}\n");
+    ws.write("infra/modules/vpc/main.tf", "resource \"aws_vpc\" \"this\" {}\n");
+
+    let graph = build_and_persist(ws.path(), BuildOptions::default()).expect("build polyglot");
+
+    // All 25 language identifiers must appear in `by_language`.
+    assert_eq!(
+        graph.stats.by_language.len(),
+        25,
+        "expected all 25 languages in stats.by_language; got {:?}",
+        graph.stats.by_language
+    );
+
+    let edge_set: BTreeSet<(&str, &str)> = graph
+        .edges
+        .iter()
+        .map(|e| (e.from.as_str(), e.to.as_str()))
+        .collect();
+
+    let expected_edges = [
+        ("web/app.js", "web/fmt.ts"),
+        ("web/App.vue", "web/fmt.ts"),
+        ("web/Panel.svelte", "web/fmt.ts"),
+        ("web/Page.astro", "web/fmt.ts"),
+        ("rs/lib.rs", "rs/core_mod.rs"),
+        ("py/app.py", "py/helper.py"),
+        ("go/cmd/main.go", "go/pkg/help.go"),
+        (
+            "jvm/src/main/java/com/acme/App.java",
+            "jvm/src/main/java/com/acme/Core.java",
+        ),
+        ("native_c/main.c", "native_c/util.h"),
+        ("native_cpp/app.cpp", "native_cpp/engine.hpp"),
+        ("objc/Main.m", "native_c/util.h"),
+        ("rb/main.rb", "rb/lib.rb"),
+        ("php/src/Index.php", "php/src/Helper.php"),
+        ("dart/lib/main.dart", "dart/lib/util.dart"),
+        ("elixir/lib/demo/web.ex", "elixir/lib/demo/core.ex"),
+        ("zig/main.zig", "zig/util.zig"),
+        ("lua/init.lua", "lua/config.lua"),
+        ("scripts/deploy.sh", "scripts/common.sh"),
+        ("proto/api.proto", "proto/common.proto"),
+        ("infra/main.tf", "infra/modules/vpc/main.tf"),
+    ];
+
+    for edge in expected_edges {
+        assert!(
+            edge_set.contains(&edge),
+            "missing expected resolved edge {:?}; edges={:?}",
+            edge,
+            edge_set
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_refusal_on_root_subdirs_files_graph_store_and_out_path() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let ws = TempWorkspace::new("symlinks");
+    let outside = TempWorkspace::new("outside");
+
+    ws.write("src/real.ts", "export const ok = 1;\n");
+    outside.write("secret.ts", "export const leakedSecret = 'nope';\n");
+    outside.write("victim.json", "{\"original\":true}\n");
+
+    // 1. Symlinked `--root` must be refused by library and CLI binary.
+    let link_root = outside.path().join("linked-root");
+    symlink(ws.path(), &link_root).expect("create symlink root");
+    let root_err = build_and_persist(&link_root, BuildOptions::default()).unwrap_err();
+    assert!(matches!(root_err, GraphError::Walk(WalkError::SymlinkRefused(_))));
+
+    let cli_root_out = run_cli(&["build", "--json", "--root", link_root.to_str().unwrap()]);
+    assert!(!cli_root_out.status.success(), "CLI must refuse symlink --root");
+
+    // 2. Symlinked ancestor of `--root` must also be refused.
+    let nested_under_link = link_root.join("src");
+    let anc_err = build_and_persist(&nested_under_link, BuildOptions::default()).unwrap_err();
+    assert!(matches!(anc_err, GraphError::Walk(WalkError::SymlinkRefused(_))));
+
+    // 3. Symlinked subdirectory and symlinked source file inside `--root` must be skipped,
+    //    never traversed or indexed.
+    symlink(outside.path(), ws.path().join("src/linked_dir")).expect("symlink subdir");
+    symlink(
+        outside.path().join("secret.ts"),
+        ws.path().join("src/linked_file.ts"),
+    )
+    .expect("symlink file");
+
+    let g = build_and_persist(ws.path(), BuildOptions::default()).expect("build skipping symlinks");
+    assert_eq!(g.stats.node_count, 1, "only src/real.ts should be indexed");
+    assert_eq!(g.nodes[0].file, "src/real.ts");
+    assert!(
+        g.stats.walk.skipped_symlinks >= 2,
+        "expected >= 2 skipped symlinks, got {}",
+        g.stats.walk.skipped_symlinks
+    );
+    assert!(
+        !g.symbols.contains_key("leakedSecret"),
+        "outside symlink target must never be read"
+    );
+
+    // Verify `.crew/graph.json` is persisted with 0600 mode.
+    let graph_file = ws.path().join(GRAPH_DIR_NAME).join(GRAPH_FILE_NAME);
+    let mode = fs::symlink_metadata(&graph_file)
+        .expect("stat graph.json")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "graph.json must have 0600 permissions");
+
+    // 4. Symlinked `--out` file must be refused and victim outside must remain untouched.
+    let out_link = ws.path().join("reports");
+    fs::create_dir_all(&out_link).unwrap();
+    symlink(outside.path().join("victim.json"), out_link.join("out.json")).unwrap();
+    let cli_out_link = run_cli(&[
+        "stats",
+        "--json",
+        "--root",
+        ws.path().to_str().unwrap(),
+        "--out",
+        "reports/out.json",
+    ]);
+    assert!(
+        !cli_out_link.status.success(),
+        "CLI must refuse symlinked --out target"
+    );
+    assert_eq!(
+        fs::read_to_string(outside.path().join("victim.json")).unwrap(),
+        "{\"original\":true}\n"
+    );
+
+    // 5. Symlinked `.crew/graph.json` must be refused on rebuild.
+    fs::remove_file(&graph_file).unwrap();
+    symlink(outside.path().join("victim.json"), &graph_file).unwrap();
+    let file_err = build_and_persist(ws.path(), BuildOptions::default()).unwrap_err();
+    assert!(matches!(file_err, GraphError::Walk(WalkError::SymlinkRefused(_))));
+    assert_eq!(
+        fs::read_to_string(outside.path().join("victim.json")).unwrap(),
+        "{\"original\":true}\n"
+    );
+
+    // 6. Symlinked `.crew` directory itself must be refused.
+    fs::remove_dir_all(ws.path().join(GRAPH_DIR_NAME)).unwrap();
+    symlink(outside.path(), ws.path().join(GRAPH_DIR_NAME)).unwrap();
+    let dir_err = build_and_persist(ws.path(), BuildOptions::default()).unwrap_err();
+    assert!(matches!(dir_err, GraphError::Walk(WalkError::SymlinkRefused(_))));
+}
+
+#[test]
+fn path_traversal_and_protected_out_path_are_rejected() {
+    let ws = TempWorkspace::new("traversal");
+    ws.write("src/a.ts", "export const a = 1;\n");
+
+    assert!(matches!(
+        resolve_path_within_root(ws.path(), "../outside.ts"),
+        Err(WalkError::PathTraversal(_))
+    ));
+    assert!(matches!(
+        resolve_path_within_root(ws.path(), "src/../../outside.ts"),
+        Err(WalkError::PathTraversal(_))
+    ));
+
+    // CLI rejects traversal in target file and `--out`, and rejects overwriting graph.json.
+    for bad_args in [
+        vec!["deps", "../outside.ts", "--json"],
+        vec!["rdeps", "src/../../outside.ts", "--json"],
+        vec!["blast-radius", "../outside.ts", "--json"],
+        vec!["stats", "--json", "--out", "../escape.json"],
+        vec!["stats", "--json", "--out", GRAPH_REL_PATH],
+    ] {
+        let mut full = bad_args;
+        full.push("--root");
+        full.push(ws.path().to_str().unwrap());
+        let out = run_cli(&full);
+        assert!(
+            !out.status.success(),
+            "expected failure for {:?}, stdout={}",
+            full,
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+
+#[test]
+fn incremental_rebuild_cache_hits_modified_rescan_deleted_prune_and_force() {
+    let ws = TempWorkspace::new("incremental");
+    ws.write("src/a.ts", "import { b } from './b';\nexport function fnA() { return b(); }\n");
+    ws.write("src/b.ts", "import { c } from './c';\nexport function b() { return c(); }\n");
+    ws.write("src/c.ts", "export function c() { return 1; }\n");
+    ws.write("src/obsolete.ts", "export const oldOnly = true;\n");
+
+    // 1. Cold build
+    let g1 = build_and_persist(ws.path(), BuildOptions::default()).expect("cold build");
+    assert_eq!(g1.stats.node_count, 4);
+    assert_eq!(g1.stats.cache_hits, 0);
+    assert_eq!(g1.stats.rescanned, 4);
+    assert!(g1.symbols.contains_key("oldOnly"));
+
+    // 2. Warm rebuild with zero changes -> 4/4 cache hits
+    let g2 = build_and_persist(ws.path(), BuildOptions::default()).expect("warm build");
+    assert_eq!(g2.stats.node_count, 4);
+    assert_eq!(g2.stats.cache_hits, 4);
+    assert_eq!(g2.stats.rescanned, 0);
+
+    // 3. Modify 1 file (different size) -> 3 cache hits, 1 rescan
+    ws.write(
+        "src/c.ts",
+        "export function c() { return 42; }\nexport const newlyAddedSymbol = 'fresh';\n",
+    );
+    let g3 = build_and_persist(ws.path(), BuildOptions::default()).expect("modified build");
+    assert_eq!(g3.stats.cache_hits, 3);
+    assert_eq!(g3.stats.rescanned, 1);
+    assert!(g3.symbols.contains_key("newlyAddedSymbol"));
+
+    // 4. Delete obsolete file + add new file -> 3 cache hits, 1 rescan, obsolete pruned
+    fs::remove_file(ws.path().join("src/obsolete.ts")).unwrap();
+    ws.write("src/d.ts", "import { fnA } from './a';\nexport function fnD() { return fnA(); }\n");
+    let g4 = build_and_persist(ws.path(), BuildOptions::default()).expect("add+delete build");
+    assert_eq!(g4.stats.node_count, 4);
+    assert_eq!(g4.stats.cache_hits, 3);
+    assert_eq!(g4.stats.rescanned, 1);
+    assert!(g4.node("src/obsolete.ts").is_none());
+    assert!(!g4.symbols.contains_key("oldOnly"));
+    assert!(g4.symbols.contains_key("fnD"));
+
+    // 5. Force rebuild ignores cache completely
+    let g5 = build_and_persist(
+        ws.path(),
+        BuildOptions {
+            force: true,
+            limits: WalkLimits::default(),
+            owner: None,
+        },
+    )
+    .expect("force build");
+    assert_eq!(g5.stats.cache_hits, 0);
+    assert_eq!(g5.stats.rescanned, 4);
+}
+
+#[test]
+fn cycles_instability_bounded_blast_radius_and_symbol_lookup_via_cli() {
+    let ws = TempWorkspace::new("algorithms");
+    // Cycle 1: a -> b -> c -> a
+    ws.write("src/a.ts", "import { stepB } from './b';\nexport function stepA() { return stepB(); }\n");
+    ws.write("src/b.ts", "import { stepC } from './c';\nimport { sharedUtil } from './leaf';\nexport function stepB() { return stepC() + sharedUtil(); }\n");
+    ws.write("src/c.ts", "import { stepA } from './a';\nexport function stepC() { return stepA(); }\n");
+    // Self-loop: loop.ts -> loop.ts
+    ws.write("src/loop.ts", "import { selfFn } from './loop';\nexport function selfFn() { return selfFn(); }\n");
+    // Acyclic chain feeding into cycle: top -> mid -> a, and leaf <- b
+    ws.write("src/top.ts", "import { runMid } from './mid';\nexport function runTop() { return runMid(); }\n");
+    ws.write("src/mid.ts", "import { stepA } from './a';\nimport { sharedUtil } from './leaf';\nexport function runMid() { return stepA() + sharedUtil(); }\n");
+    ws.write("src/leaf.ts", "export function sharedUtil() { return 7; }\nexport function sharedUtilExtra() { return 8; }\n");
+
+    let root = ws.path().to_str().unwrap();
+
+    // Build via CLI
+    let (build_json, _) = parse_cli_json(&["build", "--json", "--root", root]);
+    assert_eq!(build_json.get("nodeCount").and_then(JsonVal::as_usize), Some(7));
+    assert_eq!(build_json.get("cycleCount").and_then(JsonVal::as_usize), Some(2));
+
+    // Cycles via CLI: 3-node SCC + 1 self-loop
+    let (cycles_json, _) = parse_cli_json(&["cycles", "--json", "--root", root]);
+    let cycles = cycles_json.get("cycles").and_then(JsonVal::as_arr).unwrap();
+    assert_eq!(cycles.len(), 2);
+    assert_eq!(cycles[0].get("kind").and_then(JsonVal::as_str), Some("scc"));
+    assert_eq!(cycles[0].get("size").and_then(JsonVal::as_usize), Some(3));
+    assert_eq!(cycles[1].get("kind").and_then(JsonVal::as_str), Some("self-loop"));
+    assert_eq!(cycles[1].get("size").and_then(JsonVal::as_usize), Some(1));
+
+    // Deps & rdeps
+    let (deps_json, _) = parse_cli_json(&["deps", "src/mid.ts", "--json", "--root", root]);
+    let deps: Vec<&str> = deps_json
+        .get("dependencies")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert_eq!(deps, vec!["src/a.ts", "src/leaf.ts"]);
+
+    let (rdeps_json, _) = parse_cli_json(&["rdeps", "src/leaf.ts", "--json", "--root", root]);
+    let rdeps: Vec<&str> = rdeps_json
+        .get("dependents")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert_eq!(rdeps, vec!["src/b.ts", "src/mid.ts"]);
+    assert_eq!(rdeps_json.get("instability").and_then(JsonVal::as_f64), Some(0.0));
+
+    // Bounded blast-radius at depth=1 vs depth=2 on `src/leaf.ts`
+    let (br1_json, _) = parse_cli_json(&[
+        "blast-radius",
+        "src/leaf.ts",
+        "--depth",
+        "1",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(br1_json.get("maxDepth").and_then(JsonVal::as_usize), Some(1));
+    assert_eq!(br1_json.get("downstreamCount").and_then(JsonVal::as_usize), Some(0));
+    let up1: Vec<&str> = br1_json
+        .get("upstream")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert_eq!(up1, vec!["src/b.ts", "src/mid.ts"]);
+
+    let (br2_json, _) = parse_cli_json(&[
+        "blast-radius",
+        "src/leaf.ts",
+        "--depth",
+        "2",
+        "--json",
+        "--root",
+        root,
+    ]);
+    let up2: Vec<&str> = br2_json
+        .get("upstream")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert!(up2.contains(&"src/a.ts"), "depth=2 should reach src/a.ts via src/b.ts");
+    assert!(up2.contains(&"src/top.ts"), "depth=2 should reach src/top.ts via src/mid.ts");
+
+    // Symbol lookup returns definitions, exports, references, and partial matches
+    let (sym_json, _) = parse_cli_json(&["symbol", "sharedUtil", "--json", "--root", root]);
+    assert_eq!(sym_json.get("definitionCount").and_then(JsonVal::as_usize), Some(1));
+    let exported_by: Vec<&str> = sym_json
+        .get("exportedBy")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert_eq!(exported_by, vec!["src/leaf.ts"]);
+
+    let referenced_in: Vec<&str> = sym_json
+        .get("referencedIn")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert!(referenced_in.contains(&"src/b.ts"));
+    assert!(referenced_in.contains(&"src/mid.ts"));
+
+    let partials: Vec<&str> = sym_json
+        .get("partialMatches")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert!(partials.contains(&"sharedUtilExtra"));
+}
+
+#[test]
+fn cli_stdout_never_exceeds_8192_utf8_bytes_on_large_synthetic_graph() {
+    let ws = TempWorkspace::new("large-budget");
+
+    // Build a large synthetic graph (~260 files):
+    // - 1 central hub imported by 180 caller modules AND importing 60 leaf modules
+    // - 25 distinct 2-node cycles to bloat `cycles` output
+    // - Shared symbol `megaToken` referenced across 180 files
+    let mut hub_src = String::new();
+    for i in 0..60 {
+        let leaf_path = format!(
+            "packages/service_layer_{i:03}/components/leaf_component_{i:03}.ts"
+        );
+        ws.write(
+            &leaf_path,
+            &format!("export function leafFn_{i:03}() {{ return {i}; }}\n"),
+        );
+        hub_src.push_str(&format!(
+            "import {{ leafFn_{i:03} }} from '../packages/service_layer_{i:03}/components/leaf_component_{i:03}';\n"
+        ));
+    }
+    hub_src.push_str("export function megaToken() { return leafFn_000(); }\n");
+    ws.write("core/central_hub_orchestrator.ts", &hub_src);
+
+    for i in 0..180 {
+        let caller_path = format!(
+            "features/domain_area_{i:03}/handlers/request_handler_module_{i:03}.ts"
+        );
+        ws.write(
+            &caller_path,
+            &format!(
+                "import {{ megaToken }} from '../../../core/central_hub_orchestrator';\nexport function handle_{i:03}() {{ return megaToken(); }}\n"
+            ),
+        );
+    }
+
+    for i in 0..25 {
+        ws.write(
+            &format!("cycles/ring_{i:03}_alpha_long_module_name.ts"),
+            &format!(
+                "import {{ beta_{i:03} }} from './ring_{i:03}_beta_long_module_name';\nexport function alpha_{i:03}() {{ return beta_{i:03}(); }}\n"
+            ),
+        );
+        ws.write(
+            &format!("cycles/ring_{i:03}_beta_long_module_name.ts"),
+            &format!(
+                "import {{ alpha_{i:03} }} from './ring_{i:03}_alpha_long_module_name';\nexport function beta_{i:03}() {{ return alpha_{i:03}(); }}\n"
+            ),
+        );
+    }
+
+    let root = ws.path().to_str().unwrap();
+
+    // Every JSON subcommand must fit strictly within <= 8192 UTF-8 bytes.
+    let commands: Vec<Vec<&str>> = vec![
+        vec!["build", "--json", "--root", root],
+        vec!["stats", "--json", "--root", root],
+        vec!["deps", "core/central_hub_orchestrator.ts", "--json", "--root", root],
+        vec![
+            "rdeps",
+            "core/central_hub_orchestrator.ts",
+            "--json",
+            "--out",
+            "reports/full-rdeps.json",
+            "--root",
+            root,
+        ],
+        vec![
+            "blast-radius",
+            "core/central_hub_orchestrator.ts",
+            "--depth",
+            "4",
+            "--json",
+            "--out",
+            "reports/full-blast.json",
+            "--root",
+            root,
+        ],
+        vec!["cycles", "--json", "--root", root],
+        vec!["symbol", "megaToken", "--json", "--root", root],
+        vec!["rdeps", "core/central_hub_orchestrator.ts", "--top", "5", "--json", "--root", root],
+    ];
+
+    let mut rdeps_json_opt = None;
+    let mut blast_json_opt = None;
+    for args in &commands {
+        let (parsed, byte_len) = parse_cli_json(args);
+        assert!(byte_len <= MAX_OUTPUT_BYTES);
+        if args[0] == "rdeps" && args.contains(&"--out") {
+            rdeps_json_opt = Some(parsed);
+        } else if args[0] == "blast-radius" {
+            blast_json_opt = Some(parsed);
+        }
+    }
+
+    // `rdeps` on a 180-dependent hub MUST trigger truncation and write full untruncated `--out`.
+    let rdeps_compact = rdeps_json_opt.expect("rdeps response");
+    assert_eq!(
+        rdeps_compact.get("truncated").and_then(JsonVal::as_bool),
+        Some(true),
+        "180-item rdeps must compact and set truncated=true"
+    );
+    let omitted = rdeps_compact
+        .get("omitted")
+        .and_then(JsonVal::as_usize)
+        .unwrap_or(0);
+    assert!(omitted > 0, "omitted must be > 0 when truncated");
+    assert_eq!(
+        rdeps_compact.get("fullReportPath").and_then(JsonVal::as_str),
+        Some("reports/full-rdeps.json")
+    );
+
+    let full_rdeps_text =
+        fs::read_to_string(ws.path().join("reports/full-rdeps.json")).expect("read full report");
+    let full_rdeps = parse_json(&full_rdeps_text).expect("valid full report JSON");
+    assert_eq!(
+        full_rdeps
+            .get("dependents")
+            .and_then(JsonVal::as_arr)
+            .map(<[JsonVal]>::len),
+        Some(180),
+        "full --out report must contain all 180 untruncated dependents"
+    );
+
+    // `blast-radius` on 180 upstream + 60 downstream MUST also compact cleanly with fullReportPath.
+    let blast_compact = blast_json_opt.expect("blast-radius response");
+    assert_eq!(
+        blast_compact.get("truncated").and_then(JsonVal::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        blast_compact.get("fullReportPath").and_then(JsonVal::as_str),
+        Some("reports/full-blast.json")
+    );
+    let full_blast = parse_json(
+        &fs::read_to_string(ws.path().join("reports/full-blast.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        full_blast
+            .get("upstream")
+            .and_then(JsonVal::as_arr)
+            .map(<[JsonVal]>::len),
+        Some(180)
+    );
+    assert_eq!(
+        full_blast
+            .get("downstream")
+            .and_then(JsonVal::as_arr)
+            .map(<[JsonVal]>::len),
+        Some(60)
+    );
+
+    // Human-readable output (without --json) must also stay <= 8192 bytes.
+    let human_out = run_cli(&["rdeps", "core/central_hub_orchestrator.ts", "--root", root]);
+    assert!(human_out.status.success());
+    assert!(human_out.stdout.len() <= MAX_OUTPUT_BYTES);
+}
+
+#[test]
+fn cli_flags_help_version_usage_errors_and_deterministic_graph_bytes() {
+    // --help and --version exit 0
+    let help_out = run_cli(&["--help"]);
+    assert!(help_out.status.success());
+    assert!(String::from_utf8_lossy(&help_out.stdout).contains("crew-graph"));
+
+    let ver_out = run_cli(&["--version"]);
+    assert!(ver_out.status.success());
+    assert!(String::from_utf8_lossy(&ver_out.stdout).contains(env!("CARGO_PKG_VERSION")));
+
+    // Invalid usage exits with code 2
+    let usage_out = run_cli(&[]);
+    assert_eq!(usage_out.status.code(), Some(2));
+    assert!(matches!(
+        parse_cli_args(["stats", "--depth", "2"]),
+        Err(CliError::Usage(_))
+    ));
+
+    // Deterministic canonical `.crew/graph.json` across repeated forced rebuilds
+    let ws = TempWorkspace::new("determinism");
+    ws.write("src/b.ts", "export const b = 2;\n");
+    ws.write("src/a.ts", "import { b } from './b';\nexport const a = b + 1;\n");
+
+    // Seed `.crew/` directory first so both forced builds see identical directory entries.
+    let req_seed = match parse_cli_args(["build", "--json", "--root", ws.path().to_str().unwrap()])
+        .expect("parse")
+    {
+        CliAction::Run(r) => r,
+        other => panic!("expected Run, got {other:?}"),
+    };
+    let _ = execute_request(&req_seed).expect("seed build");
+
+    let req1 = match parse_cli_args([
+        "build",
+        "--force",
+        "--json",
+        "--root",
+        ws.path().to_str().unwrap(),
+    ])
+    .expect("parse")
+    {
+        CliAction::Run(r) => r,
+        other => panic!("expected Run, got {other:?}"),
+    };
+    let out1 = execute_request(&req1).expect("build 1");
+    let bytes1 = fs::read(ws.path().join(GRAPH_REL_PATH)).expect("read graph 1");
+
+    let req2 = match parse_cli_args([
+        "build",
+        "--force",
+        "--json",
+        "--root",
+        ws.path().to_str().unwrap(),
+    ])
+    .expect("parse")
+    {
+        CliAction::Run(r) => r,
+        other => panic!("expected Run, got {other:?}"),
+    };
+    let out2 = execute_request(&req2).expect("build 2");
+    let bytes2 = fs::read(ws.path().join(GRAPH_REL_PATH)).expect("read graph 2");
+
+    assert_eq!(out1, out2, "CLI build --json output must be deterministic");
+    assert_eq!(bytes1, bytes2, "persisted graph.json bytes must be deterministic");
+
+    // Verify Cargo.toml licensing and zero-dependency invariants.
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cargo_toml = fs::read_to_string(manifest_dir.join("Cargo.toml")).expect("read Cargo.toml");
+    assert!(
+        cargo_toml.contains("license = \"AGPL-3.0-only\""),
+        "Cargo.toml must declare AGPL-3.0-only"
+    );
+
+    // Ensure no language keys are accidentally duplicated or unparseable in JSON round-trip.
+    let parsed_graph = parse_json(&String::from_utf8(bytes1).unwrap()).expect("valid graph.json");
+    let by_lang = parsed_graph
+        .get("stats")
+        .and_then(|s| s.get("byLanguage"))
+        .and_then(JsonVal::as_obj)
+        .expect("stats.byLanguage");
+    let expected: BTreeMap<String, usize> = [("typescript".to_string(), 2)].into_iter().collect();
+    let actual: BTreeMap<String, usize> = by_lang
+        .iter()
+        .map(|(k, v)| (k.clone(), v.as_usize().unwrap()))
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn solo_persona_to_flashmob_ownership_handoff() {
+    let ws = TempWorkspace::new("ownership-handoff");
+    ws.write("src/a.ts", "import { b } from './b';\nexport const a = b + 1;\n");
+    ws.write("src/b.ts", "export const b = 42;\n");
+
+    let cfg_dir = TempWorkspace::new("ownership-cfg");
+
+    // 1. Solo persona build (no CrewFlashMob owner marker) succeeds and stamps owner=neckbeard.
+    let solo_out = Command::new(bin_path())
+        .env("CREW_CONFIG_DIR", cfg_dir.path())
+        .args([
+            "build",
+            "--json",
+            "--owner",
+            "neckbeard",
+            "--respect-owner",
+            "--root",
+            ws.path().to_str().unwrap(),
+        ])
+        .output()
+        .expect("run solo build");
+    assert!(
+        solo_out.status.success(),
+        "solo build failed: {}",
+        String::from_utf8_lossy(&solo_out.stderr)
+    );
+    let solo_json = parse_json(&String::from_utf8_lossy(&solo_out.stdout)).expect("solo json");
+    assert_eq!(solo_json.get("owner").and_then(JsonVal::as_str), Some("neckbeard"));
+    assert!(solo_json.get("deferred").is_none());
+
+    // 2. CrewFlashMob is installed -> writes $CREW_CONFIG_DIR/graph-owner.json and takes ownership.
+    fs::write(
+        cfg_dir.path().join("graph-owner.json"),
+        "{\"schemaVersion\":1,\"owner\":\"crew-flashmob\"}\n",
+    )
+    .expect("write owner marker");
+
+    let fm_out = Command::new(bin_path())
+        .env("CREW_CONFIG_DIR", cfg_dir.path())
+        .args([
+            "build",
+            "--json",
+            "--owner",
+            "crew-flashmob",
+            "--root",
+            ws.path().to_str().unwrap(),
+        ])
+        .output()
+        .expect("run flashmob takeover");
+    assert!(fm_out.status.success());
+    let fm_json = parse_json(&String::from_utf8_lossy(&fm_out.stdout)).expect("fm json");
+    assert_eq!(fm_json.get("owner").and_then(JsonVal::as_str), Some("crew-flashmob"));
+
+    // 3. Subsequent solo persona build with --respect-owner defers cleanly without overwriting owner.
+    let defer_out = Command::new(bin_path())
+        .env("CREW_CONFIG_DIR", cfg_dir.path())
+        .args([
+            "build",
+            "--json",
+            "--owner",
+            "neckbeard",
+            "--respect-owner",
+            "--root",
+            ws.path().to_str().unwrap(),
+        ])
+        .output()
+        .expect("run deferred build");
+    assert!(defer_out.status.success());
+    let defer_json = parse_json(&String::from_utf8_lossy(&defer_out.stdout)).expect("defer json");
+    assert_eq!(defer_json.get("deferred").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(defer_json.get("owner").and_then(JsonVal::as_str), Some("crew-flashmob"));
+    assert_eq!(
+        defer_json.get("reason").and_then(JsonVal::as_str),
+        Some("owned-by-crew-flashmob")
+    );
+
+    // Persisted .crew/graph.json remains owned by crew-flashmob.
+    let persisted = parse_json(&fs::read_to_string(ws.path().join(GRAPH_REL_PATH)).unwrap()).unwrap();
+    assert_eq!(persisted.get("owner").and_then(JsonVal::as_str), Some("crew-flashmob"));
+
+    // 4. Read-only query with --respect-owner still works cleanly.
+    let stats_out = Command::new(bin_path())
+        .env("CREW_CONFIG_DIR", cfg_dir.path())
+        .args([
+            "stats",
+            "--json",
+            "--owner",
+            "neckbeard",
+            "--respect-owner",
+            "--root",
+            ws.path().to_str().unwrap(),
+        ])
+        .output()
+        .expect("run read-only stats");
+    assert!(stats_out.status.success());
+    let stats_json = parse_json(&String::from_utf8_lossy(&stats_out.stdout)).expect("stats json");
+    assert_eq!(stats_json.get("owner").and_then(JsonVal::as_str), Some("crew-flashmob"));
+    assert_eq!(stats_json.get("nodeCount").and_then(JsonVal::as_usize), Some(2));
+}

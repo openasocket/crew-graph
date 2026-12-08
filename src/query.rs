@@ -1,0 +1,1575 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use crate::graph::{
+    active_flashmob_owner, build_and_persist, load_or_build_with_options,
+    resolve_path_within_root, validate_owner_id, write_atomic_within_root, BuildOptions,
+    CodeGraph, GraphError, FLASHMOB_OWNER, GRAPH_REL_PATH,
+};
+use crate::json::JsonVal;
+use crate::walk::{validate_root_dir, WalkLimits};
+
+/// Hard default UTF-8 stdout budget for every CLI response (`8 KiB`).
+pub const MAX_OUTPUT_BYTES: usize = 8192;
+
+/// Schema identifier emitted by `--json` CLI commands.
+pub const QUERY_SCHEMA: &str = "crew.graph-query.v1";
+
+/// Default N-hop traversal depth for `blast-radius`.
+pub const DEFAULT_BLAST_DEPTH: usize = 3;
+
+/// Maximum allowed N-hop traversal depth for `blast-radius`.
+pub const MAX_BLAST_DEPTH: usize = 64;
+
+/// Parsed CLI command variants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Subcommand {
+    Build,
+    Deps { file: String },
+    Rdeps { file: String },
+    BlastRadius { file: String },
+    Cycles,
+    Symbol { name: String },
+    Stats,
+}
+
+impl Subcommand {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Subcommand::Build => "build",
+            Subcommand::Deps { .. } => "deps",
+            Subcommand::Rdeps { .. } => "rdeps",
+            Subcommand::BlastRadius { .. } => "blast-radius",
+            Subcommand::Cycles => "cycles",
+            Subcommand::Symbol { .. } => "symbol",
+            Subcommand::Stats => "stats",
+        }
+    }
+}
+
+/// Parsed CLI flags and subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliAction {
+    Help,
+    Version,
+    Run(CliRequest),
+}
+
+/// Validated execution parameters for a graph CLI invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliRequest {
+    pub command: Subcommand,
+    pub root: PathBuf,
+    pub top: Option<usize>,
+    pub depth: usize,
+    pub out: Option<String>,
+    pub owner: Option<String>,
+    pub respect_owner: bool,
+    pub json: bool,
+    pub force: bool,
+}
+
+/// Errors produced during CLI parsing or query execution.
+#[derive(Debug)]
+pub enum CliError {
+    Usage(String),
+    Graph(GraphError),
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CliError::Usage(msg) => write!(f, "{msg}"),
+            CliError::Graph(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for CliError {}
+
+impl From<GraphError> for CliError {
+    fn from(v: GraphError) -> Self {
+        CliError::Graph(v)
+    }
+}
+
+/// Options controlling `<= 8192`-byte deterministic JSON compaction.
+#[derive(Debug, Clone)]
+pub struct CompactOptions<'a> {
+    pub max_bytes: usize,
+    pub top: Option<usize>,
+    pub trailing_newline: bool,
+    pub resolved_root: Option<&'a Path>,
+    pub out_rel_path: Option<&'a str>,
+}
+
+impl<'a> Default for CompactOptions<'a> {
+    fn default() -> Self {
+        Self {
+            max_bytes: MAX_OUTPUT_BYTES,
+            top: None,
+            trailing_newline: true,
+            resolved_root: None,
+            out_rel_path: None,
+        }
+    }
+}
+
+/// Result of compacting a [`JsonVal`] into the `<= 8192`-byte agent budget.
+#[derive(Debug, Clone)]
+pub struct CompactedJson {
+    pub json: String,
+    pub truncated: bool,
+    pub omitted: usize,
+    pub full_report_path: Option<String>,
+}
+
+/// Return concise CLI usage help text.
+pub fn help_text() -> &'static str {
+    concat!(
+        "crew-graph ",
+        env!("CARGO_PKG_VERSION"),
+        " - Pure-Rust multi-language code dependency graph CLI\n\n",
+        "USAGE:\n",
+        "  crew-graph <COMMAND> [ARGS] [OPTIONS]\n\n",
+        "COMMANDS:\n",
+        "  build                        Scan source files and persist .crew/graph.json\n",
+        "  deps <file>                  List direct outgoing dependencies of <file>\n",
+        "  rdeps <file>                 List direct incoming dependents of <file>\n",
+        "  blast-radius <file>          Compute bounded N-hop upstream/downstream impact set\n",
+        "  cycles                       Detect circular dependencies (Tarjan SCC + self-loops)\n",
+        "  symbol <name>                Locate definitions, exports, and references for <name>\n",
+        "  stats                        Summarize nodes, edges, languages, cycles, and hotspots\n\n",
+        "OPTIONS:\n",
+        "  --root <dir>                 Project root directory (default: .)\n",
+        "  --depth <n>                  Max hop depth for blast-radius (default: 3)\n",
+        "  --top <n>                    Cap array lengths to <n> items\n",
+        "  --out <path>                 Write full untruncated JSON report inside --root\n",
+        "  --owner <id>                 Record graph owner slug (e.g. crew-flashmob, neckbeard)\n",
+        "  --respect-owner              Yield writes if crew-flashmob owns the graph\n",
+        "  --json                       Emit compact <= 8192-byte UTF-8 JSON\n",
+        "  --force                      Ignore mtime/size cache and rescan all files\n",
+        "  -h, --help                   Show this help message\n",
+        "  -V, --version                Show version information\n"
+    )
+}
+
+/// Parse command-line arguments (excluding `argv[0]`).
+pub fn parse_cli_args<I, S>(args: I) -> Result<CliAction, CliError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let raw_args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
+
+    // Check `--help` / `--version` first unless after `--`.
+    for arg in &raw_args {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--help" || arg == "-h" {
+            return Ok(CliAction::Help);
+        }
+        if arg == "--version" || arg == "-V" {
+            return Ok(CliAction::Version);
+        }
+    }
+
+    if raw_args.is_empty() {
+        return Err(CliError::Usage(
+            "missing command (expected: build, deps, rdeps, blast-radius, cycles, symbol, stats; pass --help for usage)".into(),
+        ));
+    }
+
+    let mut root = PathBuf::from(".");
+    let mut top: Option<usize> = None;
+    let mut depth: Option<usize> = None;
+    let mut out: Option<String> = None;
+    let mut owner: Option<String> = None;
+    let mut respect_owner = false;
+    let mut json = false;
+    let mut force = false;
+    let mut positionals: Vec<String> = Vec::new();
+
+    let mut idx = 0usize;
+    let mut passthrough = false;
+    while idx < raw_args.len() {
+        let arg = &raw_args[idx];
+        if passthrough {
+            positionals.push(arg.clone());
+            idx += 1;
+            continue;
+        }
+        if arg == "--" {
+            passthrough = true;
+            idx += 1;
+            continue;
+        }
+
+        if arg == "--json" {
+            json = true;
+            idx += 1;
+            continue;
+        }
+        if arg == "--force" {
+            force = true;
+            idx += 1;
+            continue;
+        }
+        if arg == "--respect-owner" {
+            respect_owner = true;
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--owner=") {
+            owner = Some(validate_owner_id(val).map_err(CliError::Usage)?);
+            idx += 1;
+            continue;
+        }
+        if arg == "--owner" {
+            idx += 1;
+            let val = raw_args
+                .get(idx)
+                .ok_or_else(|| CliError::Usage("--owner requires an owner identifier".into()))?;
+            owner = Some(validate_owner_id(val).map_err(CliError::Usage)?);
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--root=") {
+            if val.is_empty() {
+                return Err(CliError::Usage("--root requires a directory path".into()));
+            }
+            root = PathBuf::from(val);
+            idx += 1;
+            continue;
+        }
+        if arg == "--root" {
+            idx += 1;
+            let val = raw_args
+                .get(idx)
+                .ok_or_else(|| CliError::Usage("--root requires a directory path".into()))?;
+            if val.is_empty() {
+                return Err(CliError::Usage("--root requires a directory path".into()));
+            }
+            root = PathBuf::from(val);
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--top=") {
+            top = Some(parse_usize_flag("--top", val)?);
+            idx += 1;
+            continue;
+        }
+        if arg == "--top" {
+            idx += 1;
+            let val = raw_args
+                .get(idx)
+                .ok_or_else(|| CliError::Usage("--top requires a non-negative integer".into()))?;
+            top = Some(parse_usize_flag("--top", val)?);
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--depth=") {
+            depth = Some(parse_usize_flag("--depth", val)?);
+            idx += 1;
+            continue;
+        }
+        if arg == "--depth" {
+            idx += 1;
+            let val = raw_args
+                .get(idx)
+                .ok_or_else(|| CliError::Usage("--depth requires a non-negative integer".into()))?;
+            depth = Some(parse_usize_flag("--depth", val)?);
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--out=") {
+            if val.trim().is_empty() {
+                return Err(CliError::Usage("--out requires a file path".into()));
+            }
+            out = Some(val.to_string());
+            idx += 1;
+            continue;
+        }
+        if arg == "--out" {
+            idx += 1;
+            let val = raw_args
+                .get(idx)
+                .ok_or_else(|| CliError::Usage("--out requires a file path".into()))?;
+            if val.trim().is_empty() {
+                return Err(CliError::Usage("--out requires a file path".into()));
+            }
+            out = Some(val.clone());
+            idx += 1;
+            continue;
+        }
+
+        if arg.starts_with('-') {
+            return Err(CliError::Usage(format!("unknown flag: {arg}")));
+        }
+
+        positionals.push(arg.clone());
+        idx += 1;
+    }
+
+    let Some(cmd_name) = positionals.first().map(String::as_str) else {
+        return Err(CliError::Usage("missing subcommand".into()));
+    };
+
+    if cmd_name == "help" {
+        return Ok(CliAction::Help);
+    }
+
+    let command = match cmd_name {
+        "build" => {
+            expect_arg_count("build", &positionals, 1)?;
+            Subcommand::Build
+        }
+        "deps" => {
+            expect_arg_count("deps", &positionals, 2)?;
+            Subcommand::Deps {
+                file: positionals[1].clone(),
+            }
+        }
+        "rdeps" => {
+            expect_arg_count("rdeps", &positionals, 2)?;
+            Subcommand::Rdeps {
+                file: positionals[1].clone(),
+            }
+        }
+        "blast-radius" => {
+            expect_arg_count("blast-radius", &positionals, 2)?;
+            Subcommand::BlastRadius {
+                file: positionals[1].clone(),
+            }
+        }
+        "cycles" => {
+            expect_arg_count("cycles", &positionals, 1)?;
+            Subcommand::Cycles
+        }
+        "symbol" => {
+            expect_arg_count("symbol", &positionals, 2)?;
+            let sym = positionals[1].trim();
+            if sym.is_empty() {
+                return Err(CliError::Usage("symbol requires a non-empty <name>".into()));
+            }
+            Subcommand::Symbol {
+                name: sym.to_string(),
+            }
+        }
+        "stats" => {
+            expect_arg_count("stats", &positionals, 1)?;
+            Subcommand::Stats
+        }
+        other => {
+            return Err(CliError::Usage(format!(
+                "unknown subcommand '{other}' (expected: build, deps, rdeps, blast-radius, cycles, symbol, stats)"
+            )));
+        }
+    };
+
+    if depth.is_some() && !matches!(command, Subcommand::BlastRadius { .. }) {
+        return Err(CliError::Usage(
+            "--depth is only supported with the 'blast-radius' subcommand".into(),
+        ));
+    }
+
+    let clamped_depth = depth.unwrap_or(DEFAULT_BLAST_DEPTH).min(MAX_BLAST_DEPTH);
+
+    Ok(CliAction::Run(CliRequest {
+        command,
+        root,
+        top,
+        depth: clamped_depth,
+        out,
+        owner,
+        respect_owner,
+        json,
+        force,
+    }))
+}
+
+fn parse_usize_flag(flag: &str, raw: &str) -> Result<usize, CliError> {
+    raw.parse::<usize>()
+        .map_err(|_| CliError::Usage(format!("{flag} expects a non-negative integer, got '{raw}'")))
+}
+
+fn expect_arg_count(cmd: &str, positionals: &[String], expected_total: usize) -> Result<(), CliError> {
+    if positionals.len() < expected_total {
+        return Err(CliError::Usage(format!(
+            "missing required argument for '{cmd}'"
+        )));
+    }
+    if positionals.len() > expected_total {
+        return Err(CliError::Usage(format!(
+            "unexpected extra argument '{}' for '{cmd}'",
+            positionals[expected_total]
+        )));
+    }
+    Ok(())
+}
+
+/// Execute a validated [`CliRequest`] and return the formatted stdout string (without trailing `\n`).
+pub fn execute_request(req: &CliRequest) -> Result<String, CliError> {
+    let resolved_root = validate_root_dir(&req.root).map_err(GraphError::from)?;
+
+    let validated_out_rel = match &req.out {
+        Some(raw_out) => {
+            let rel = resolve_path_within_root(&resolved_root, raw_out).map_err(GraphError::from)?;
+            if rel == GRAPH_REL_PATH {
+                return Err(CliError::Usage(format!(
+                    "--out must not overwrite internal graph store '{GRAPH_REL_PATH}'"
+                )));
+            }
+            Some(rel)
+        }
+        None => None,
+    };
+
+    let caller_is_flashmob = req.owner.as_deref() == Some(FLASHMOB_OWNER);
+    let flashmob_owner = if req.respect_owner && !caller_is_flashmob {
+        active_flashmob_owner(&resolved_root)
+    } else {
+        None
+    };
+
+    if matches!(req.command, Subcommand::Build) {
+        if let Some(active_owner) = flashmob_owner.as_deref() {
+            let mut m = base_envelope("build");
+            m.insert("deferred".to_string(), JsonVal::from(true));
+            m.insert("owner".to_string(), JsonVal::from(active_owner));
+            m.insert(
+                "reason".to_string(),
+                JsonVal::from("owned-by-crew-flashmob"),
+            );
+            m.insert("graphPath".to_string(), JsonVal::from(GRAPH_REL_PATH));
+            let payload = JsonVal::Obj(m);
+            let compacted = compact_json_payload(
+                &payload,
+                &CompactOptions {
+                    max_bytes: MAX_OUTPUT_BYTES,
+                    top: req.top,
+                    trailing_newline: true,
+                    resolved_root: Some(&resolved_root),
+                    out_rel_path: validated_out_rel.as_deref(),
+                },
+            )?;
+            return if req.json {
+                Ok(compacted.json)
+            } else {
+                Ok(format!(
+                    "crew-graph build deferred: graph is owned by {active_owner} ({GRAPH_REL_PATH}); run `crew-flashmob graph refresh` to update"
+                ))
+            };
+        }
+    }
+
+    let query_read_only = flashmob_owner.is_some();
+
+    let (graph, payload) = match &req.command {
+        Subcommand::Build => {
+            let g = build_and_persist(
+                &resolved_root,
+                BuildOptions {
+                    force: req.force,
+                    limits: WalkLimits::default(),
+                    owner: req.owner.clone(),
+                },
+            )?;
+            let p = build_payload(&g);
+            (g, p)
+        }
+        Subcommand::Deps { file } => {
+            let target_rel =
+                resolve_path_within_root(&resolved_root, file).map_err(GraphError::from)?;
+            let g = load_or_build_with_options(
+                &resolved_root,
+                req.force,
+                req.owner.clone(),
+                query_read_only,
+            )?;
+            let p = deps_payload(&g, &target_rel);
+            (g, p)
+        }
+        Subcommand::Rdeps { file } => {
+            let target_rel =
+                resolve_path_within_root(&resolved_root, file).map_err(GraphError::from)?;
+            let g = load_or_build_with_options(
+                &resolved_root,
+                req.force,
+                req.owner.clone(),
+                query_read_only,
+            )?;
+            let p = rdeps_payload(&g, &target_rel);
+            (g, p)
+        }
+        Subcommand::BlastRadius { file } => {
+            let target_rel =
+                resolve_path_within_root(&resolved_root, file).map_err(GraphError::from)?;
+            let g = load_or_build_with_options(
+                &resolved_root,
+                req.force,
+                req.owner.clone(),
+                query_read_only,
+            )?;
+            let p = blast_radius_payload(&g, &target_rel, req.depth);
+            (g, p)
+        }
+        Subcommand::Cycles => {
+            let g = load_or_build_with_options(
+                &resolved_root,
+                req.force,
+                req.owner.clone(),
+                query_read_only,
+            )?;
+            let p = cycles_payload(&g);
+            (g, p)
+        }
+        Subcommand::Symbol { name } => {
+            let g = load_or_build_with_options(
+                &resolved_root,
+                req.force,
+                req.owner.clone(),
+                query_read_only,
+            )?;
+            let p = symbol_payload(&g, name);
+            (g, p)
+        }
+        Subcommand::Stats => {
+            let g = load_or_build_with_options(
+                &resolved_root,
+                req.force,
+                req.owner.clone(),
+                query_read_only,
+            )?;
+            let p = stats_payload(&g);
+            (g, p)
+        }
+    };
+
+    let compacted = compact_json_payload(
+        &payload,
+        &CompactOptions {
+            max_bytes: MAX_OUTPUT_BYTES,
+            top: req.top,
+            trailing_newline: true,
+            resolved_root: Some(&resolved_root),
+            out_rel_path: validated_out_rel.as_deref(),
+        },
+    )?;
+
+    if req.json {
+        Ok(compacted.json)
+    } else {
+        Ok(format_human_summary(&req.command, &graph, &payload, &compacted))
+    }
+}
+
+pub fn build_payload(graph: &CodeGraph) -> JsonVal {
+    let mut m = base_envelope("build");
+    m.insert("graphPath".to_string(), JsonVal::from(GRAPH_REL_PATH));
+    m.insert("owner".to_string(), JsonVal::from(graph.owner.as_str()));
+    insert_core_stats(&mut m, graph);
+    JsonVal::Obj(m)
+}
+
+pub fn deps_payload(graph: &CodeGraph, target_rel: &str) -> JsonVal {
+    let node_opt = graph.node(target_rel);
+    let edges = graph.direct_deps(target_rel);
+    let deps_arr: Vec<JsonVal> = edges
+        .into_iter()
+        .map(|edge| {
+            let mut em = BTreeMap::new();
+            em.insert("file".to_string(), JsonVal::from(edge.to.as_str()));
+            em.insert("weight".to_string(), JsonVal::from(edge.weight));
+            if let Some(target_node) = graph.node(&edge.to) {
+                em.insert(
+                    "language".to_string(),
+                    JsonVal::from(target_node.language.as_str()),
+                );
+                em.insert("fanIn".to_string(), JsonVal::from(target_node.fan_in));
+                em.insert("fanOut".to_string(), JsonVal::from(target_node.fan_out));
+                em.insert(
+                    "instability".to_string(),
+                    JsonVal::from(target_node.instability),
+                );
+            }
+            JsonVal::Obj(em)
+        })
+        .collect();
+
+    let mut m = base_envelope("deps");
+    m.insert("target".to_string(), JsonVal::from(target_rel));
+    m.insert("found".to_string(), JsonVal::from(node_opt.is_some()));
+    if let Some(n) = node_opt {
+        m.insert("language".to_string(), JsonVal::from(n.language.as_str()));
+        m.insert("fanIn".to_string(), JsonVal::from(n.fan_in));
+        m.insert("fanOut".to_string(), JsonVal::from(n.fan_out));
+        m.insert("instability".to_string(), JsonVal::from(n.instability));
+    } else {
+        m.insert("language".to_string(), JsonVal::Null);
+        m.insert("fanIn".to_string(), JsonVal::from(0usize));
+        m.insert("fanOut".to_string(), JsonVal::from(0usize));
+        m.insert("instability".to_string(), JsonVal::from(0.0));
+    }
+    m.insert("count".to_string(), JsonVal::from(deps_arr.len()));
+    m.insert("dependencies".to_string(), JsonVal::Arr(deps_arr));
+    JsonVal::Obj(m)
+}
+
+pub fn rdeps_payload(graph: &CodeGraph, target_rel: &str) -> JsonVal {
+    let node_opt = graph.node(target_rel);
+    let edges = graph.direct_rdeps(target_rel);
+    let rdeps_arr: Vec<JsonVal> = edges
+        .into_iter()
+        .map(|edge| {
+            let mut em = BTreeMap::new();
+            em.insert("file".to_string(), JsonVal::from(edge.from.as_str()));
+            em.insert("weight".to_string(), JsonVal::from(edge.weight));
+            if let Some(src_node) = graph.node(&edge.from) {
+                em.insert(
+                    "language".to_string(),
+                    JsonVal::from(src_node.language.as_str()),
+                );
+                em.insert("fanIn".to_string(), JsonVal::from(src_node.fan_in));
+                em.insert("fanOut".to_string(), JsonVal::from(src_node.fan_out));
+                em.insert(
+                    "instability".to_string(),
+                    JsonVal::from(src_node.instability),
+                );
+            }
+            JsonVal::Obj(em)
+        })
+        .collect();
+
+    let mut m = base_envelope("rdeps");
+    m.insert("target".to_string(), JsonVal::from(target_rel));
+    m.insert("found".to_string(), JsonVal::from(node_opt.is_some()));
+    if let Some(n) = node_opt {
+        m.insert("language".to_string(), JsonVal::from(n.language.as_str()));
+        m.insert("fanIn".to_string(), JsonVal::from(n.fan_in));
+        m.insert("fanOut".to_string(), JsonVal::from(n.fan_out));
+        m.insert("instability".to_string(), JsonVal::from(n.instability));
+    } else {
+        m.insert("language".to_string(), JsonVal::Null);
+        m.insert("fanIn".to_string(), JsonVal::from(0usize));
+        m.insert("fanOut".to_string(), JsonVal::from(0usize));
+        m.insert("instability".to_string(), JsonVal::from(0.0));
+    }
+    m.insert("count".to_string(), JsonVal::from(rdeps_arr.len()));
+    m.insert("dependents".to_string(), JsonVal::Arr(rdeps_arr));
+    JsonVal::Obj(m)
+}
+
+pub fn blast_radius_payload(graph: &CodeGraph, target_rel: &str, max_depth: usize) -> JsonVal {
+    let br = graph.blast_radius(target_rel, max_depth);
+    let mut distinct = BTreeSet::new();
+    for h in &br.upstream {
+        distinct.insert(h.file.as_str());
+    }
+    for h in &br.downstream {
+        distinct.insert(h.file.as_str());
+    }
+    let impacted_count = distinct.len();
+
+    let upstream_arr: Vec<JsonVal> = br
+        .upstream
+        .iter()
+        .map(|h| {
+            let mut hm = BTreeMap::new();
+            hm.insert("file".to_string(), JsonVal::from(h.file.as_str()));
+            hm.insert("hop".to_string(), JsonVal::from(h.hop));
+            hm.insert("language".to_string(), JsonVal::from(h.language.as_str()));
+            hm.insert("instability".to_string(), JsonVal::from(h.instability));
+            JsonVal::Obj(hm)
+        })
+        .collect();
+
+    let downstream_arr: Vec<JsonVal> = br
+        .downstream
+        .iter()
+        .map(|h| {
+            let mut hm = BTreeMap::new();
+            hm.insert("file".to_string(), JsonVal::from(h.file.as_str()));
+            hm.insert("hop".to_string(), JsonVal::from(h.hop));
+            hm.insert("language".to_string(), JsonVal::from(h.language.as_str()));
+            hm.insert("instability".to_string(), JsonVal::from(h.instability));
+            JsonVal::Obj(hm)
+        })
+        .collect();
+
+    let mut m = base_envelope("blast-radius");
+    m.insert("target".to_string(), JsonVal::from(br.target.as_str()));
+    m.insert("found".to_string(), JsonVal::from(br.found));
+    m.insert("maxDepth".to_string(), JsonVal::from(br.max_depth));
+    m.insert(
+        "upstreamCount".to_string(),
+        JsonVal::from(upstream_arr.len()),
+    );
+    m.insert(
+        "downstreamCount".to_string(),
+        JsonVal::from(downstream_arr.len()),
+    );
+    m.insert("impactedCount".to_string(), JsonVal::from(impacted_count));
+    m.insert("upstream".to_string(), JsonVal::Arr(upstream_arr));
+    m.insert("downstream".to_string(), JsonVal::Arr(downstream_arr));
+    JsonVal::Obj(m)
+}
+
+pub fn cycles_payload(graph: &CodeGraph) -> JsonVal {
+    let cycles = graph.find_cycles();
+    let cycles_arr: Vec<JsonVal> = cycles
+        .iter()
+        .map(|c| {
+            let mut cm = BTreeMap::new();
+            cm.insert("kind".to_string(), JsonVal::from(c.kind.as_str()));
+            cm.insert("size".to_string(), JsonVal::from(c.size));
+            cm.insert(
+                "nodes".to_string(),
+                JsonVal::Arr(c.nodes.iter().map(|n| JsonVal::from(n.as_str())).collect()),
+            );
+            JsonVal::Obj(cm)
+        })
+        .collect();
+
+    let mut m = base_envelope("cycles");
+    m.insert(
+        "nodeCount".to_string(),
+        JsonVal::from(graph.stats.node_count),
+    );
+    m.insert(
+        "edgeCount".to_string(),
+        JsonVal::from(graph.stats.edge_count),
+    );
+    m.insert("cycleCount".to_string(), JsonVal::from(cycles_arr.len()));
+    m.insert("cycles".to_string(), JsonVal::Arr(cycles_arr));
+    JsonVal::Obj(m)
+}
+
+pub fn symbol_payload(graph: &CodeGraph, name: &str) -> JsonVal {
+    let mut defs_arr: Vec<JsonVal> = Vec::new();
+    let mut referenced_set: BTreeSet<String> = BTreeSet::new();
+    let mut exported_by_set: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(entry) = graph.symbols.get(name) {
+        for d in &entry.definitions {
+            let mut dm = BTreeMap::new();
+            dm.insert("file".to_string(), JsonVal::from(d.file.as_str()));
+            dm.insert("name".to_string(), JsonVal::from(d.name.as_str()));
+            dm.insert("kind".to_string(), JsonVal::from(d.kind.as_str()));
+            dm.insert("line".to_string(), JsonVal::from(d.line));
+            dm.insert("exported".to_string(), JsonVal::from(d.exported));
+            defs_arr.push(JsonVal::Obj(dm));
+            if d.exported {
+                exported_by_set.insert(d.file.clone());
+            }
+        }
+        for r in &entry.referenced_in {
+            referenced_set.insert(r.clone());
+        }
+    }
+
+    // Also inspect per-file exports and references in `file_cache` (captures re-exports & imported refs).
+    for (rel_path, cached) in &graph.file_cache {
+        if cached
+            .scanned
+            .exports
+            .binary_search_by(|s| s.as_str().cmp(name))
+            .is_ok()
+        {
+            exported_by_set.insert(rel_path.clone());
+        }
+        if cached
+            .scanned
+            .references
+            .binary_search_by(|s| s.as_str().cmp(name))
+            .is_ok()
+        {
+            referenced_set.insert(rel_path.clone());
+        }
+    }
+
+    let needle_lower = name.to_ascii_lowercase();
+    let mut partial_matches: Vec<JsonVal> = Vec::new();
+    for sym_key in graph.symbols.keys() {
+        if sym_key == name {
+            continue;
+        }
+        if sym_key.to_ascii_lowercase().contains(&needle_lower) {
+            partial_matches.push(JsonVal::from(sym_key.as_str()));
+            if partial_matches.len() >= 25 {
+                break;
+            }
+        }
+    }
+
+    let exported_by: Vec<JsonVal> = exported_by_set
+        .iter()
+        .map(|s| JsonVal::from(s.as_str()))
+        .collect();
+    let referenced_in: Vec<JsonVal> = referenced_set
+        .iter()
+        .map(|s| JsonVal::from(s.as_str()))
+        .collect();
+
+    let mut m = base_envelope("symbol");
+    m.insert("symbol".to_string(), JsonVal::from(name));
+    m.insert(
+        "definitionCount".to_string(),
+        JsonVal::from(defs_arr.len()),
+    );
+    m.insert(
+        "referenceFileCount".to_string(),
+        JsonVal::from(referenced_in.len()),
+    );
+    m.insert("definitions".to_string(), JsonVal::Arr(defs_arr));
+    m.insert("exportedBy".to_string(), JsonVal::Arr(exported_by));
+    m.insert("referencedIn".to_string(), JsonVal::Arr(referenced_in));
+    m.insert("partialMatches".to_string(), JsonVal::Arr(partial_matches));
+    JsonVal::Obj(m)
+}
+
+pub fn stats_payload(graph: &CodeGraph) -> JsonVal {
+    let mut hotspots: Vec<_> = graph
+        .nodes
+        .iter()
+        .filter(|n| n.fan_in + n.fan_out > 0)
+        .collect();
+    hotspots.sort_by(|a, b| {
+        let deg_a = a.fan_in + a.fan_out;
+        let deg_b = b.fan_in + b.fan_out;
+        deg_b
+            .cmp(&deg_a)
+            .then_with(|| b.fan_in.cmp(&a.fan_in))
+            .then_with(|| a.file.cmp(&b.file))
+    });
+
+    let hotspots_arr: Vec<JsonVal> = hotspots
+        .into_iter()
+        .take(50)
+        .map(|n| {
+            let mut hm = BTreeMap::new();
+            hm.insert("file".to_string(), JsonVal::from(n.file.as_str()));
+            hm.insert("language".to_string(), JsonVal::from(n.language.as_str()));
+            hm.insert("fanIn".to_string(), JsonVal::from(n.fan_in));
+            hm.insert("fanOut".to_string(), JsonVal::from(n.fan_out));
+            hm.insert("degree".to_string(), JsonVal::from(n.fan_in + n.fan_out));
+            hm.insert("instability".to_string(), JsonVal::from(n.instability));
+            JsonVal::Obj(hm)
+        })
+        .collect();
+
+    let mut m = base_envelope("stats");
+    m.insert("graphPath".to_string(), JsonVal::from(GRAPH_REL_PATH));
+    m.insert("owner".to_string(), JsonVal::from(graph.owner.as_str()));
+    insert_core_stats(&mut m, graph);
+    m.insert("hotspots".to_string(), JsonVal::Arr(hotspots_arr));
+    JsonVal::Obj(m)
+}
+
+fn base_envelope(cmd: &str) -> BTreeMap<String, JsonVal> {
+    let mut m = BTreeMap::new();
+    m.insert("ok".to_string(), JsonVal::from(true));
+    m.insert("schema".to_string(), JsonVal::from(QUERY_SCHEMA));
+    m.insert("command".to_string(), JsonVal::from(cmd));
+    m
+}
+
+fn insert_core_stats(m: &mut BTreeMap<String, JsonVal>, graph: &CodeGraph) {
+    m.insert(
+        "nodeCount".to_string(),
+        JsonVal::from(graph.stats.node_count),
+    );
+    m.insert(
+        "edgeCount".to_string(),
+        JsonVal::from(graph.stats.edge_count),
+    );
+    m.insert(
+        "cycleCount".to_string(),
+        JsonVal::from(graph.stats.cycle_count),
+    );
+    m.insert(
+        "symbolCount".to_string(),
+        JsonVal::from(graph.stats.symbol_count),
+    );
+    m.insert(
+        "cacheHits".to_string(),
+        JsonVal::from(graph.stats.cache_hits),
+    );
+    m.insert(
+        "rescanned".to_string(),
+        JsonVal::from(graph.stats.rescanned),
+    );
+
+    let mut lang_map = BTreeMap::new();
+    for (lang, count) in &graph.stats.by_language {
+        lang_map.insert(lang.clone(), JsonVal::from(*count));
+    }
+    m.insert("byLanguage".to_string(), JsonVal::Obj(lang_map));
+
+    let mut walk_map = BTreeMap::new();
+    walk_map.insert(
+        "skippedSymlinks".to_string(),
+        JsonVal::from(graph.stats.walk.skipped_symlinks),
+    );
+    walk_map.insert(
+        "skippedIgnoredDirs".to_string(),
+        JsonVal::from(graph.stats.walk.skipped_ignored_dirs),
+    );
+    walk_map.insert(
+        "skippedIgnoredFiles".to_string(),
+        JsonVal::from(graph.stats.walk.skipped_ignored_files),
+    );
+    walk_map.insert(
+        "skippedUnsupported".to_string(),
+        JsonVal::from(graph.stats.walk.skipped_unsupported),
+    );
+    walk_map.insert(
+        "skippedOversized".to_string(),
+        JsonVal::from(graph.stats.walk.skipped_oversized),
+    );
+    walk_map.insert(
+        "skippedOverLimit".to_string(),
+        JsonVal::from(graph.stats.walk.skipped_over_limit),
+    );
+    walk_map.insert(
+        "truncatedByMaxFiles".to_string(),
+        JsonVal::from(graph.stats.walk.truncated_by_max_files),
+    );
+    m.insert("walk".to_string(), JsonVal::Obj(walk_map));
+}
+
+/// Deterministically compact `payload` so the UTF-8 JSON output (including trailing newline when
+/// `options.trailing_newline` is set) never exceeds `options.max_bytes` (`8192` bytes by default).
+pub fn compact_json_payload(
+    payload: &JsonVal,
+    options: &CompactOptions<'_>,
+) -> Result<CompactedJson, GraphError> {
+    let max_bytes = options.max_bytes.max(128);
+    let budget = if options.trailing_newline {
+        max_bytes.saturating_sub(1)
+    } else {
+        max_bytes
+    };
+
+    let mut full_report_path: Option<String> = None;
+    if let (Some(root), Some(out_rel)) = (options.resolved_root, options.out_rel_path) {
+        let mut full_text = payload.to_pretty_string();
+        full_text.push('\n');
+        write_atomic_within_root(root, out_rel, full_text.as_bytes())?;
+        full_report_path = Some(out_rel.to_string());
+    }
+
+    let mut working = payload.clone();
+    let mut truncated = false;
+    let mut omitted = 0usize;
+
+    // Stage A: apply explicit `--top <n>` cap across arrays.
+    if let Some(top_limit) = options.top {
+        cap_arrays_recursive(&mut working, top_limit, &mut truncated, &mut omitted);
+    }
+
+    let mut serialized =
+        serialize_with_truncation_meta(&working, truncated, omitted, full_report_path.as_deref());
+
+    // Stage B: progressively halve largest arrays until `serialized.len() <= budget`.
+    while serialized.len() > budget {
+        let mut candidates: Vec<(usize, Vec<PathStep>)> = Vec::new();
+        collect_non_empty_arrays(&working, &mut Vec::new(), &mut candidates);
+        if candidates.is_empty() {
+            break;
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let target_path = &candidates[0].1;
+        if let Some(arr) = get_mut_at_path(&mut working, target_path).and_then(JsonVal::as_arr_mut) {
+            let old_len = arr.len();
+            let next_len = if old_len > 2 { old_len / 2 } else { old_len - 1 };
+            omitted += old_len - next_len;
+            arr.truncate(next_len);
+            truncated = true;
+        } else {
+            break;
+        }
+        serialized = serialize_with_truncation_meta(
+            &working,
+            truncated,
+            omitted,
+            full_report_path.as_deref(),
+        );
+    }
+
+    // Stage C: shrink nested multi-entry maps if still over budget.
+    while serialized.len() > budget {
+        let mut map_candidates: Vec<(usize, Vec<PathStep>)> = Vec::new();
+        collect_nested_objects(&working, &mut Vec::new(), &mut map_candidates);
+        if map_candidates.is_empty() {
+            break;
+        }
+        map_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let target_path = &map_candidates[0].1;
+        if let Some(obj) = get_mut_at_path(&mut working, target_path).and_then(JsonVal::as_obj_mut) {
+            let old_len = obj.len();
+            let next_len = if old_len > 2 { old_len / 2 } else { old_len - 1 };
+            let keep_keys: Vec<String> = obj.keys().take(next_len).cloned().collect();
+            let keep_set: BTreeSet<String> = keep_keys.into_iter().collect();
+            obj.retain(|k, _| keep_set.contains(k));
+            omitted += old_len - next_len;
+            truncated = true;
+        } else {
+            break;
+        }
+        serialized = serialize_with_truncation_meta(
+            &working,
+            truncated,
+            omitted,
+            full_report_path.as_deref(),
+        );
+    }
+
+    // Stage D: clamp long strings if still over budget.
+    if serialized.len() > budget {
+        let mut str_limit = 256usize;
+        while serialized.len() > budget && str_limit >= 32 {
+            clamp_strings_recursive(&mut working, str_limit, None, &mut truncated);
+            serialized = serialize_with_truncation_meta(
+                &working,
+                truncated,
+                omitted,
+                full_report_path.as_deref(),
+            );
+            if str_limit == 32 {
+                break;
+            }
+            str_limit = (str_limit / 2).max(32);
+        }
+    }
+
+    // Stage E: prune non-meta top-level fields largest-first via binary search if still over budget.
+    if serialized.len() > budget {
+        let meta_keys = [
+            "ok",
+            "schema",
+            "command",
+            "truncated",
+            "omitted",
+            "fullReportPath",
+        ];
+        let mut removable: Vec<(usize, String)> = working
+            .as_obj()
+            .map(|root_obj| {
+                root_obj
+                    .iter()
+                    .filter(|(k, _)| !meta_keys.contains(&k.as_str()))
+                    .map(|(k, v)| (v.to_compact_string().len(), k.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        removable.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        if !removable.is_empty() {
+            let mut low = 1usize;
+            let mut high = removable.len();
+            let mut best_k = removable.len();
+            while low <= high {
+                let mid = low + (high - low) / 2;
+                let mut candidate = working.clone();
+                if let Some(root_obj) = candidate.as_obj_mut() {
+                    for (_, key) in &removable[..mid] {
+                        root_obj.remove(key);
+                    }
+                }
+                let candidate_serialized = serialize_with_truncation_meta(
+                    &candidate,
+                    true,
+                    omitted + mid,
+                    full_report_path.as_deref(),
+                );
+                if candidate_serialized.len() <= budget {
+                    best_k = mid;
+                    high = mid - 1;
+                } else {
+                    low = mid + 1;
+                }
+            }
+            if let Some(root_obj) = working.as_obj_mut() {
+                for (_, key) in &removable[..best_k] {
+                    root_obj.remove(key);
+                }
+            }
+            omitted += best_k;
+            truncated = true;
+            serialized = serialize_with_truncation_meta(
+                &working,
+                truncated,
+                omitted,
+                full_report_path.as_deref(),
+            );
+        }
+    }
+
+    if serialized.len() > budget {
+        truncated = true;
+        let mut minimal = BTreeMap::new();
+        minimal.insert("ok".to_string(), JsonVal::from(true));
+        minimal.insert("truncated".to_string(), JsonVal::from(true));
+        minimal.insert("omitted".to_string(), JsonVal::from(omitted));
+        minimal.insert(
+            "fullReportPath".to_string(),
+            match &full_report_path {
+                Some(p) => JsonVal::from(p.as_str()),
+                None => JsonVal::Null,
+            },
+        );
+        serialized = JsonVal::Obj(minimal).to_compact_string();
+        if serialized.len() > budget {
+            let mut bare = BTreeMap::new();
+            bare.insert("omitted".to_string(), JsonVal::from(omitted));
+            bare.insert("truncated".to_string(), JsonVal::from(true));
+            serialized = JsonVal::Obj(bare).to_compact_string();
+        }
+    }
+
+    Ok(CompactedJson {
+        json: serialized,
+        truncated,
+        omitted,
+        full_report_path,
+    })
+}
+
+fn serialize_with_truncation_meta(
+    working: &JsonVal,
+    truncated: bool,
+    omitted: usize,
+    full_report_path: Option<&str>,
+) -> String {
+    let mut out = match working {
+        JsonVal::Obj(m) => m.clone(),
+        other => {
+            let mut m = BTreeMap::new();
+            m.insert("items".to_string(), other.clone());
+            m
+        }
+    };
+
+    if truncated {
+        out.insert("truncated".to_string(), JsonVal::from(true));
+        out.insert("omitted".to_string(), JsonVal::from(omitted));
+        out.insert(
+            "fullReportPath".to_string(),
+            match full_report_path {
+                Some(p) => JsonVal::from(p),
+                None => JsonVal::Null,
+            },
+        );
+    } else if let Some(p) = full_report_path {
+        out.insert("fullReportPath".to_string(), JsonVal::from(p));
+    }
+
+    JsonVal::Obj(out).to_compact_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum PathStep {
+    Key(String),
+    Index(usize),
+}
+
+fn cap_arrays_recursive(
+    node: &mut JsonVal,
+    limit: usize,
+    truncated: &mut bool,
+    omitted: &mut usize,
+) {
+    match node {
+        JsonVal::Arr(items) => {
+            if items.len() > limit {
+                *omitted += items.len() - limit;
+                *truncated = true;
+                items.truncate(limit);
+            }
+            for item in items.iter_mut() {
+                cap_arrays_recursive(item, limit, truncated, omitted);
+            }
+        }
+        JsonVal::Obj(map) => {
+            for val in map.values_mut() {
+                cap_arrays_recursive(val, limit, truncated, omitted);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_non_empty_arrays(
+    node: &JsonVal,
+    cur_path: &mut Vec<PathStep>,
+    out: &mut Vec<(usize, Vec<PathStep>)>,
+) {
+    match node {
+        JsonVal::Arr(items) => {
+            if !items.is_empty() {
+                out.push((node.to_compact_string().len(), cur_path.clone()));
+            }
+            for (idx, item) in items.iter().enumerate() {
+                cur_path.push(PathStep::Index(idx));
+                collect_non_empty_arrays(item, cur_path, out);
+                cur_path.pop();
+            }
+        }
+        JsonVal::Obj(map) => {
+            for (k, v) in map {
+                cur_path.push(PathStep::Key(k.clone()));
+                collect_non_empty_arrays(v, cur_path, out);
+                cur_path.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_nested_objects(
+    node: &JsonVal,
+    cur_path: &mut Vec<PathStep>,
+    out: &mut Vec<(usize, Vec<PathStep>)>,
+) {
+    if let JsonVal::Obj(map) = node {
+        if !cur_path.is_empty() && !map.is_empty() {
+            out.push((node.to_compact_string().len(), cur_path.clone()));
+        }
+        for (k, v) in map {
+            cur_path.push(PathStep::Key(k.clone()));
+            collect_nested_objects(v, cur_path, out);
+            cur_path.pop();
+        }
+    }
+}
+
+fn get_mut_at_path<'a>(mut cur: &'a mut JsonVal, path: &[PathStep]) -> Option<&'a mut JsonVal> {
+    for step in path {
+        match step {
+            PathStep::Key(k) => {
+                cur = cur.as_obj_mut()?.get_mut(k)?;
+            }
+            PathStep::Index(idx) => {
+                cur = cur.as_arr_mut()?.get_mut(*idx)?;
+            }
+        }
+    }
+    Some(cur)
+}
+
+fn clamp_strings_recursive(
+    node: &mut JsonVal,
+    max_chars: usize,
+    parent_key: Option<&str>,
+    truncated: &mut bool,
+) {
+    let protected = matches!(parent_key, Some("fullReportPath" | "schema" | "command"));
+    match node {
+        JsonVal::Str(s) if !protected => {
+            let count = s.chars().count();
+            if count > max_chars {
+                let prefix: String = s.chars().take(max_chars).collect();
+                *s = format!("{prefix}...");
+                *truncated = true;
+            }
+        }
+        JsonVal::Arr(items) => {
+            for item in items.iter_mut() {
+                clamp_strings_recursive(item, max_chars, None, truncated);
+            }
+        }
+        JsonVal::Obj(map) => {
+            for (k, v) in map.iter_mut() {
+                clamp_strings_recursive(v, max_chars, Some(k.as_str()), truncated);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn format_human_summary(
+    cmd: &Subcommand,
+    graph: &CodeGraph,
+    payload: &JsonVal,
+    compacted: &CompactedJson,
+) -> String {
+    let mut lines = Vec::new();
+    match cmd {
+        Subcommand::Build => {
+            lines.push(format!(
+                "crew-graph build: {} nodes, {} edges, {} cycles, {} symbols (cache hits: {}, rescanned: {}) -> {}",
+                graph.stats.node_count,
+                graph.stats.edge_count,
+                graph.stats.cycle_count,
+                graph.stats.symbol_count,
+                graph.stats.cache_hits,
+                graph.stats.rescanned,
+                GRAPH_REL_PATH
+            ));
+        }
+        Subcommand::Stats => {
+            lines.push(format!(
+                "crew-graph stats: {} nodes, {} edges, {} cycles, {} symbols",
+                graph.stats.node_count,
+                graph.stats.edge_count,
+                graph.stats.cycle_count,
+                graph.stats.symbol_count
+            ));
+            if !graph.stats.by_language.is_empty() {
+                let langs: Vec<String> = graph
+                    .stats
+                    .by_language
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                lines.push(format!("languages: {}", langs.join(", ")));
+            }
+        }
+        Subcommand::Deps { file } => {
+            let deps = payload
+                .get("dependencies")
+                .and_then(JsonVal::as_arr)
+                .map_or(&[][..], |v| v);
+            lines.push(format!("deps ({file}): {} outgoing", deps.len()));
+            for item in deps.iter().take(50) {
+                if let Some(f) = item.get("file").and_then(JsonVal::as_str) {
+                    lines.push(format!("  -> {f}"));
+                }
+            }
+        }
+        Subcommand::Rdeps { file } => {
+            let rdeps = payload
+                .get("dependents")
+                .and_then(JsonVal::as_arr)
+                .map_or(&[][..], |v| v);
+            lines.push(format!("rdeps ({file}): {} incoming", rdeps.len()));
+            for item in rdeps.iter().take(50) {
+                if let Some(f) = item.get("file").and_then(JsonVal::as_str) {
+                    lines.push(format!("  <- {f}"));
+                }
+            }
+        }
+        Subcommand::BlastRadius { file } => {
+            let up = payload
+                .get("upstreamCount")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            let down = payload
+                .get("downstreamCount")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            let total = payload
+                .get("impactedCount")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            lines.push(format!(
+                "blast-radius ({file}): {total} impacted ({up} upstream, {down} downstream)"
+            ));
+        }
+        Subcommand::Cycles => {
+            let cycles = graph.find_cycles();
+            lines.push(format!("cycles: {}", cycles.len()));
+            for c in cycles.iter().take(25) {
+                lines.push(format!(
+                    "  [{} size={}] {}",
+                    c.kind,
+                    c.size,
+                    c.nodes.join(" <-> ")
+                ));
+            }
+        }
+        Subcommand::Symbol { name } => {
+            let defs = payload
+                .get("definitionCount")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            let refs = payload
+                .get("referenceFileCount")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            lines.push(format!(
+                "symbol ({name}): {defs} definitions, {refs} referencing files"
+            ));
+            if let Some(darr) = payload.get("definitions").and_then(JsonVal::as_arr) {
+                for d in darr.iter().take(30) {
+                    let f = d.get("file").and_then(JsonVal::as_str).unwrap_or("?");
+                    let l = d.get("line").and_then(JsonVal::as_usize).unwrap_or(0);
+                    let k = d.get("kind").and_then(JsonVal::as_str).unwrap_or("symbol");
+                    lines.push(format!("  {f}:{l} ({k})"));
+                }
+            }
+        }
+    }
+
+    if let Some(ref out_rel) = compacted.full_report_path {
+        lines.push(format!("full report: {out_rel}"));
+    }
+
+    let mut joined = lines.join("\n");
+    let budget = MAX_OUTPUT_BYTES.saturating_sub(1);
+    if joined.len() > budget {
+        let mut end = budget.saturating_sub(16);
+        while end > 0 && !joined.is_char_boundary(end) {
+            end -= 1;
+        }
+        joined.truncate(end);
+        joined.push_str("\n...[truncated]");
+    }
+    joined
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_json_enforces_8kib_budget_on_huge_arrays() {
+        let mut items = Vec::new();
+        for idx in 0..1000 {
+            let mut m = BTreeMap::new();
+            m.insert(
+                "file".to_string(),
+                JsonVal::from(format!("packages/module_{idx:04}/src/deep/component_{idx:04}.ts")),
+            );
+            m.insert("instability".to_string(), JsonVal::from(0.5));
+            items.push(JsonVal::Obj(m));
+        }
+
+        let mut root = base_envelope("stats");
+        root.insert("hotspots".to_string(), JsonVal::Arr(items));
+        let payload = JsonVal::Obj(root);
+
+        let res = compact_json_payload(&payload, &CompactOptions::default()).expect("compact");
+        assert!(res.truncated);
+        assert!(res.omitted > 0);
+        assert!(res.json.len() + 1 <= MAX_OUTPUT_BYTES);
+
+        let parsed = crate::json::parse_json(&res.json).expect("valid json");
+        assert_eq!(parsed.get("truncated").and_then(JsonVal::as_bool), Some(true));
+        assert!(parsed.get("omitted").and_then(JsonVal::as_usize).unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn cli_parser_supports_flags_before_and_after_subcommands() {
+        let action = parse_cli_args([
+            "--root",
+            "my-proj",
+            "blast-radius",
+            "src/core.rs",
+            "--depth=4",
+            "--top",
+            "10",
+            "--json",
+            "--force",
+            "--out",
+            "reports/blast.json",
+        ])
+        .expect("parse");
+
+        assert_eq!(
+            action,
+            CliAction::Run(CliRequest {
+                command: Subcommand::BlastRadius {
+                    file: "src/core.rs".to_string()
+                },
+                root: PathBuf::from("my-proj"),
+                top: Some(10),
+                depth: 4,
+                out: Some("reports/blast.json".to_string()),
+                owner: None,
+                respect_owner: false,
+                json: true,
+                force: true,
+            })
+        );
+    }
+
+    #[test]
+    fn execute_request_runs_all_subcommands_and_writes_out_atomically() {
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!("crew-graph-query-{pid}-{nanos}"));
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::write(
+            tmp.join("src/index.ts"),
+            "import { compute } from './math';\nexport function run() { return compute(2); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("src/math.ts"),
+            "export function compute(x: number) { return x * 2; }\n",
+        )
+        .unwrap();
+
+        for args in [
+            vec!["build", "--json"],
+            vec!["deps", "src/index.ts", "--json"],
+            vec!["rdeps", "src/math.ts", "--json"],
+            vec!["blast-radius", "src/math.ts", "--depth", "2", "--json"],
+            vec!["cycles", "--json"],
+            vec!["symbol", "compute", "--json"],
+            vec!["stats", "--json", "--out", "reports/full-stats.json"],
+        ] {
+            let mut full_args: Vec<String> = args.into_iter().map(String::from).collect();
+            full_args.push("--root".to_string());
+            full_args.push(tmp.to_string_lossy().into_owned());
+            let CliAction::Run(req) = parse_cli_args(&full_args).expect("parse cli") else {
+                panic!("expected Run");
+            };
+            let out = execute_request(&req).expect("execute");
+            assert!(out.len() + 1 <= MAX_OUTPUT_BYTES);
+            let parsed = crate::json::parse_json(&out).expect("valid json");
+            assert_eq!(parsed.get("ok").and_then(JsonVal::as_bool), Some(true));
+        }
+
+        assert!(tmp.join("reports/full-stats.json").is_file());
+
+        // Traversal in `--out` must fail closed
+        let bad_req = CliRequest {
+            command: Subcommand::Stats,
+            root: tmp.clone(),
+            top: None,
+            depth: 3,
+            out: Some("../escape.json".to_string()),
+            owner: None,
+            respect_owner: false,
+            json: true,
+            force: false,
+        };
+        assert!(execute_request(&bad_req).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compact_stage_e_handles_many_top_level_keys_fast() {
+        let mut obj = BTreeMap::new();
+        obj.insert("ok".to_string(), JsonVal::Bool(true));
+        obj.insert("schema".to_string(), JsonVal::from("test"));
+        for i in 0..1000usize {
+            obj.insert(format!("k_{i:04}"), JsonVal::from("x".repeat(24)));
+        }
+        let payload = JsonVal::Obj(obj);
+        let opts = CompactOptions {
+            max_bytes: 2048,
+            top: None,
+            resolved_root: None,
+            out_rel_path: None,
+            trailing_newline: false,
+        };
+        let start = std::time::Instant::now();
+        let compacted = compact_json_payload(&payload, &opts).expect("compact succeeds");
+        assert!(compacted.json.len() <= 2048);
+        assert!(compacted.truncated);
+        assert!(compacted.omitted > 900);
+        assert!(start.elapsed().as_millis() < 250);
+    }
+}
