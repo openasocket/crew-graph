@@ -11,7 +11,7 @@ use crate::graph::{
     CodeGraph, GraphError, PathEdgeStep, StalenessReport, FLASHMOB_OWNER, GRAPH_REL_PATH,
 };
 use crate::json::JsonVal;
-use crate::lang::{ImportKind, LocalResolver};
+use crate::lang::{ImportKind, LocalResolver, SymbolKind};
 use crate::walk::{
     is_test_path, normalize_rel_path, validate_root_dir, Language, WalkError, WalkLimits,
 };
@@ -42,6 +42,7 @@ pub enum Subcommand {
     Outline { file: String },
     Cycles,
     Symbol { name: String },
+    Symbols,
     Stats,
 }
 
@@ -56,6 +57,7 @@ impl Subcommand {
             Subcommand::Outline { .. } => "outline",
             Subcommand::Cycles => "cycles",
             Subcommand::Symbol { .. } => "symbol",
+            Subcommand::Symbols => "symbols",
             Subcommand::Stats => "stats",
         }
     }
@@ -106,6 +108,9 @@ pub struct QueryFilters {
     pub offset: usize,
     pub tests_only: bool,
     pub exclude_tests: bool,
+    pub strict: bool,
+    pub kind: Option<SymbolKind>,
+    pub exported_only: bool,
 }
 
 impl QueryFilters {
@@ -117,6 +122,9 @@ impl QueryFilters {
             offset: req.offset,
             tests_only: req.tests_only,
             exclude_tests: req.exclude_tests,
+            strict: req.strict,
+            kind: req.kind,
+            exported_only: req.exported_only,
         }
     }
 
@@ -169,6 +177,10 @@ pub struct CliRequest {
     pub direction: BlastDirection,
     pub lang: Option<Language>,
     pub prefix: Option<String>,
+    pub file: Option<String>,
+    pub kind: Option<SymbolKind>,
+    pub exported_only: bool,
+    pub strict: bool,
     pub offset: usize,
     pub tests_only: bool,
     pub exclude_tests: bool,
@@ -253,13 +265,18 @@ pub fn help_text() -> &'static str {
         "  outline <file>               Show cached exports, definitions, and imports for <file>\n",
         "  cycles                       Detect circular dependencies (Tarjan SCC + self-loops)\n",
         "  symbol <name>                Locate definitions, exports, and references for <name>\n",
+        "  symbols                      List/search symbols by prefix, file, kind, or export status\n",
         "  stats                        Summarize nodes, edges, languages, cycles, and hotspots\n\n",
         "OPTIONS:\n",
         "  --root <dir>                 Project root directory (default: .)\n",
         "  --depth <n>                  Max hop depth for blast-radius (default: 3)\n",
         "  --direction <dir>            blast-radius direction: upstream, downstream, or both\n",
         "  --lang <id>                  Filter results to a single language id (e.g. rust, typescript)\n",
-        "  --prefix <rel-dir>           Filter results to files under a relative directory prefix\n",
+        "  --prefix <dir|str>           Filter by relative directory prefix (or symbol prefix for symbols)\n",
+        "  --file <path>                Filter symbols to a specific relative file path\n",
+        "  --kind <symbol-kind>         Filter symbols by kind (e.g. function, struct, class, interface)\n",
+        "  --exported-only              Include only exported symbol definitions\n",
+        "  --strict                     Restrict symbol referencedIn to edge-confirmed references\n",
         "  --offset <n>                 Skip the first <n> items before applying --top\n",
         "  --tests-only                 Include only test files in query results\n",
         "  --exclude-tests              Exclude test files from query results\n",
@@ -384,7 +401,7 @@ where
 
     if raw_args.is_empty() {
         return Err(CliError::Usage(
-            "missing command (expected: build, deps, rdeps, blast-radius, path, outline, cycles, symbol, stats; pass --help for usage)".into(),
+            "missing command (expected: build, deps, rdeps, blast-radius, path, outline, cycles, symbol, symbols, stats; pass --help for usage)".into(),
         ));
     }
 
@@ -393,7 +410,11 @@ where
     let mut depth: Option<usize> = None;
     let mut direction: Option<BlastDirection> = None;
     let mut lang: Option<Language> = None;
-    let mut prefix: Option<String> = None;
+    let mut raw_prefix: Option<String> = None;
+    let mut file: Option<String> = None;
+    let mut kind: Option<SymbolKind> = None;
+    let mut exported_only = false;
+    let mut strict = false;
     let mut offset: usize = 0;
     let mut tests_only = false;
     let mut exclude_tests = false;
@@ -456,6 +477,50 @@ where
             idx += 1;
             continue;
         }
+        if arg == "--strict" {
+            strict = true;
+            idx += 1;
+            continue;
+        }
+        if arg == "--exported-only" {
+            exported_only = true;
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--kind=") {
+            kind = Some(parse_kind_flag(val)?);
+            idx += 1;
+            continue;
+        }
+        if arg == "--kind" {
+            idx += 1;
+            let val = raw_args
+                .get(idx)
+                .ok_or_else(|| CliError::Usage("--kind requires a symbol kind identifier".into()))?;
+            kind = Some(parse_kind_flag(val)?);
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--file=") {
+            if val.trim().is_empty() {
+                return Err(CliError::Usage("--file requires a file path".into()));
+            }
+            file = Some(val.to_string());
+            idx += 1;
+            continue;
+        }
+        if arg == "--file" {
+            idx += 1;
+            let val = raw_args
+                .get(idx)
+                .ok_or_else(|| CliError::Usage("--file requires a file path".into()))?;
+            if val.trim().is_empty() {
+                return Err(CliError::Usage("--file requires a file path".into()));
+            }
+            file = Some(val.clone());
+            idx += 1;
+            continue;
+        }
         if let Some(val) = arg.strip_prefix("--direction=") {
             direction = Some(parse_direction_flag(val)?);
             idx += 1;
@@ -485,7 +550,7 @@ where
             continue;
         }
         if let Some(val) = arg.strip_prefix("--prefix=") {
-            prefix = Some(parse_prefix_flag(val)?);
+            raw_prefix = Some(val.to_string());
             idx += 1;
             continue;
         }
@@ -493,8 +558,8 @@ where
             idx += 1;
             let val = raw_args
                 .get(idx)
-                .ok_or_else(|| CliError::Usage("--prefix requires a relative directory".into()))?;
-            prefix = Some(parse_prefix_flag(val)?);
+                .ok_or_else(|| CliError::Usage("--prefix requires a value".into()))?;
+            raw_prefix = Some(val.clone());
             idx += 1;
             continue;
         }
@@ -670,16 +735,34 @@ where
                 name: sym.to_string(),
             }
         }
+        "symbols" => {
+            expect_arg_count("symbols", &positionals, 1)?;
+            Subcommand::Symbols
+        }
         "stats" => {
             expect_arg_count("stats", &positionals, 1)?;
             Subcommand::Stats
         }
         other => {
             return Err(CliError::Usage(format!(
-                "unknown subcommand '{other}' (expected: build, deps, rdeps, blast-radius, path, outline, cycles, symbol, stats)"
+                "unknown subcommand '{other}' (expected: build, deps, rdeps, blast-radius, path, outline, cycles, symbol, symbols, stats)"
             )));
         }
     };
+
+    let prefix = match raw_prefix {
+        Some(raw) if matches!(command, Subcommand::Symbols) => {
+            Some(parse_symbol_prefix_flag(&raw)?)
+        }
+        Some(raw) => Some(parse_prefix_flag(&raw)?),
+        None => None,
+    };
+
+    if file.is_some() && !matches!(command, Subcommand::Symbols) {
+        return Err(CliError::Usage(
+            "--file is only supported with the 'symbols' subcommand".into(),
+        ));
+    }
 
     if depth.is_some() && !matches!(command, Subcommand::BlastRadius { .. }) {
         return Err(CliError::Usage(
@@ -719,6 +802,10 @@ where
         direction: direction.unwrap_or(BlastDirection::Both),
         lang,
         prefix,
+        file,
+        kind,
+        exported_only,
+        strict,
         offset,
         tests_only,
         exclude_tests,
@@ -730,6 +817,29 @@ where
         json,
         force,
     }))
+}
+
+fn parse_kind_flag(raw: &str) -> Result<SymbolKind, CliError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    SymbolKind::from_id(&trimmed).ok_or_else(|| {
+        CliError::Usage(format!(
+            "invalid --kind '{raw}': expected function, class, struct, enum, interface, trait, type, const, module, impl, package, service, message, or resource"
+        ))
+    })
+}
+
+fn parse_symbol_prefix_flag(raw: &str) -> Result<String, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+    {
+        return Err(CliError::Usage(
+            "--prefix requires a non-empty symbol name prefix".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 fn parse_direction_flag(raw: &str) -> Result<BlastDirection, CliError> {
@@ -1015,6 +1125,31 @@ pub fn execute_request_with_stdin<R: Read>(
                 query_read_only,
             )?;
             let p = symbol_payload_filtered(&g, name, &filters);
+            (g, stale, p)
+        }
+        Subcommand::Symbols => {
+            let target_file = match &req.file {
+                Some(raw_f) => Some(
+                    resolve_path_within_root(&resolved_root, raw_f)
+                        .map_err(GraphError::from)?,
+                ),
+                None => None,
+            };
+            let (g, stale) = load_or_refresh_with_options(
+                &resolved_root,
+                req.refresh,
+                req.force,
+                req.owner.clone(),
+                query_read_only,
+            )?;
+            let mut sym_filters = filters.clone();
+            sym_filters.prefix = None;
+            let p = symbols_payload_filtered(
+                &g,
+                req.prefix.as_deref(),
+                target_file.as_deref(),
+                &sym_filters,
+            );
             (g, stale, p)
         }
         Subcommand::Stats => {
@@ -1783,12 +1918,19 @@ pub fn symbol_payload_filtered(
     filters: &QueryFilters,
 ) -> JsonVal {
     let mut defs_arr: Vec<JsonVal> = Vec::new();
-    let mut referenced_set: BTreeSet<String> = BTreeSet::new();
     let mut exported_by_set: BTreeSet<String> = BTreeSet::new();
 
     if let Some(entry) = graph.symbols.get(name) {
         for d in &entry.definitions {
             if !filters.matches_graph_file(graph, &d.file) {
+                continue;
+            }
+            if let Some(want_kind) = filters.kind {
+                if d.kind != want_kind {
+                    continue;
+                }
+            }
+            if filters.exported_only && !d.exported {
                 continue;
             }
             let mut dm = BTreeMap::new();
@@ -1802,35 +1944,59 @@ pub fn symbol_payload_filtered(
                 exported_by_set.insert(d.file.clone());
             }
         }
-        for r in &entry.referenced_in {
-            if filters.matches_graph_file(graph, r) {
-                referenced_set.insert(r.clone());
+    }
+
+    // Also inspect per-file exports in `file_cache` and `nodes` (captures re-exports).
+    if filters.kind.is_none() {
+        for node in &graph.nodes {
+            if !filters.matches_graph_file(graph, &node.file) {
+                continue;
+            }
+            if node.exports.iter().any(|s| s == name) {
+                exported_by_set.insert(node.file.clone());
+            }
+        }
+        for (rel_path, cached) in &graph.file_cache {
+            if !filters.matches_graph_file(graph, rel_path) {
+                continue;
+            }
+            if cached
+                .scanned
+                .exports
+                .binary_search_by(|s| s.as_str().cmp(name))
+                .is_ok()
+                || cached.scanned.exports.iter().any(|s| s == name)
+            {
+                exported_by_set.insert(rel_path.clone());
             }
         }
     }
 
-    // Also inspect per-file exports and references in `file_cache` (captures re-exports & imported refs).
-    for (rel_path, cached) in &graph.file_cache {
-        if !filters.matches_graph_file(graph, rel_path) {
-            continue;
+    let classified =
+        graph.classify_symbol_references_filtered(name, filters.kind, filters.exported_only);
+    let confirmed_filtered: Vec<String> = classified
+        .confirmed
+        .into_iter()
+        .filter(|r| filters.matches_graph_file(graph, r))
+        .collect();
+    let lexical_filtered: Vec<String> = classified
+        .lexical
+        .into_iter()
+        .filter(|r| filters.matches_graph_file(graph, r))
+        .collect();
+
+    let referenced_filtered: Vec<String> = if filters.strict {
+        confirmed_filtered.clone()
+    } else {
+        let mut union_set: BTreeSet<String> = BTreeSet::new();
+        for f in &confirmed_filtered {
+            union_set.insert(f.clone());
         }
-        if cached
-            .scanned
-            .exports
-            .binary_search_by(|s| s.as_str().cmp(name))
-            .is_ok()
-        {
-            exported_by_set.insert(rel_path.clone());
+        for f in &lexical_filtered {
+            union_set.insert(f.clone());
         }
-        if cached
-            .scanned
-            .references
-            .binary_search_by(|s| s.as_str().cmp(name))
-            .is_ok()
-        {
-            referenced_set.insert(rel_path.clone());
-        }
-    }
+        union_set.into_iter().collect()
+    };
 
     let needle_lower = name.to_ascii_lowercase();
     let mut partial_matches: Vec<JsonVal> = Vec::new();
@@ -1852,7 +2018,17 @@ pub fn symbol_payload_filtered(
         .skip(filters.offset)
         .map(|s| JsonVal::from(s.as_str()))
         .collect();
-    let referenced_in: Vec<JsonVal> = referenced_set
+    let confirmed_arr: Vec<JsonVal> = confirmed_filtered
+        .iter()
+        .skip(filters.offset)
+        .map(|s| JsonVal::from(s.as_str()))
+        .collect();
+    let lexical_arr: Vec<JsonVal> = lexical_filtered
+        .iter()
+        .skip(filters.offset)
+        .map(|s| JsonVal::from(s.as_str()))
+        .collect();
+    let referenced_in: Vec<JsonVal> = referenced_filtered
         .iter()
         .skip(filters.offset)
         .map(|s| JsonVal::from(s.as_str()))
@@ -1860,6 +2036,13 @@ pub fn symbol_payload_filtered(
 
     let mut m = base_envelope("symbol");
     m.insert("symbol".to_string(), JsonVal::from(name));
+    m.insert("strict".to_string(), JsonVal::from(filters.strict));
+    if let Some(want_kind) = filters.kind {
+        m.insert("kind".to_string(), JsonVal::from(want_kind.as_str()));
+    }
+    if filters.exported_only {
+        m.insert("exportedOnly".to_string(), JsonVal::from(true));
+    }
     if filters.offset > 0 {
         m.insert("offset".to_string(), JsonVal::from(filters.offset));
     }
@@ -1871,10 +2054,117 @@ pub fn symbol_payload_filtered(
         "referenceFileCount".to_string(),
         JsonVal::from(referenced_in.len()),
     );
+    m.insert(
+        "confirmedCount".to_string(),
+        JsonVal::from(confirmed_arr.len()),
+    );
+    m.insert("lexicalCount".to_string(), JsonVal::from(lexical_arr.len()));
     m.insert("definitions".to_string(), JsonVal::Arr(defs_arr));
     m.insert("exportedBy".to_string(), JsonVal::Arr(exported_by));
+    m.insert(
+        "confirmedReferences".to_string(),
+        JsonVal::Arr(confirmed_arr),
+    );
+    m.insert("lexicalReferences".to_string(), JsonVal::Arr(lexical_arr));
     m.insert("referencedIn".to_string(), JsonVal::Arr(referenced_in));
     m.insert("partialMatches".to_string(), JsonVal::Arr(partial_matches));
+    JsonVal::Obj(m)
+}
+
+pub fn symbols_payload(
+    graph: &CodeGraph,
+    name_prefix: Option<&str>,
+    file_filter: Option<&str>,
+) -> JsonVal {
+    symbols_payload_filtered(graph, name_prefix, file_filter, &QueryFilters::default())
+}
+
+pub fn symbols_payload_filtered(
+    graph: &CodeGraph,
+    name_prefix: Option<&str>,
+    file_filter: Option<&str>,
+    filters: &QueryFilters,
+) -> JsonVal {
+    let mut matched: Vec<JsonVal> = Vec::new();
+
+    for (sym_name, entry) in &graph.symbols {
+        if let Some(pref) = name_prefix {
+            if !sym_name.starts_with(pref) {
+                continue;
+            }
+        }
+
+        let matching_defs: Vec<_> = entry
+            .definitions
+            .iter()
+            .filter(|d| {
+                if let Some(target_file) = file_filter {
+                    if d.file != target_file {
+                        return false;
+                    }
+                }
+                if let Some(want_kind) = filters.kind {
+                    if d.kind != want_kind {
+                        return false;
+                    }
+                }
+                if filters.exported_only && !d.exported {
+                    return false;
+                }
+                filters.matches_graph_file(graph, &d.file)
+            })
+            .collect();
+
+        if matching_defs.is_empty() {
+            continue;
+        }
+
+        let classified = graph.classify_symbol_references(sym_name);
+        let confirmed_count = classified.confirmed.len();
+        let ref_count = if filters.strict {
+            confirmed_count
+        } else {
+            confirmed_count + classified.lexical.len()
+        };
+
+        for d in matching_defs {
+            let mut sm = BTreeMap::new();
+            sm.insert("name".to_string(), JsonVal::from(d.name.as_str()));
+            sm.insert("kind".to_string(), JsonVal::from(d.kind.as_str()));
+            sm.insert("file".to_string(), JsonVal::from(d.file.as_str()));
+            sm.insert("line".to_string(), JsonVal::from(d.line));
+            sm.insert("exported".to_string(), JsonVal::from(d.exported));
+            sm.insert(
+                "confirmedReferenceCount".to_string(),
+                JsonVal::from(confirmed_count),
+            );
+            sm.insert("referenceCount".to_string(), JsonVal::from(ref_count));
+            matched.push(JsonVal::Obj(sm));
+        }
+    }
+
+    let total_matched = matched.len();
+    let symbols_arr: Vec<JsonVal> = matched.into_iter().skip(filters.offset).collect();
+
+    let mut m = base_envelope("symbols");
+    if let Some(pref) = name_prefix {
+        m.insert("prefix".to_string(), JsonVal::from(pref));
+    }
+    if let Some(target_file) = file_filter {
+        m.insert("file".to_string(), JsonVal::from(target_file));
+    }
+    if let Some(want_kind) = filters.kind {
+        m.insert("kind".to_string(), JsonVal::from(want_kind.as_str()));
+    }
+    if filters.exported_only {
+        m.insert("exportedOnly".to_string(), JsonVal::from(true));
+    }
+    if filters.offset > 0 {
+        m.insert("offset".to_string(), JsonVal::from(filters.offset));
+    }
+    m.insert("totalMatched".to_string(), JsonVal::from(total_matched));
+    m.insert("count".to_string(), JsonVal::from(symbols_arr.len()));
+    m.insert("symbols".to_string(), JsonVal::Arr(symbols_arr));
     JsonVal::Obj(m)
 }
 
@@ -2536,8 +2826,16 @@ fn format_human_summary(
                 .get("referenceFileCount")
                 .and_then(JsonVal::as_usize)
                 .unwrap_or(0);
+            let confirmed = payload
+                .get("confirmedCount")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            let lexical = payload
+                .get("lexicalCount")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
             lines.push(format!(
-                "symbol ({name}): {defs} definitions, {refs} referencing files"
+                "symbol ({name}): {defs} definitions, {refs} referencing files ({confirmed} confirmed, {lexical} lexical)"
             ));
             if let Some(darr) = payload.get("definitions").and_then(JsonVal::as_arr) {
                 for d in darr.iter().take(30) {
@@ -2545,6 +2843,31 @@ fn format_human_summary(
                     let l = d.get("line").and_then(JsonVal::as_usize).unwrap_or(0);
                     let k = d.get("kind").and_then(JsonVal::as_str).unwrap_or("symbol");
                     lines.push(format!("  {f}:{l} ({k})"));
+                }
+            }
+        }
+        Subcommand::Symbols => {
+            let count = payload
+                .get("count")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            let total = payload
+                .get("totalMatched")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(count);
+            lines.push(format!("symbols: {count} shown ({total} matched)"));
+            if let Some(sarr) = payload.get("symbols").and_then(JsonVal::as_arr) {
+                for s in sarr.iter().take(40) {
+                    let name = s.get("name").and_then(JsonVal::as_str).unwrap_or("?");
+                    let kind = s.get("kind").and_then(JsonVal::as_str).unwrap_or("symbol");
+                    let file = s.get("file").and_then(JsonVal::as_str).unwrap_or("?");
+                    let line = s.get("line").and_then(JsonVal::as_usize).unwrap_or(0);
+                    let exported = s
+                        .get("exported")
+                        .and_then(JsonVal::as_bool)
+                        .unwrap_or(false);
+                    let exp_tag = if exported { "exported" } else { "internal" };
+                    lines.push(format!("  {name} ({kind}, {exp_tag}) -> {file}:{line}"));
                 }
             }
         }
@@ -2627,6 +2950,10 @@ mod tests {
                 direction: BlastDirection::Both,
                 lang: None,
                 prefix: None,
+                file: None,
+                kind: None,
+                exported_only: false,
+                strict: false,
                 offset: 0,
                 tests_only: false,
                 exclude_tests: false,
@@ -2670,6 +2997,8 @@ mod tests {
             vec!["outline", "src/index.ts", "--json"],
             vec!["cycles", "--json"],
             vec!["symbol", "compute", "--json"],
+            vec!["symbol", "compute", "--strict", "--json"],
+            vec!["symbols", "--prefix", "comp", "--kind", "function", "--exported-only", "--json"],
             vec!["stats", "--json", "--out", "reports/full-stats.json"],
         ] {
             let mut full_args: Vec<String> = args.into_iter().map(String::from).collect();
@@ -2695,6 +3024,10 @@ mod tests {
             direction: BlastDirection::Both,
             lang: None,
             prefix: None,
+            file: None,
+            kind: None,
+            exported_only: false,
+            strict: false,
             offset: 0,
             tests_only: false,
             exclude_tests: false,

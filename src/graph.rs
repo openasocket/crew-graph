@@ -238,6 +238,13 @@ pub struct SymbolEntry {
     pub referenced_in: Vec<String>,
 }
 
+/// Edge-confirmed vs. lexical-only cross-file reference split for a symbol.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SymbolReferences {
+    pub confirmed: Vec<String>,
+    pub lexical: Vec<String>,
+}
+
 /// Strongly connected component (`size > 1`) or explicit file `self-loop` (`size == 1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CycleRecord {
@@ -1081,6 +1088,206 @@ impl CodeGraph {
             file_cache,
             symbols,
             stats,
+        }
+    }
+
+    /// Classify cross-file references to `name` into edge-backed `confirmed` references
+    /// (direct or 2-hop re-export dependency edge to a defining/exporting file, or explicit
+    /// `ImportSpec.symbols` edge targeting a defining/exporting file) vs. `lexical` token hits.
+    pub fn classify_symbol_references(&self, name: &str) -> SymbolReferences {
+        self.classify_symbol_references_filtered(name, None, false)
+    }
+
+    /// Classify cross-file references to `name` with optional definition `kind` and `exported_only`
+    /// constraints on origin definitions.
+    pub fn classify_symbol_references_filtered(
+        &self,
+        name: &str,
+        kind_filter: Option<SymbolKind>,
+        exported_only: bool,
+    ) -> SymbolReferences {
+        let mut all_refs: BTreeSet<&str> = BTreeSet::new();
+        let mut def_files: BTreeSet<&str> = BTreeSet::new();
+        let mut export_files: BTreeSet<&str> = BTreeSet::new();
+
+        if let Some(entry) = self.symbols.get(name) {
+            for d in &entry.definitions {
+                if let Some(want_kind) = kind_filter {
+                    if d.kind != want_kind {
+                        continue;
+                    }
+                }
+                if exported_only && !d.exported {
+                    continue;
+                }
+                def_files.insert(d.file.as_str());
+                if d.exported {
+                    export_files.insert(d.file.as_str());
+                }
+            }
+            for r in &entry.referenced_in {
+                all_refs.insert(r.as_str());
+            }
+        }
+
+        for (rel_path, cached) in &self.file_cache {
+            for d in &cached.scanned.definitions {
+                if d.name != name {
+                    continue;
+                }
+                if let Some(want_kind) = kind_filter {
+                    if d.kind != want_kind {
+                        continue;
+                    }
+                }
+                if exported_only && !d.exported {
+                    continue;
+                }
+                def_files.insert(rel_path.as_str());
+                if d.exported {
+                    export_files.insert(rel_path.as_str());
+                }
+            }
+            if cached
+                .scanned
+                .references
+                .binary_search_by(|s| s.as_str().cmp(name))
+                .is_ok()
+                || cached.scanned.references.iter().any(|s| s == name)
+            {
+                all_refs.insert(rel_path.as_str());
+            }
+        }
+
+        let mut raw_exporters: BTreeSet<&str> = BTreeSet::new();
+        for node in &self.nodes {
+            if node.exports.iter().any(|s| s == name) {
+                raw_exporters.insert(node.file.as_str());
+            }
+        }
+        for (rel_path, cached) in &self.file_cache {
+            if cached
+                .scanned
+                .exports
+                .binary_search_by(|s| s.as_str().cmp(name))
+                .is_ok()
+                || cached.scanned.exports.iter().any(|s| s == name)
+            {
+                raw_exporters.insert(rel_path.as_str());
+            }
+        }
+
+        let mut out_edges: BTreeMap<&str, Vec<&EdgeRecord>> = BTreeMap::new();
+        for edge in &self.edges {
+            if edge.from == edge.to {
+                continue;
+            }
+            out_edges
+                .entry(edge.from.as_str())
+                .or_default()
+                .push(edge);
+        }
+
+        if kind_filter.is_none() {
+            export_files.extend(raw_exporters.iter().copied());
+        } else {
+            // Retain re-exporters that reach at least one matching definition file within 2 hops.
+            for &exp_file in &raw_exporters {
+                if def_files.contains(exp_file) {
+                    export_files.insert(exp_file);
+                    continue;
+                }
+                if let Some(edges1) = out_edges.get(exp_file) {
+                    let reaches = edges1.iter().any(|e1| {
+                        def_files.contains(e1.to.as_str())
+                            || (raw_exporters.contains(e1.to.as_str())
+                                && out_edges.get(e1.to.as_str()).is_some_and(|edges2| {
+                                    edges2
+                                        .iter()
+                                        .any(|e2| def_files.contains(e2.to.as_str()))
+                                }))
+                    });
+                    if reaches {
+                        export_files.insert(exp_file);
+                    }
+                }
+            }
+        }
+
+        let mut origin_files: BTreeSet<&str> = def_files.clone();
+        origin_files.extend(export_files.iter().copied());
+
+        // Files that re-export `name` explicitly or via wildcard `export * from '...'`.
+        let mut reexport_files: BTreeSet<&str> = export_files.clone();
+        for edge in &self.edges {
+            if edge.from != edge.to
+                && origin_files.contains(edge.to.as_str())
+                && edge.symbols.iter().any(|s| s == "*")
+            {
+                reexport_files.insert(edge.from.as_str());
+            }
+        }
+
+        let mut confirmed_set: BTreeSet<&str> = BTreeSet::new();
+
+        // Rule B: explicit `ImportSpec.symbols` (`EdgeRecord.symbols`) targeting a defining/exporting
+        // file (or a wildcard/re-export barrel targeting a defining/exporting file).
+        for edge in &self.edges {
+            if edge.from == edge.to {
+                continue;
+            }
+            if !edge.symbols.iter().any(|s| s == name) {
+                continue;
+            }
+            let targets_origin = origin_files.contains(edge.to.as_str())
+                || (reexport_files.contains(edge.to.as_str())
+                    && out_edges.get(edge.to.as_str()).is_some_and(|edges2| {
+                        edges2
+                            .iter()
+                            .any(|e2| e2.to != edge.from && origin_files.contains(e2.to.as_str()))
+                    }));
+            if targets_origin {
+                confirmed_set.insert(edge.from.as_str());
+            }
+        }
+
+        // Rule A: classify every file in `referenced_in` by 1-hop or 2-hop (via re-exporting files)
+        // dependency edge to a defining or exporting file.
+        let mut lexical_set: BTreeSet<&str> = BTreeSet::new();
+        for &ref_file in &all_refs {
+            if confirmed_set.contains(ref_file) {
+                continue;
+            }
+            let mut has_backing_edge = false;
+            if let Some(edges1) = out_edges.get(ref_file) {
+                for e1 in edges1 {
+                    let mid = e1.to.as_str();
+                    if origin_files.contains(mid) {
+                        has_backing_edge = true;
+                        break;
+                    }
+                    if reexport_files.contains(mid) {
+                        if let Some(edges2) = out_edges.get(mid) {
+                            if edges2.iter().any(|e2| {
+                                e2.to.as_str() != ref_file && origin_files.contains(e2.to.as_str())
+                            }) {
+                                has_backing_edge = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if has_backing_edge {
+                confirmed_set.insert(ref_file);
+            } else {
+                lexical_set.insert(ref_file);
+            }
+        }
+
+        SymbolReferences {
+            confirmed: confirmed_set.into_iter().map(String::from).collect(),
+            lexical: lexical_set.into_iter().map(String::from).collect(),
         }
     }
 
