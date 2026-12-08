@@ -18,7 +18,7 @@
     - **Network & Process boundaries:** `fetch`, `axios`, `reqwest`, `http.Post`/`http.Get`, `Command::new`, `child_process.exec`/`spawn`, `subprocess.run`/`Popen`.
   - Ensure `cargo check --locked` succeeds with zero warnings.
 
-- [ ] Integrate function summaries, transitive sink propagation, and cross-function flow tracing into `src/graph.rs`:
+- [x] Integrate function summaries, transitive sink propagation, and cross-function flow tracing into `src/graph.rs`:
   - Persist extracted per-file `FunctionSummary` and `SinkSite` records inside `CachedFileEntry` (additive optional fields in `.crew/graph.json`, defaulting to empty when reading older v1 graphs) so incremental `(mtime_secs, size_bytes)` caching automatically avoids re-analyzing unchanged files.
   - Implement transitive sink propagation (`pub fn query_stores(&self, filter_kind: Option<SinkKind>, prefix: Option<&str>, include_wrappers: bool) -> StoresReport`):
     - Lists all direct `SinkSite` locations grouped/filterable by `SinkKind` (`disk-write`, `db-write`, `memory-store`, etc.).

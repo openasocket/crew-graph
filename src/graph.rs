@@ -8,6 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::dataflow::{
+    analyze_file_dataflow, CallFlow, FlowConfidence, FlowDirection, FunctionSummary, SinkKind,
+    SinkSite,
+};
 use crate::json::{parse_json, JsonError, JsonVal};
 use crate::lang::{
     classify_unresolved_import, count_nodes_by_language, scan_source, ImportKind, ImportSpec,
@@ -192,6 +196,8 @@ pub struct CachedFileEntry {
     pub size_bytes: u64,
     pub language: Language,
     pub scanned: ScannedFile,
+    pub functions: Vec<FunctionSummary>,
+    pub sinks: Vec<SinkSite>,
 }
 
 /// File node with coupling and Martin instability metrics (`I = Ce / (Ca + Ce)`).
@@ -493,6 +499,99 @@ pub struct UnresolvedImportRecord {
     pub line: usize,
     pub raw: String,
     pub kind: String,
+}
+
+/// Default maximum upward call-chain depth for transitive wrapper propagation in [`CodeGraph::query_stores`].
+pub const DEFAULT_WRAPPER_DEPTH: usize = 6;
+
+/// Default traversal depth for [`CodeGraph::trace_dataflow`].
+pub const DEFAULT_DATAFLOW_DEPTH: usize = 4;
+
+/// Maximum allowed traversal depth for [`CodeGraph::trace_dataflow`].
+pub const MAX_DATAFLOW_DEPTH: usize = 32;
+
+/// Function that transitively reaches a concrete [`SinkSite`] through `1..=DEFAULT_WRAPPER_DEPTH` callees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrapperSink {
+    pub file: String,
+    pub function: String,
+    pub line: usize,
+    pub kind: SinkKind,
+    pub api: String,
+    pub confidence: FlowConfidence,
+    pub hop: usize,
+    pub via: Vec<String>,
+    pub sink_file: String,
+    pub sink_function: Option<String>,
+    pub sink_line: usize,
+}
+
+/// Direct storage/state/boundary sites and optional transitive wrapper functions ([`CodeGraph::query_stores`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoresReport {
+    pub filter_kind: Option<SinkKind>,
+    pub prefix: Option<String>,
+    pub include_wrappers: bool,
+    pub by_kind: BTreeMap<String, usize>,
+    pub sinks: Vec<SinkSite>,
+    pub wrappers: Vec<WrapperSink>,
+}
+
+/// Matched starting function or state symbol definition for [`CodeGraph::trace_dataflow`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataflowOrigin {
+    pub file: String,
+    pub name: String,
+    pub line: usize,
+    pub end_line: usize,
+    pub params: Vec<String>,
+    pub returns_params: Vec<usize>,
+    pub mutates_state: Vec<String>,
+    pub is_entrypoint: bool,
+}
+
+/// Cross-function call hop traversed during forward (`out`) or backward (`in`) dataflow tracing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataflowHop {
+    pub file: String,
+    pub function: String,
+    pub line: usize,
+    pub call_line: usize,
+    pub hop: usize,
+    pub via: Vec<String>,
+    pub arg_param_indices: Vec<(usize, usize)>,
+    pub confidence: FlowConfidence,
+    pub is_entrypoint: bool,
+    pub mutates_state: Vec<String>,
+}
+
+/// Terminal storage/network/process sink (`out`) or upstream input source / entrypoint (`in`) reached by [`CodeGraph::trace_dataflow`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataflowBoundary {
+    pub file: String,
+    pub function: Option<String>,
+    pub line: usize,
+    pub kind: String,
+    pub api: String,
+    pub detail: String,
+    pub hop: usize,
+    pub via: Vec<String>,
+    pub confidence: FlowConfidence,
+}
+
+/// Bidirectional cross-function dataflow trace around `symbol` ([`CodeGraph::trace_dataflow`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataflowTrace {
+    pub symbol: String,
+    pub file_filter: Option<String>,
+    pub direction: FlowDirection,
+    pub max_depth: usize,
+    pub found: bool,
+    pub origins: Vec<DataflowOrigin>,
+    pub forward: Vec<DataflowHop>,
+    pub sinks: Vec<DataflowBoundary>,
+    pub backward: Vec<DataflowHop>,
+    pub sources: Vec<DataflowBoundary>,
 }
 
 /// Complete code dependency and symbol graph persisted to `.crew/graph.json`.
@@ -916,6 +1015,7 @@ pub fn build_in_memory(root: &Path, options: BuildOptions) -> Result<CodeGraph, 
         }
         let mut scanned = scan_source(file.language, &src);
         normalize_scanned_file(&mut scanned);
+        let dataflow = analyze_file_dataflow(&file.rel_path, file.language, &src);
         rescanned += 1;
 
         file_cache.insert(
@@ -925,6 +1025,8 @@ pub fn build_in_memory(root: &Path, options: BuildOptions) -> Result<CodeGraph, 
                 size_bytes: file.size_bytes,
                 language: file.language,
                 scanned,
+                functions: dataflow.functions,
+                sinks: dataflow.sinks,
             },
         );
         retained_files.push(file.clone());
@@ -1139,11 +1241,18 @@ fn load_existing_file_cache(
 
     let mut out = BTreeMap::new();
     for (rel_path, entry_val) in cache_obj {
-        if normalize_rel_path(rel_path).is_err() {
+        let Ok(clean_rel) = normalize_rel_path(rel_path) else {
+            continue;
+        };
+        // Upgrade older pre-v0.2 cache entries that predate `functions` / `sinks` on rebuild.
+        let has_dataflow_fields = entry_val
+            .as_obj()
+            .is_some_and(|o| o.contains_key("functions") && o.contains_key("sinks"));
+        if !has_dataflow_fields {
             continue;
         }
-        if let Some(entry) = parse_cached_file_entry(entry_val) {
-            out.insert(rel_path.clone(), entry);
+        if let Some(entry) = parse_cached_file_entry(&clean_rel, entry_val) {
+            out.insert(clean_rel, entry);
         }
     }
     Ok(out)
@@ -2305,6 +2414,506 @@ impl CodeGraph {
         diff_graphs(baseline, current)
     }
 
+    /// List direct [`SinkSite`] records across the workspace (optionally filtered by `filter_kind`
+    /// and directory `prefix`), and—when `include_wrappers` is `true`—propagate sink reachability
+    /// upward across the resolved function call graph so wrapper functions report `via` chains and
+    /// `confidence: "summary"`.
+    pub fn query_stores(
+        &self,
+        filter_kind: Option<SinkKind>,
+        prefix: Option<&str>,
+        include_wrappers: bool,
+    ) -> StoresReport {
+        let clean_prefix = normalize_optional_prefix(prefix);
+
+        let mut all_direct: Vec<SinkSite> = Vec::new();
+        for entry in self.file_cache.values() {
+            for sink in &entry.sinks {
+                if let Some(want) = filter_kind {
+                    if sink.kind != want {
+                        continue;
+                    }
+                }
+                all_direct.push(sink.clone());
+            }
+        }
+
+        let mut wrappers: Vec<WrapperSink> = Vec::new();
+        if include_wrappers {
+            let cg = self.build_call_graph_index();
+            wrappers = propagate_wrapper_sinks(&cg, filter_kind, DEFAULT_WRAPPER_DEPTH);
+        }
+
+        if let Some(ref pref) = clean_prefix {
+            all_direct.retain(|s| path_matches_prefix(&s.file, pref));
+            wrappers.retain(|w| path_matches_prefix(&w.file, pref));
+        }
+
+        all_direct.sort_by(|a, b| {
+            a.file
+                .cmp(&b.file)
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.kind.cmp(&b.kind))
+                .then_with(|| a.api.cmp(&b.api))
+                .then_with(|| a.function.cmp(&b.function))
+        });
+        all_direct.dedup_by(|a, b| {
+            a.file == b.file
+                && a.line == b.line
+                && a.kind == b.kind
+                && a.api == b.api
+                && a.function == b.function
+        });
+
+        let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
+        for sink in &all_direct {
+            *by_kind
+                .entry(sink.kind.as_str().to_string())
+                .or_insert(0) += 1;
+        }
+
+        wrappers.sort_by(|a, b| {
+            a.hop
+                .cmp(&b.hop)
+                .then_with(|| a.file.cmp(&b.file))
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.function.cmp(&b.function))
+                .then_with(|| a.kind.cmp(&b.kind))
+                .then_with(|| a.api.cmp(&b.api))
+        });
+
+        StoresReport {
+            filter_kind,
+            prefix: clean_prefix,
+            include_wrappers,
+            by_kind,
+            sinks: all_direct,
+            wrappers,
+        }
+    }
+
+    /// Trace forward (`out`), backward (`in`), or bidirectional (`both`) cross-function dataflow
+    /// around `symbol` (optionally restricted to `file`), bounded to `max_depth` hops and cycle-safe.
+    pub fn trace_dataflow(
+        &self,
+        symbol: &str,
+        file: Option<&str>,
+        direction: FlowDirection,
+        max_depth: usize,
+    ) -> DataflowTrace {
+        let trimmed_sym = symbol.trim();
+        let clean_file = file
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| normalize_rel_path(raw).unwrap_or_else(|_| raw.replace('\\', "/")));
+        let effective_depth = max_depth.min(MAX_DATAFLOW_DEPTH);
+
+        let cg = self.build_call_graph_index();
+
+        // 1. Locate seed functions matching `symbol` (or functions mutating state `symbol` if `symbol` is a global store).
+        let mut seed_indices: Vec<usize> = cg
+            .funcs
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| {
+                f.name == trimmed_sym
+                    && clean_file
+                        .as_deref()
+                        .is_none_or(|want_f| f.file == want_f)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+
+        if seed_indices.is_empty() && !trimmed_sym.is_empty() {
+            seed_indices = cg
+                .funcs
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| {
+                    f.mutates_state.iter().any(|st| st == trimmed_sym)
+                        && clean_file
+                            .as_deref()
+                            .is_none_or(|want_f| f.file == want_f)
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+        }
+
+        let symbol_exists = !seed_indices.is_empty()
+            || self.symbols.get(trimmed_sym).is_some_and(|entry| {
+                clean_file
+                    .as_deref()
+                    .is_none_or(|wf| entry.definitions.iter().any(|d| d.file == wf))
+            });
+
+        let origins: Vec<DataflowOrigin> = seed_indices
+            .iter()
+            .map(|&idx| {
+                let f = cg.funcs[idx];
+                let no_callers = cg.incoming.get(&idx).is_none_or(Vec::is_empty);
+                DataflowOrigin {
+                    file: f.file.clone(),
+                    name: f.name.clone(),
+                    line: f.line,
+                    end_line: f.end_line,
+                    params: f.params.clone(),
+                    returns_params: f.returns_params.clone(),
+                    mutates_state: f.mutates_state.clone(),
+                    is_entrypoint: f.name == "main"
+                        || (is_entrypoint_path(&f.file) && no_callers),
+                }
+            })
+            .collect();
+
+        let mut forward: Vec<DataflowHop> = Vec::new();
+        let mut sinks: Vec<DataflowBoundary> = Vec::new();
+        let mut backward: Vec<DataflowHop> = Vec::new();
+        let mut sources: Vec<DataflowBoundary> = Vec::new();
+
+        // 2. Forward (`out`) traversal: parameters/locals -> callee arguments -> terminal effect sinks.
+        if matches!(direction, FlowDirection::Out | FlowDirection::Both) && !seed_indices.is_empty()
+        {
+            #[derive(Clone)]
+            struct FwdState {
+                fn_idx: usize,
+                hop: usize,
+                via_chain: Vec<String>,
+                conf: FlowConfidence,
+                active_params: Option<BTreeSet<usize>>,
+            }
+
+            let mut visited: BTreeSet<usize> = BTreeSet::new();
+            let mut frontier: Vec<FwdState> = Vec::new();
+
+            for &s_idx in &seed_indices {
+                if !visited.insert(s_idx) {
+                    continue;
+                }
+                let f0 = cg.funcs[s_idx];
+                let chain = vec![f0.name.clone()];
+                for sink in &f0.sinks {
+                    if sink.kind.is_effect_sink() {
+                        sinks.push(DataflowBoundary {
+                            file: sink.file.clone(),
+                            function: sink.function.clone(),
+                            line: sink.line,
+                            kind: sink.kind.as_str().to_string(),
+                            api: sink.api.clone(),
+                            detail: sink.detail.clone(),
+                            hop: 0,
+                            via: chain.clone(),
+                            confidence: sink.confidence,
+                        });
+                    }
+                }
+                let init_params = if f0.params.is_empty() {
+                    None
+                } else {
+                    Some((0..f0.params.len()).collect())
+                };
+                frontier.push(FwdState {
+                    fn_idx: s_idx,
+                    hop: 0,
+                    via_chain: chain,
+                    conf: FlowConfidence::Direct,
+                    active_params: init_params,
+                });
+            }
+
+            while !frontier.is_empty() {
+                let mut next_frontier: Vec<FwdState> = Vec::new();
+                for cur in &frontier {
+                    if cur.hop >= effective_depth {
+                        continue;
+                    }
+                    let Some(out_edges) = cg.outgoing.get(&cur.fn_idx) else {
+                        continue;
+                    };
+                    let cur_fn = cg.funcs[cur.fn_idx];
+
+                    for edge in out_edges {
+                        let mut matched_pairs: Vec<(usize, usize)> = Vec::new();
+                        let mut callee_tainted: BTreeSet<usize> = BTreeSet::new();
+                        for &(arg_i, param_j) in &edge.arg_param_indices {
+                            let param_is_active = match &cur.active_params {
+                                None => true,
+                                Some(set) => set.contains(&param_j),
+                            };
+                            if param_is_active {
+                                matched_pairs.push((arg_i, param_j));
+                                callee_tainted.insert(arg_i);
+                            }
+                        }
+
+                        let base_step_conf = if !matched_pairs.is_empty() || cur_fn.params.is_empty()
+                        {
+                            FlowConfidence::Summary.compose(edge.confidence)
+                        } else {
+                            FlowConfidence::Heuristic
+                        };
+                        let step_conf = if cur.hop == 0 {
+                            base_step_conf
+                        } else {
+                            cur.conf.compose(base_step_conf)
+                        };
+
+                        if !visited.insert(edge.callee_idx) {
+                            continue;
+                        }
+
+                        let target_fn = cg.funcs[edge.callee_idx];
+                        let next_hop = cur.hop + 1;
+                        let no_callers = cg
+                            .incoming
+                            .get(&edge.callee_idx)
+                            .is_none_or(Vec::is_empty);
+
+                        forward.push(DataflowHop {
+                            file: target_fn.file.clone(),
+                            function: target_fn.name.clone(),
+                            line: target_fn.line,
+                            call_line: edge.call_line,
+                            hop: next_hop,
+                            via: cur.via_chain.clone(),
+                            arg_param_indices: if matched_pairs.is_empty() {
+                                edge.arg_param_indices.clone()
+                            } else {
+                                matched_pairs
+                            },
+                            confidence: step_conf,
+                            is_entrypoint: target_fn.name == "main"
+                                || (is_entrypoint_path(&target_fn.file) && no_callers),
+                            mutates_state: target_fn.mutates_state.clone(),
+                        });
+
+                        let mut next_chain = cur.via_chain.clone();
+                        next_chain.push(target_fn.name.clone());
+
+                        for sink in &target_fn.sinks {
+                            if sink.kind.is_effect_sink() {
+                                sinks.push(DataflowBoundary {
+                                    file: sink.file.clone(),
+                                    function: sink.function.clone(),
+                                    line: sink.line,
+                                    kind: sink.kind.as_str().to_string(),
+                                    api: sink.api.clone(),
+                                    detail: sink.detail.clone(),
+                                    hop: next_hop,
+                                    via: next_chain.clone(),
+                                    confidence: step_conf.compose(sink.confidence),
+                                });
+                            }
+                        }
+
+                        let next_active = if !callee_tainted.is_empty() {
+                            Some(callee_tainted)
+                        } else if target_fn.params.is_empty() {
+                            None
+                        } else {
+                            Some((0..target_fn.params.len()).collect())
+                        };
+
+                        next_frontier.push(FwdState {
+                            fn_idx: edge.callee_idx,
+                            hop: next_hop,
+                            via_chain: next_chain,
+                            conf: step_conf,
+                            active_params: next_active,
+                        });
+                    }
+                }
+                frontier = next_frontier;
+            }
+        }
+
+        // 3. Backward (`in`) traversal: upstream callers and input sources (`env-read`, `disk-read`, `db-read`, `network-read`, `entrypoint`).
+        if matches!(direction, FlowDirection::In | FlowDirection::Both) && !seed_indices.is_empty()
+        {
+            #[derive(Clone)]
+            struct BwdState {
+                fn_idx: usize,
+                hop: usize,
+                via_chain: Vec<String>,
+                conf: FlowConfidence,
+            }
+
+            let mut visited: BTreeSet<usize> = BTreeSet::new();
+            let mut frontier: Vec<BwdState> = Vec::new();
+
+            for &s_idx in &seed_indices {
+                if !visited.insert(s_idx) {
+                    continue;
+                }
+                let f0 = cg.funcs[s_idx];
+                let chain = vec![f0.name.clone()];
+                for src_site in &f0.sinks {
+                    if src_site.kind.is_source() {
+                        sources.push(DataflowBoundary {
+                            file: src_site.file.clone(),
+                            function: src_site.function.clone(),
+                            line: src_site.line,
+                            kind: src_site.kind.as_str().to_string(),
+                            api: src_site.api.clone(),
+                            detail: src_site.detail.clone(),
+                            hop: 0,
+                            via: chain.clone(),
+                            confidence: src_site.confidence,
+                        });
+                    }
+                }
+                if effective_depth > 0 {
+                    append_helper_callee_sources(&cg, s_idx, usize::MAX, 1, &chain, FlowConfidence::Summary, &mut sources);
+                }
+                frontier.push(BwdState {
+                    fn_idx: s_idx,
+                    hop: 0,
+                    via_chain: chain,
+                    conf: FlowConfidence::Direct,
+                });
+            }
+
+            while !frontier.is_empty() {
+                let mut next_frontier: Vec<BwdState> = Vec::new();
+                for cur in &frontier {
+                    if cur.hop >= effective_depth {
+                        continue;
+                    }
+                    let Some(in_edges) = cg.incoming.get(&cur.fn_idx) else {
+                        continue;
+                    };
+
+                    for edge in in_edges {
+                        if !visited.insert(edge.caller_idx) {
+                            continue;
+                        }
+                        let caller_fn = cg.funcs[edge.caller_idx];
+                        let next_hop = cur.hop + 1;
+                        let base_conf = FlowConfidence::Summary.compose(edge.confidence);
+                        let step_conf = if cur.hop == 0 {
+                            base_conf
+                        } else {
+                            cur.conf.compose(base_conf)
+                        };
+
+                        let caller_has_no_callers = cg
+                            .incoming
+                            .get(&edge.caller_idx)
+                            .is_none_or(Vec::is_empty);
+                        let is_entry = caller_fn.name == "main"
+                            || (is_entrypoint_path(&caller_fn.file) && caller_has_no_callers);
+
+                        backward.push(DataflowHop {
+                            file: caller_fn.file.clone(),
+                            function: caller_fn.name.clone(),
+                            line: caller_fn.line,
+                            call_line: edge.call_line,
+                            hop: next_hop,
+                            via: cur.via_chain.clone(),
+                            arg_param_indices: edge.arg_param_indices.clone(),
+                            confidence: step_conf,
+                            is_entrypoint: is_entry,
+                            mutates_state: caller_fn.mutates_state.clone(),
+                        });
+
+                        let mut next_chain = cur.via_chain.clone();
+                        next_chain.push(caller_fn.name.clone());
+
+                        for src_site in &caller_fn.sinks {
+                            if src_site.kind.is_source() {
+                                sources.push(DataflowBoundary {
+                                    file: src_site.file.clone(),
+                                    function: src_site.function.clone(),
+                                    line: src_site.line,
+                                    kind: src_site.kind.as_str().to_string(),
+                                    api: src_site.api.clone(),
+                                    detail: src_site.detail.clone(),
+                                    hop: next_hop,
+                                    via: next_chain.clone(),
+                                    confidence: step_conf.compose(src_site.confidence),
+                                });
+                            }
+                        }
+
+                        if next_hop < effective_depth {
+                            append_helper_callee_sources(
+                                &cg,
+                                edge.caller_idx,
+                                edge.call_line,
+                                next_hop + 1,
+                                &next_chain,
+                                step_conf,
+                                &mut sources,
+                            );
+                        }
+
+                        if caller_has_no_callers
+                            && (is_entry || !caller_fn.params.is_empty())
+                        {
+                            let detail = if caller_fn.params.is_empty() {
+                                format!("{}()", caller_fn.name)
+                            } else {
+                                format!("{}({})", caller_fn.name, caller_fn.params.join(", "))
+                            };
+                            sources.push(DataflowBoundary {
+                                file: caller_fn.file.clone(),
+                                function: Some(caller_fn.name.clone()),
+                                line: caller_fn.line,
+                                kind: "entrypoint".to_string(),
+                                api: caller_fn.name.clone(),
+                                detail,
+                                hop: next_hop,
+                                via: next_chain.clone(),
+                                confidence: step_conf,
+                            });
+                        }
+
+                        next_frontier.push(BwdState {
+                            fn_idx: edge.caller_idx,
+                            hop: next_hop,
+                            via_chain: next_chain,
+                            conf: step_conf,
+                        });
+                    }
+                }
+                frontier = next_frontier;
+            }
+        }
+
+        forward.sort_by(|a, b| {
+            a.hop
+                .cmp(&b.hop)
+                .then_with(|| a.file.cmp(&b.file))
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.function.cmp(&b.function))
+        });
+        backward.sort_by(|a, b| {
+            a.hop
+                .cmp(&b.hop)
+                .then_with(|| a.file.cmp(&b.file))
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.function.cmp(&b.function))
+        });
+        dedup_boundaries(&mut sinks);
+        dedup_boundaries(&mut sources);
+
+        DataflowTrace {
+            symbol: trimmed_sym.to_string(),
+            file_filter: clean_file,
+            direction,
+            max_depth: effective_depth,
+            found: symbol_exists,
+            origins,
+            forward,
+            sinks,
+            backward,
+            sources,
+        }
+    }
+
+    fn build_call_graph_index(&self) -> CallGraphIndex<'_> {
+        build_call_graph_index(self)
+    }
+
     fn build_adjacency_maps(
         &self,
     ) -> (
@@ -2660,7 +3269,7 @@ impl CodeGraph {
         if let Some(cache_obj) = obj.get("fileCache").and_then(JsonVal::as_obj) {
             for (rel, entry_val) in cache_obj {
                 let clean = normalize_rel_path(rel)?;
-                if let Some(entry) = parse_cached_file_entry(entry_val) {
+                if let Some(entry) = parse_cached_file_entry(&clean, entry_val) {
                     file_cache.insert(clean, entry);
                 }
             }
@@ -3325,6 +3934,13 @@ fn cached_file_entry_to_json(entry: &CachedFileEntry) -> JsonVal {
         .map(|s| JsonVal::from(s.as_str()))
         .collect();
 
+    let functions: Vec<JsonVal> = entry
+        .functions
+        .iter()
+        .map(function_summary_to_json)
+        .collect();
+    let sinks: Vec<JsonVal> = entry.sinks.iter().map(sink_site_to_json).collect();
+
     let mut m = BTreeMap::new();
     m.insert("mtime_secs".to_string(), JsonVal::from(entry.mtime_secs));
     m.insert("size_bytes".to_string(), JsonVal::from(entry.size_bytes));
@@ -3336,7 +3952,238 @@ fn cached_file_entry_to_json(entry: &CachedFileEntry) -> JsonVal {
     m.insert("exports".to_string(), JsonVal::Arr(exports));
     m.insert("definitions".to_string(), JsonVal::Arr(defs));
     m.insert("references".to_string(), JsonVal::Arr(refs));
+    m.insert("functions".to_string(), JsonVal::Arr(functions));
+    m.insert("sinks".to_string(), JsonVal::Arr(sinks));
     JsonVal::Obj(m)
+}
+
+fn sink_site_to_json(site: &SinkSite) -> JsonVal {
+    let mut m = BTreeMap::new();
+    if let Some(ref fn_name) = site.function {
+        m.insert("function".to_string(), JsonVal::from(fn_name.as_str()));
+    }
+    m.insert("line".to_string(), JsonVal::from(site.line));
+    m.insert("kind".to_string(), JsonVal::from(site.kind.as_str()));
+    m.insert("api".to_string(), JsonVal::from(site.api.as_str()));
+    m.insert(
+        "confidence".to_string(),
+        JsonVal::from(site.confidence.as_str()),
+    );
+    m.insert("detail".to_string(), JsonVal::from(site.detail.as_str()));
+    JsonVal::Obj(m)
+}
+
+fn parse_sink_site(rel_path: &str, val: &JsonVal) -> Option<SinkSite> {
+    let obj = val.as_obj()?;
+    let file = obj
+        .get("file")
+        .and_then(JsonVal::as_str)
+        .and_then(|raw| normalize_rel_path(raw).ok())
+        .unwrap_or_else(|| rel_path.to_string());
+    let function = obj
+        .get("function")
+        .and_then(JsonVal::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let line = obj.get("line")?.as_usize()?;
+    let kind = SinkKind::from_id(obj.get("kind")?.as_str()?)?;
+    let api = obj.get("api")?.as_str()?.to_string();
+    let confidence = obj
+        .get("confidence")
+        .and_then(JsonVal::as_str)
+        .and_then(FlowConfidence::from_id)
+        .unwrap_or(FlowConfidence::Direct);
+    let detail = obj
+        .get("detail")
+        .and_then(JsonVal::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    Some(SinkSite {
+        file,
+        function,
+        line,
+        kind,
+        api,
+        confidence,
+        detail,
+    })
+}
+
+fn function_summary_to_json(summary: &FunctionSummary) -> JsonVal {
+    let mut m = BTreeMap::new();
+    m.insert("name".to_string(), JsonVal::from(summary.name.as_str()));
+    m.insert("line".to_string(), JsonVal::from(summary.line));
+    m.insert("end_line".to_string(), JsonVal::from(summary.end_line));
+    m.insert(
+        "params".to_string(),
+        JsonVal::Arr(
+            summary
+                .params
+                .iter()
+                .map(|p| JsonVal::from(p.as_str()))
+                .collect(),
+        ),
+    );
+    let calls: Vec<JsonVal> = summary
+        .calls
+        .iter()
+        .map(|c| {
+            let mut cm = BTreeMap::new();
+            cm.insert("callee".to_string(), JsonVal::from(c.callee.as_str()));
+            cm.insert("line".to_string(), JsonVal::from(c.line));
+            if !c.arg_param_indices.is_empty() {
+                cm.insert(
+                    "arg_param_indices".to_string(),
+                    JsonVal::Arr(
+                        c.arg_param_indices
+                            .iter()
+                            .map(|&(a, p)| JsonVal::Arr(vec![JsonVal::from(a), JsonVal::from(p)]))
+                            .collect(),
+                    ),
+                );
+            }
+            JsonVal::Obj(cm)
+        })
+        .collect();
+    m.insert("calls".to_string(), JsonVal::Arr(calls));
+    if !summary.sinks.is_empty() {
+        m.insert(
+            "sinks".to_string(),
+            JsonVal::Arr(summary.sinks.iter().map(sink_site_to_json).collect()),
+        );
+    }
+    if !summary.returns_params.is_empty() {
+        m.insert(
+            "returns_params".to_string(),
+            JsonVal::Arr(
+                summary
+                    .returns_params
+                    .iter()
+                    .map(|&idx| JsonVal::from(idx))
+                    .collect(),
+            ),
+        );
+    }
+    if !summary.mutates_state.is_empty() {
+        m.insert(
+            "mutates_state".to_string(),
+            JsonVal::Arr(
+                summary
+                    .mutates_state
+                    .iter()
+                    .map(|s| JsonVal::from(s.as_str()))
+                    .collect(),
+            ),
+        );
+    }
+    JsonVal::Obj(m)
+}
+
+fn parse_function_summary(rel_path: &str, val: &JsonVal) -> Option<FunctionSummary> {
+    let obj = val.as_obj()?;
+    let file = obj
+        .get("file")
+        .and_then(JsonVal::as_str)
+        .and_then(|raw| normalize_rel_path(raw).ok())
+        .unwrap_or_else(|| rel_path.to_string());
+    let name = obj.get("name")?.as_str()?.to_string();
+    let line = obj.get("line")?.as_usize()?;
+    let end_line = obj
+        .get("end_line")
+        .or_else(|| obj.get("endLine"))
+        .and_then(JsonVal::as_usize)
+        .unwrap_or(line)
+        .max(line);
+    let params = obj
+        .get("params")
+        .and_then(JsonVal::as_arr)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(JsonVal::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut calls = Vec::new();
+    if let Some(carr) = obj.get("calls").and_then(JsonVal::as_arr) {
+        for cval in carr {
+            let Some(cobj) = cval.as_obj() else {
+                continue;
+            };
+            let Some(callee) = cobj.get("callee").and_then(JsonVal::as_str) else {
+                continue;
+            };
+            let call_line = cobj.get("line").and_then(JsonVal::as_usize).unwrap_or(line);
+            let mut arg_param_indices = Vec::new();
+            if let Some(parr) = cobj
+                .get("arg_param_indices")
+                .or_else(|| cobj.get("argParamIndices"))
+                .and_then(JsonVal::as_arr)
+            {
+                for pair in parr {
+                    if let Some(items) = pair.as_arr() {
+                        if items.len() == 2 {
+                            if let (Some(a), Some(p)) =
+                                (items[0].as_usize(), items[1].as_usize())
+                            {
+                                arg_param_indices.push((a, p));
+                            }
+                        }
+                    }
+                }
+            }
+            arg_param_indices.sort();
+            arg_param_indices.dedup();
+            calls.push(CallFlow {
+                callee: callee.to_string(),
+                line: call_line,
+                arg_param_indices,
+            });
+        }
+    }
+
+    let sinks = obj
+        .get("sinks")
+        .and_then(JsonVal::as_arr)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| parse_sink_site(&file, v))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let returns_params = obj
+        .get("returns_params")
+        .or_else(|| obj.get("returnsParams"))
+        .and_then(JsonVal::as_arr)
+        .map(|arr| arr.iter().filter_map(JsonVal::as_usize).collect())
+        .unwrap_or_default();
+
+    let mutates_state = obj
+        .get("mutates_state")
+        .or_else(|| obj.get("mutatesState"))
+        .and_then(JsonVal::as_arr)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(JsonVal::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(FunctionSummary {
+        file,
+        name,
+        line,
+        end_line,
+        params,
+        calls,
+        sinks,
+        returns_params,
+        mutates_state,
+    })
 }
 
 fn import_spec_to_json(spec: &ImportSpec) -> JsonVal {
@@ -3385,7 +4232,7 @@ fn import_spec_to_json(spec: &ImportSpec) -> JsonVal {
     JsonVal::Obj(m)
 }
 
-fn parse_cached_file_entry(val: &JsonVal) -> Option<CachedFileEntry> {
+fn parse_cached_file_entry(rel_path: &str, val: &JsonVal) -> Option<CachedFileEntry> {
     let obj = val.as_obj()?;
     let mtime_secs = obj
         .get("mtime_secs")
@@ -3429,6 +4276,26 @@ fn parse_cached_file_entry(val: &JsonVal) -> Option<CachedFileEntry> {
         .map(str::to_string)
         .collect();
 
+    let functions = obj
+        .get("functions")
+        .and_then(JsonVal::as_arr)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| parse_function_summary(rel_path, v))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let sinks = obj
+        .get("sinks")
+        .and_then(JsonVal::as_arr)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| parse_sink_site(rel_path, v))
+                .collect()
+        })
+        .unwrap_or_default();
+
     Some(CachedFileEntry {
         mtime_secs,
         size_bytes,
@@ -3439,7 +4306,663 @@ fn parse_cached_file_entry(val: &JsonVal) -> Option<CachedFileEntry> {
             definitions,
             references,
         },
+        functions,
+        sinks,
     })
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedCallEdge {
+    caller_idx: usize,
+    callee_idx: usize,
+    call_line: usize,
+    arg_param_indices: Vec<(usize, usize)>,
+    confidence: FlowConfidence,
+}
+
+struct CallGraphIndex<'a> {
+    funcs: Vec<&'a FunctionSummary>,
+    outgoing: BTreeMap<usize, Vec<ResolvedCallEdge>>,
+    incoming: BTreeMap<usize, Vec<ResolvedCallEdge>>,
+}
+
+fn normalize_optional_prefix(prefix: Option<&str>) -> Option<String> {
+    let raw = prefix?.trim();
+    if raw.is_empty() || raw == "." || raw == "./" {
+        return None;
+    }
+    let unified = raw.replace('\\', "/");
+    let stripped = unified.strip_prefix("./").unwrap_or(&unified);
+    let clean = stripped.trim_matches('/');
+    if clean.is_empty() || clean == "." {
+        None
+    } else {
+        Some(clean.to_string())
+    }
+}
+
+fn path_matches_prefix(file: &str, prefix: &str) -> bool {
+    file == prefix
+        || (file.len() > prefix.len()
+            && file.starts_with(prefix)
+            && file.as_bytes()[prefix.len()] == b'/')
+}
+
+fn parent_dir_of(rel_path: &str) -> &str {
+    match rel_path.rsplit_once('/') {
+        Some((dir, _)) => dir,
+        None => "",
+    }
+}
+
+fn split_callee_qualifier(callee: &str) -> (Option<&str>, &str) {
+    if let Some((q, leaf)) = callee.rsplit_once("::") {
+        (Some(q), leaf)
+    } else if let Some((q, leaf)) = callee.rsplit_once('.') {
+        (Some(q), leaf)
+    } else {
+        (None, callee)
+    }
+}
+
+fn is_stdlib_or_external_qualifier(qual: &str) -> bool {
+    matches!(
+        qual,
+        "std"
+            | "core"
+            | "alloc"
+            | "fs"
+            | "io"
+            | "os"
+            | "env"
+            | "process"
+            | "child_process"
+            | "subprocess"
+            | "shutil"
+            | "http"
+            | "https"
+            | "net"
+            | "tokio"
+            | "reqwest"
+            | "requests"
+            | "httpx"
+            | "axios"
+            | "redis"
+            | "localStorage"
+            | "sessionStorage"
+            | "indexedDB"
+            | "File"
+            | "Files"
+            | "OpenOptions"
+            | "Command"
+            | "System"
+            | "Environment"
+            | "Process"
+            | "Runtime"
+            | "JSON"
+            | "json"
+            | "Math"
+            | "Object"
+            | "Array"
+            | "Promise"
+            | "String"
+            | "Vec"
+            | "BTreeMap"
+            | "BTreeSet"
+            | "HashMap"
+            | "HashSet"
+            | "Option"
+            | "Result"
+            | "fmt"
+            | "strings"
+            | "bytes"
+            | "sync"
+            | "atomic"
+            | "time"
+            | "path"
+            | "filepath"
+            | "ioutil"
+            | "exec"
+    )
+}
+
+fn file_matches_module_qualifier(file_path: &str, qual: &str) -> bool {
+    let q_lower = qual.to_ascii_lowercase();
+    for seg in file_path.split('/') {
+        let stem = seg.rsplit_once('.').map_or(seg, |(s, _)| s);
+        if stem.eq_ignore_ascii_case(&q_lower) {
+            return true;
+        }
+    }
+    false
+}
+
+fn build_call_graph_index(graph: &CodeGraph) -> CallGraphIndex<'_> {
+    let mut funcs: Vec<&FunctionSummary> = Vec::new();
+    for entry in graph.file_cache.values() {
+        for f in &entry.functions {
+            funcs.push(f);
+        }
+    }
+    funcs.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let mut by_file_name: BTreeMap<(&str, &str), Vec<usize>> = BTreeMap::new();
+    let mut by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (idx, f) in funcs.iter().enumerate() {
+        by_file_name
+            .entry((f.file.as_str(), f.name.as_str()))
+            .or_default()
+            .push(idx);
+        by_name.entry(f.name.as_str()).or_default().push(idx);
+    }
+
+    let mut all_paths: BTreeSet<&str> = BTreeSet::new();
+    let mut lang_by_file: BTreeMap<&str, Language> = BTreeMap::new();
+    for n in &graph.nodes {
+        all_paths.insert(n.file.as_str());
+        lang_by_file.insert(n.file.as_str(), n.language);
+    }
+    for (rel, entry) in &graph.file_cache {
+        all_paths.insert(rel.as_str());
+        lang_by_file.entry(rel.as_str()).or_insert(entry.language);
+    }
+
+    let resolver = LocalResolver::from_paths(all_paths.iter().copied());
+
+    let mut direct_targets: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut symbol_targets: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+    for edge in &graph.edges {
+        if edge.from == edge.to {
+            continue;
+        }
+        direct_targets
+            .entry(edge.from.as_str())
+            .or_default()
+            .insert(edge.to.as_str());
+        for sym in &edge.symbols {
+            if !sym.is_empty() && sym != "*" {
+                symbol_targets
+                    .entry((edge.from.as_str(), sym.as_str()))
+                    .or_default()
+                    .insert(edge.to.as_str());
+            }
+        }
+    }
+
+    // Augment with `LocalResolver` over cached `ImportSpec`s so graphs constructed directly from
+    // `file_cache` also resolve relative/package specifiers accurately.
+    let mut owned_resolver_targets: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (rel, entry) in &graph.file_cache {
+        for spec in &entry.scanned.imports {
+            let targets = resolver.resolve_import(rel, entry.language, spec);
+            if !targets.is_empty() {
+                owned_resolver_targets
+                    .entry(rel.clone())
+                    .or_default()
+                    .extend(targets);
+            }
+        }
+    }
+    for (from_rel, targets) in &owned_resolver_targets {
+        if let Some(&interned_from) = all_paths.get(from_rel.as_str()) {
+            for t in targets {
+                if let Some(&interned_to) = all_paths.get(t.as_str()) {
+                    if interned_from != interned_to {
+                        direct_targets
+                            .entry(interned_from)
+                            .or_default()
+                            .insert(interned_to);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut outgoing: BTreeMap<usize, Vec<ResolvedCallEdge>> = BTreeMap::new();
+    let mut incoming: BTreeMap<usize, Vec<ResolvedCallEdge>> = BTreeMap::new();
+
+    for (caller_idx, caller) in funcs.iter().enumerate() {
+        let caller_file = caller.file.as_str();
+        let caller_lang = lang_by_file.get(caller_file).copied();
+        let mut seen_callees: BTreeMap<usize, (usize, Vec<(usize, usize)>, FlowConfidence)> =
+            BTreeMap::new();
+
+        for call in &caller.calls {
+            let (qual_opt, leaf_name) = split_callee_qualifier(&call.callee);
+            if leaf_name.is_empty() {
+                continue;
+            }
+
+            let resolved = resolve_callee_targets(
+                graph,
+                &funcs,
+                &by_file_name,
+                &by_name,
+                &direct_targets,
+                &symbol_targets,
+                &lang_by_file,
+                caller_file,
+                caller_lang,
+                qual_opt,
+                leaf_name,
+            );
+
+            for (callee_idx, conf) in resolved {
+                let slot = seen_callees.entry(callee_idx).or_insert_with(|| {
+                    (call.line, call.arg_param_indices.clone(), conf)
+                });
+                if call.line < slot.0 {
+                    slot.0 = call.line;
+                }
+                for &pair in &call.arg_param_indices {
+                    if !slot.1.contains(&pair) {
+                        slot.1.push(pair);
+                    }
+                }
+                slot.1.sort();
+                // Keep strongest confidence if called multiple times in the same function.
+                if matches!(
+                    (conf, slot.2),
+                    (FlowConfidence::Direct, _)
+                        | (FlowConfidence::Summary, FlowConfidence::Heuristic)
+                ) {
+                    slot.2 = conf;
+                }
+            }
+        }
+
+        for (callee_idx, (call_line, arg_param_indices, confidence)) in seen_callees {
+            let edge = ResolvedCallEdge {
+                caller_idx,
+                callee_idx,
+                call_line,
+                arg_param_indices,
+                confidence,
+            };
+            outgoing.entry(caller_idx).or_default().push(edge.clone());
+            incoming.entry(callee_idx).or_default().push(edge);
+        }
+    }
+
+    CallGraphIndex {
+        funcs,
+        outgoing,
+        incoming,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_callee_targets(
+    graph: &CodeGraph,
+    funcs: &[&FunctionSummary],
+    by_file_name: &BTreeMap<(&str, &str), Vec<usize>>,
+    by_name: &BTreeMap<&str, Vec<usize>>,
+    direct_targets: &BTreeMap<&str, BTreeSet<&str>>,
+    symbol_targets: &BTreeMap<(&str, &str), BTreeSet<&str>>,
+    lang_by_file: &BTreeMap<&str, Language>,
+    caller_file: &str,
+    caller_lang: Option<Language>,
+    qual_opt: Option<&str>,
+    leaf_name: &str,
+) -> Vec<(usize, FlowConfidence)> {
+    // Priority 1: Intra-file function/method definition.
+    let allow_intra = match qual_opt {
+        None => true,
+        Some(q) => {
+            !is_stdlib_or_external_qualifier(q)
+                && graph
+                    .file_cache
+                    .get(caller_file)
+                    .is_some_and(|c| c.scanned.definitions.iter().any(|d| d.name == q))
+        }
+    };
+    if allow_intra {
+        if let Some(indices) = by_file_name.get(&(caller_file, leaf_name)) {
+            return indices
+                .iter()
+                .map(|&idx| (idx, FlowConfidence::Summary))
+                .collect();
+        }
+    }
+
+    if let Some(q) = qual_opt {
+        if is_stdlib_or_external_qualifier(q)
+            && !graph.symbols.contains_key(q)
+            && !direct_targets
+                .get(caller_file)
+                .is_some_and(|ts| ts.iter().any(|tf| file_matches_module_qualifier(tf, q)))
+        {
+            return Vec::new();
+        }
+    }
+
+    // Priority 2: Explicit imported symbol edge (1-hop or 2-hop via barrel/re-export module).
+    if let Some(sym_files) = symbol_targets.get(&(caller_file, leaf_name)) {
+        let mut out = Vec::new();
+        for &tf in sym_files {
+            if let Some(indices) = by_file_name.get(&(tf, leaf_name)) {
+                for &idx in indices {
+                    out.push((idx, FlowConfidence::Summary));
+                }
+            } else if let Some(hop2_files) = direct_targets.get(tf) {
+                for &tf2 in hop2_files {
+                    if let Some(indices) = by_file_name.get(&(tf2, leaf_name)) {
+                        for &idx in indices {
+                            out.push((idx, FlowConfidence::Summary));
+                        }
+                    }
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    // Priority 3: Direct (and 2-hop barrel) outgoing dependency files of `caller_file`.
+    if let Some(dep_files) = direct_targets.get(caller_file) {
+        let mut qual_matched = Vec::new();
+        let mut any_matched = Vec::new();
+        for &tf in dep_files {
+            if let Some(indices) = by_file_name.get(&(tf, leaf_name)) {
+                let q_ok = qual_opt.is_some_and(|q| {
+                    file_matches_module_qualifier(tf, q)
+                        || graph
+                            .file_cache
+                            .get(tf)
+                            .is_some_and(|c| c.scanned.definitions.iter().any(|d| d.name == q))
+                });
+                for &idx in indices {
+                    if q_ok {
+                        qual_matched.push((idx, FlowConfidence::Summary));
+                    }
+                    any_matched.push((idx, FlowConfidence::Summary));
+                }
+            }
+        }
+        if !qual_matched.is_empty() {
+            return qual_matched;
+        }
+        if qual_opt.is_none() && !any_matched.is_empty() {
+            return any_matched;
+        }
+        if !any_matched.is_empty() {
+            return any_matched;
+        }
+
+        // 2-hop re-export check (e.g. `src/main.rs` -> `src/lib.rs` -> `src/query.rs`).
+        let mut hop2_matches = Vec::new();
+        for &tf in dep_files {
+            let is_reexporter = graph
+                .file_cache
+                .get(tf)
+                .is_some_and(|c| {
+                    c.scanned.exports.iter().any(|e| e == leaf_name)
+                        || matches!(
+                            tf.rsplit('/').next(),
+                            Some("lib.rs" | "mod.rs" | "__init__.py")
+                        )
+                        || tf
+                            .rsplit('/')
+                            .next()
+                            .is_some_and(|n| n.starts_with("index."))
+                });
+            if !is_reexporter {
+                continue;
+            }
+            if let Some(hop2_files) = direct_targets.get(tf) {
+                for &tf2 in hop2_files {
+                    if let Some(indices) = by_file_name.get(&(tf2, leaf_name)) {
+                        for &idx in indices {
+                            hop2_matches.push((idx, FlowConfidence::Summary));
+                        }
+                    }
+                }
+            }
+        }
+        if !hop2_matches.is_empty() {
+            return hop2_matches;
+        }
+    }
+
+    // Priority 3.5: Same-directory / same-package sibling files (Go, Java, Kotlin, Scala, C#, Swift, C/C++).
+    if let Some(lang) = caller_lang {
+        if matches!(
+            lang,
+            Language::Go
+                | Language::Java
+                | Language::Kotlin
+                | Language::Scala
+                | Language::CSharp
+                | Language::Swift
+                | Language::C
+                | Language::Cpp
+                | Language::ObjC
+        ) {
+            let caller_dir = parent_dir_of(caller_file);
+            if let Some(candidates) = by_name.get(leaf_name) {
+                let same_pkg: Vec<(usize, FlowConfidence)> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|&idx| {
+                        let f = funcs[idx];
+                        f.file != caller_file
+                            && parent_dir_of(&f.file) == caller_dir
+                            && lang_by_file.get(f.file.as_str()) == Some(&lang)
+                    })
+                    .map(|idx| (idx, FlowConfidence::Summary))
+                    .collect();
+                if !same_pkg.is_empty() {
+                    return same_pkg;
+                }
+            }
+        }
+    }
+
+    // Priority 4: Unique global exported function fallback (`FlowConfidence::Heuristic`).
+    if let Some(candidates) = by_name.get(leaf_name) {
+        if candidates.len() == 1 {
+            let only_idx = candidates[0];
+            let target_fn = funcs[only_idx];
+            let is_exported = graph.symbols.get(leaf_name).is_some_and(|entry| {
+                entry
+                    .definitions
+                    .iter()
+                    .any(|d| d.file == target_fn.file && d.exported)
+            });
+            if is_exported {
+                return vec![(only_idx, FlowConfidence::Heuristic)];
+            }
+        }
+    }
+
+    Vec::new()
+}
+
+fn propagate_wrapper_sinks(
+    cg: &CallGraphIndex<'_>,
+    filter_kind: Option<SinkKind>,
+    max_depth: usize,
+) -> Vec<WrapperSink> {
+    #[derive(Clone)]
+    struct SeedReach {
+        kind: SinkKind,
+        api: String,
+        confidence: FlowConfidence,
+        hop: usize,
+        via: Vec<String>,
+        sink_file: String,
+        sink_function: Option<String>,
+        sink_line: usize,
+    }
+
+    let mut best: BTreeMap<(usize, SinkKind), SeedReach> = BTreeMap::new();
+    let mut frontier: Vec<(usize, SeedReach)> = Vec::new();
+
+    // Seed with functions directly owning concrete `SinkSite`s.
+    for (fn_idx, f) in cg.funcs.iter().enumerate() {
+        let mut per_kind: BTreeMap<SinkKind, &SinkSite> = BTreeMap::new();
+        for sink in &f.sinks {
+            if let Some(want) = filter_kind {
+                if sink.kind != want {
+                    continue;
+                }
+            }
+            per_kind.entry(sink.kind).or_insert(sink);
+        }
+        for (kind, sink) in per_kind {
+            let seed = SeedReach {
+                kind,
+                api: sink.api.clone(),
+                confidence: sink.confidence,
+                hop: 0,
+                via: vec![f.name.clone()],
+                sink_file: sink.file.clone(),
+                sink_function: sink.function.clone(),
+                sink_line: sink.line,
+            };
+            frontier.push((fn_idx, seed));
+        }
+    }
+
+    for _depth in 0..max_depth {
+        if frontier.is_empty() {
+            break;
+        }
+        let mut next_frontier: Vec<(usize, SeedReach)> = Vec::new();
+        for (callee_idx, reach) in &frontier {
+            let Some(in_edges) = cg.incoming.get(callee_idx) else {
+                continue;
+            };
+            for edge in in_edges {
+                if edge.caller_idx == *callee_idx {
+                    continue;
+                }
+                let next_hop = reach.hop + 1;
+                let composed_conf = FlowConfidence::Summary
+                    .compose(reach.confidence)
+                    .compose(edge.confidence);
+
+                let key = (edge.caller_idx, reach.kind);
+                if best.contains_key(&key) {
+                    continue;
+                }
+                let caller_fn = cg.funcs[edge.caller_idx];
+                let next_reach = SeedReach {
+                    kind: reach.kind,
+                    api: reach.api.clone(),
+                    confidence: composed_conf,
+                    hop: next_hop,
+                    via: reach.via.clone(),
+                    sink_file: reach.sink_file.clone(),
+                    sink_function: reach.sink_function.clone(),
+                    sink_line: reach.sink_line,
+                };
+                best.insert(key, next_reach.clone());
+
+                let mut deeper_via = vec![caller_fn.name.clone()];
+                deeper_via.extend(reach.via.iter().cloned());
+                let mut for_parent = next_reach;
+                for_parent.via = deeper_via;
+                next_frontier.push((edge.caller_idx, for_parent));
+            }
+        }
+        frontier = next_frontier;
+    }
+
+    best.into_iter()
+        .map(|((fn_idx, _), r)| {
+            let f = cg.funcs[fn_idx];
+            WrapperSink {
+                file: f.file.clone(),
+                function: f.name.clone(),
+                line: f.line,
+                kind: r.kind,
+                api: r.api,
+                confidence: r.confidence,
+                hop: r.hop,
+                via: r.via,
+                sink_file: r.sink_file,
+                sink_function: r.sink_function,
+                sink_line: r.sink_line,
+            }
+        })
+        .collect()
+}
+
+fn append_helper_callee_sources(
+    cg: &CallGraphIndex<'_>,
+    caller_idx: usize,
+    before_line: usize,
+    hop: usize,
+    caller_chain: &[String],
+    base_conf: FlowConfidence,
+    sources: &mut Vec<DataflowBoundary>,
+) {
+    let Some(out_edges) = cg.outgoing.get(&caller_idx) else {
+        return;
+    };
+    for out_edge in out_edges {
+        if out_edge.call_line > before_line || out_edge.callee_idx == caller_idx {
+            continue;
+        }
+        let helper_fn = cg.funcs[out_edge.callee_idx];
+        for site in &helper_fn.sinks {
+            if site.kind.is_source() {
+                let mut via = caller_chain.to_vec();
+                via.push(helper_fn.name.clone());
+                sources.push(DataflowBoundary {
+                    file: site.file.clone(),
+                    function: site.function.clone(),
+                    line: site.line,
+                    kind: site.kind.as_str().to_string(),
+                    api: site.api.clone(),
+                    detail: site.detail.clone(),
+                    hop,
+                    via,
+                    confidence: base_conf
+                        .compose(out_edge.confidence)
+                        .compose(site.confidence),
+                });
+            }
+        }
+    }
+}
+
+fn boundary_conf_rank(c: FlowConfidence) -> u8 {
+    match c {
+        FlowConfidence::Direct => 0,
+        FlowConfidence::Summary => 1,
+        FlowConfidence::Heuristic => 2,
+    }
+}
+
+fn dedup_boundaries(items: &mut Vec<DataflowBoundary>) {
+    items.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.api.cmp(&b.api))
+            .then_with(|| a.hop.cmp(&b.hop))
+            .then_with(|| boundary_conf_rank(a.confidence).cmp(&boundary_conf_rank(b.confidence)))
+    });
+    items.dedup_by(|a, b| {
+        a.file == b.file && a.line == b.line && a.kind == b.kind && a.api == b.api
+    });
+    items.sort_by(|a, b| {
+        a.hop
+            .cmp(&b.hop)
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.api.cmp(&b.api))
+    });
 }
 
 fn parse_import_spec(val: &JsonVal) -> Option<ImportSpec> {
@@ -4155,5 +5678,140 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp_base);
         let _ = fs::remove_dir_all(&tmp_curr);
+    }
+
+    #[test]
+    fn phase6_stores_wrappers_3hop_dataflow_cycles_and_legacy_cache_compat() {
+        let tmp = make_unique_temp_dir("phase6-dataflow");
+        let src_dir = tmp.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        // 3-hop TypeScript pipeline + recursive cycle function:
+        // handler(req) -> transform(data) -> persist(payload) -> { fs.writeFileSync, memCache.set }
+        fs::write(
+            src_dir.join("handler.ts"),
+            "import { transform } from './transform';\nexport function handler(req: string) {\n  const token = process.env.AUTH_TOKEN;\n  const _ = token;\n  const next = transform(req);\n  return next;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("transform.ts"),
+            "import { persist, recursiveSpin } from './persist';\nexport function transform(data: string) {\n  const normalized = data;\n  recursiveSpin(normalized);\n  return persist(normalized);\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("persist.ts"),
+            "// fs.writeFileSync('commented.txt', 'ignore');\nimport fs from 'node:fs';\nconst memCache = new Map<string, string>();\nexport function recursiveSpin(x: string): string {\n  if (!x) return x;\n  return recursiveSpin(x);\n}\nexport function persist(payload: string) {\n  memCache.set('latest', payload);\n  fs.writeFileSync('out.json', payload);\n}\n",
+        )
+        .unwrap();
+
+        let g1 = build_and_persist(&tmp, BuildOptions::default()).expect("build phase6 fixture");
+        assert_eq!(g1.stats.rescanned, 3);
+        assert_eq!(g1.stats.cache_hits, 0);
+
+        // 1. Warm incremental build reuses cached `functions` and `sinks` with 0 rescans.
+        let g2 = build_and_persist(&tmp, BuildOptions::default()).expect("warm phase6 rebuild");
+        assert_eq!(g2.stats.cache_hits, 3);
+        assert_eq!(g2.stats.rescanned, 0);
+
+        // 2. `query_stores` direct + transitive wrapper propagation.
+        let stores_all = g2.query_stores(Some(SinkKind::DiskWrite), None, true);
+        assert_eq!(stores_all.sinks.len(), 1);
+        assert_eq!(stores_all.sinks[0].file, "src/persist.ts");
+        assert_eq!(stores_all.sinks[0].function.as_deref(), Some("persist"));
+        assert_eq!(stores_all.sinks[0].confidence, FlowConfidence::Direct);
+
+        let tr_wrap = stores_all
+            .wrappers
+            .iter()
+            .find(|w| w.function == "transform")
+            .expect("transform wrapper");
+        assert_eq!(tr_wrap.hop, 1);
+        assert_eq!(tr_wrap.via, vec!["persist"]);
+        assert_eq!(tr_wrap.confidence, FlowConfidence::Summary);
+
+        let h_wrap = stores_all
+            .wrappers
+            .iter()
+            .find(|w| w.function == "handler")
+            .expect("handler 2-hop wrapper");
+        assert_eq!(h_wrap.hop, 2);
+        assert_eq!(h_wrap.via, vec!["transform", "persist"]);
+        assert_eq!(h_wrap.confidence, FlowConfidence::Summary);
+
+        let direct_only = g2.query_stores(Some(SinkKind::DiskWrite), None, false);
+        assert_eq!(direct_only.sinks.len(), 1);
+        assert!(direct_only.wrappers.is_empty());
+
+        // 3. Forward (`out`) trace from `handler` reaches `transform` (hop 1), `persist` (hop 2),
+        //    and terminal `disk-write` + `memory-store` sinks without hanging on `recursiveSpin`.
+        let fwd = g2.trace_dataflow("handler", None, FlowDirection::Out, 5);
+        assert!(fwd.found);
+        assert_eq!(fwd.origins.len(), 1);
+        assert!(fwd
+            .forward
+            .iter()
+            .any(|h| h.function == "transform" && h.hop == 1 && h.via == vec!["handler"]));
+        assert!(fwd.forward.iter().any(|h| {
+            h.function == "persist"
+                && h.hop == 2
+                && h.via == vec!["handler", "transform"]
+                && h.confidence == FlowConfidence::Summary
+        }));
+        assert!(fwd.sinks.iter().any(|s| {
+            s.kind == "disk-write"
+                && s.hop == 2
+                && s.via == vec!["handler", "transform", "persist"]
+                && s.confidence == FlowConfidence::Summary
+        }));
+        assert!(fwd.sinks.iter().any(|s| {
+            s.kind == "memory-store"
+                && s.hop == 2
+                && s.via == vec!["handler", "transform", "persist"]
+        }));
+
+        // 4. Backward (`in`) trace from `persist` reaches `transform` (hop 1), `handler` (hop 2),
+        //    and `env-read` (`process.env`) + `entrypoint` sources.
+        let bwd = g2.trace_dataflow("persist", None, FlowDirection::In, 5);
+        assert!(bwd.found);
+        assert!(bwd
+            .backward
+            .iter()
+            .any(|h| h.function == "transform" && h.hop == 1 && h.via == vec!["persist"]));
+        assert!(bwd.backward.iter().any(|h| {
+            h.function == "handler" && h.hop == 2 && h.via == vec!["persist", "transform"]
+        }));
+        assert!(bwd
+            .sources
+            .iter()
+            .any(|s| s.kind == "env-read" && s.api == "process.env" && s.hop == 2));
+        assert!(bwd
+            .sources
+            .iter()
+            .any(|s| s.kind == "entrypoint" && s.api == "handler" && s.hop == 2));
+
+        // 5. Legacy v1 `graph.json` without `functions` / `sinks` loads cleanly and defaults to empty.
+        let legacy_json = r#"{
+            "schema": "crew.code-graph.v1",
+            "nodes": [{"id":"src/persist.ts","file":"src/persist.ts","language":"typescript"}],
+            "edges": [],
+            "fileCache": {
+                "src/persist.ts": {
+                    "mtime_secs": 1,
+                    "size_bytes": 10,
+                    "language": "typescript",
+                    "imports": [],
+                    "exports": ["persist"],
+                    "definitions": [{"name":"persist","kind":"function","line":1,"exported":true}],
+                    "references": []
+                }
+            }
+        }"#;
+        let legacy_val = parse_json(legacy_json).unwrap();
+        let legacy_g = CodeGraph::from_json_val(&legacy_val).expect("load legacy v1");
+        assert!(legacy_g.file_cache["src/persist.ts"].functions.is_empty());
+        assert!(legacy_g.file_cache["src/persist.ts"].sinks.is_empty());
+        assert!(legacy_g.query_stores(None, None, true).sinks.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
