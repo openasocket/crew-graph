@@ -396,6 +396,96 @@ pub struct DeadExport {
     pub line: usize,
 }
 
+/// Minimum absolute Martin instability shift reported by [`diff_graphs`].
+pub const INSTABILITY_DELTA_THRESHOLD: f64 = 0.15;
+
+/// File located in the intersecting blast radius of two file slices ([`CodeGraph::compute_overlap`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlapBlastFile {
+    pub file: String,
+    pub hop_a: usize,
+    pub hop_b: usize,
+    pub relation_a: String,
+    pub relation_b: String,
+}
+
+/// Multi-agent task-slice collision and blast-radius overlap analysis ([`CodeGraph::compute_overlap`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlapReport {
+    pub set_a: Vec<String>,
+    pub set_b: Vec<String>,
+    pub found_a: Vec<String>,
+    pub missing_a: Vec<String>,
+    pub found_b: Vec<String>,
+    pub missing_b: Vec<String>,
+    pub max_depth: usize,
+    pub conflicts: bool,
+    pub shared_files: Vec<String>,
+    pub shared_upstream: Vec<String>,
+    pub shared_downstream: Vec<String>,
+    pub shared_blast_radius: Vec<OverlapBlastFile>,
+    pub boundary_edges: Vec<EdgeRecord>,
+}
+
+/// Bounded neighborhood subgraph and boundary contract around `seed_files` ([`CodeGraph::extract_subgraph`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubgraphReport {
+    pub seed_files: Vec<String>,
+    pub found_seeds: Vec<String>,
+    pub missing_seeds: Vec<String>,
+    pub found: bool,
+    pub max_depth: usize,
+    pub nodes: Vec<NodeRecord>,
+    pub internal_edges: Vec<EdgeRecord>,
+    pub boundary_inbound: Vec<EdgeRecord>,
+    pub boundary_outbound: Vec<EdgeRecord>,
+}
+
+/// Publicly exported symbol present in `baseline` that is no longer exported by that file in `current`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedExport {
+    pub file: String,
+    pub name: String,
+    pub kind: Option<SymbolKind>,
+    pub file_removed: bool,
+}
+
+/// Significant Martin instability shift (`|delta| >= 0.15`) for a file between `baseline` and `current`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InstabilityDelta {
+    pub file: String,
+    pub before: f64,
+    pub after: f64,
+    pub delta: f64,
+}
+
+/// Structural, cycle, public-export, and instability diff between two [`CodeGraph`] snapshots ([`diff_graphs`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphDiff {
+    pub added_nodes: Vec<String>,
+    pub removed_nodes: Vec<String>,
+    pub added_edges: Vec<EdgeRecord>,
+    pub removed_edges: Vec<EdgeRecord>,
+    pub new_cycles: Vec<CycleRecord>,
+    pub resolved_cycles: Vec<CycleRecord>,
+    pub removed_exports: Vec<RemovedExport>,
+    pub instability_deltas: Vec<InstabilityDelta>,
+}
+
+impl GraphDiff {
+    /// Returns `true` when any structural, cycle, export, or instability delta was detected.
+    pub fn has_changes(&self) -> bool {
+        !self.added_nodes.is_empty()
+            || !self.removed_nodes.is_empty()
+            || !self.added_edges.is_empty()
+            || !self.removed_edges.is_empty()
+            || !self.new_cycles.is_empty()
+            || !self.resolved_cycles.is_empty()
+            || !self.removed_exports.is_empty()
+            || !self.instability_deltas.is_empty()
+    }
+}
+
 /// Complete code dependency and symbol graph persisted to `.crew/graph.json`.
 #[derive(Debug, Clone)]
 pub struct CodeGraph {
@@ -414,7 +504,12 @@ pub fn round3(val: f64) -> f64 {
     if !val.is_finite() || val == 0.0 {
         0.0
     } else {
-        (val * 1000.0).round() / 1000.0
+        let r = (val * 1000.0).round() / 1000.0;
+        if r == 0.0 {
+            0.0
+        } else {
+            r
+        }
     }
 }
 
@@ -1934,6 +2029,231 @@ impl CodeGraph {
         }
     }
 
+    /// Analyze direct file overlap, shared boundary edges, and upstream/downstream blast-radius
+    /// intersections within `max_depth` between two candidate task slices (`set_a` vs. `set_b`).
+    pub fn compute_overlap(
+        &self,
+        set_a: &[String],
+        set_b: &[String],
+        max_depth: usize,
+    ) -> OverlapReport {
+        let unique_a = dedup_normalized_paths(set_a);
+        let unique_b = dedup_normalized_paths(set_b);
+
+        let mut found_a = Vec::new();
+        let mut missing_a = Vec::new();
+        for f in &unique_a {
+            if self.node(f).is_some() {
+                found_a.push(f.clone());
+            } else {
+                missing_a.push(f.clone());
+            }
+        }
+
+        let mut found_b = Vec::new();
+        let mut missing_b = Vec::new();
+        for f in &unique_b {
+            if self.node(f).is_some() {
+                found_b.push(f.clone());
+            } else {
+                missing_b.push(f.clone());
+            }
+        }
+
+        let set_a_btree: BTreeSet<&str> = unique_a.iter().map(String::as_str).collect();
+        let set_b_btree: BTreeSet<&str> = unique_b.iter().map(String::as_str).collect();
+
+        let shared_files: Vec<String> = set_a_btree
+            .intersection(&set_b_btree)
+            .map(|&s| s.to_string())
+            .collect();
+
+        let mut boundary_edges: Vec<EdgeRecord> = self
+            .edges
+            .iter()
+            .filter(|e| {
+                e.from != e.to
+                    && ((set_a_btree.contains(e.from.as_str())
+                        && set_b_btree.contains(e.to.as_str()))
+                        || (set_b_btree.contains(e.from.as_str())
+                            && set_a_btree.contains(e.to.as_str())))
+            })
+            .cloned()
+            .collect();
+        boundary_edges.sort_by(|a, b| a.from.cmp(&b.from).then_with(|| a.to.cmp(&b.to)));
+
+        let br_a = self.multi_blast_radius(&unique_a, max_depth);
+        let br_b = self.multi_blast_radius(&unique_b, max_depth);
+
+        let up_a: BTreeMap<&str, usize> = br_a
+            .upstream
+            .iter()
+            .map(|h| (h.file.as_str(), h.hop))
+            .collect();
+        let down_a: BTreeMap<&str, usize> = br_a
+            .downstream
+            .iter()
+            .map(|h| (h.file.as_str(), h.hop))
+            .collect();
+        let up_b: BTreeMap<&str, usize> = br_b
+            .upstream
+            .iter()
+            .map(|h| (h.file.as_str(), h.hop))
+            .collect();
+        let down_b: BTreeMap<&str, usize> = br_b
+            .downstream
+            .iter()
+            .map(|h| (h.file.as_str(), h.hop))
+            .collect();
+
+        let shared_upstream: Vec<String> = up_a
+            .keys()
+            .filter(|&&f| up_b.contains_key(f))
+            .map(|&f| f.to_string())
+            .collect();
+        let shared_downstream: Vec<String> = down_a
+            .keys()
+            .filter(|&&f| down_b.contains_key(f))
+            .map(|&f| f.to_string())
+            .collect();
+
+        let reach_for = |file: &str,
+                         seeds: &BTreeSet<&str>,
+                         up: &BTreeMap<&str, usize>,
+                         down: &BTreeMap<&str, usize>|
+         -> Option<(usize, &'static str)> {
+            if seeds.contains(file) {
+                return Some((0, "seed"));
+            }
+            match (up.get(file).copied(), down.get(file).copied()) {
+                (Some(u), Some(d)) => Some((u.min(d), "both")),
+                (Some(u), None) => Some((u, "upstream")),
+                (None, Some(d)) => Some((d, "downstream")),
+                (None, None) => None,
+            }
+        };
+
+        let mut candidates_a: BTreeSet<&str> = set_a_btree.clone();
+        candidates_a.extend(up_a.keys().copied());
+        candidates_a.extend(down_a.keys().copied());
+
+        let mut shared_blast_radius = Vec::new();
+        for file in candidates_a {
+            if set_a_btree.contains(file) && set_b_btree.contains(file) {
+                continue;
+            }
+            let (Some((hop_a, rel_a)), Some((hop_b, rel_b))) = (
+                reach_for(file, &set_a_btree, &up_a, &down_a),
+                reach_for(file, &set_b_btree, &up_b, &down_b),
+            ) else {
+                continue;
+            };
+            shared_blast_radius.push(OverlapBlastFile {
+                file: file.to_string(),
+                hop_a,
+                hop_b,
+                relation_a: rel_a.to_string(),
+                relation_b: rel_b.to_string(),
+            });
+        }
+        shared_blast_radius.sort_by(|a, b| {
+            (a.hop_a + a.hop_b)
+                .cmp(&(b.hop_a + b.hop_b))
+                .then_with(|| a.file.cmp(&b.file))
+        });
+
+        let conflicts = !shared_files.is_empty()
+            || !boundary_edges.is_empty()
+            || !shared_blast_radius.is_empty();
+
+        OverlapReport {
+            set_a: unique_a,
+            set_b: unique_b,
+            found_a,
+            missing_a,
+            found_b,
+            missing_b,
+            max_depth,
+            conflicts,
+            shared_files,
+            shared_upstream,
+            shared_downstream,
+            shared_blast_radius,
+            boundary_edges,
+        }
+    }
+
+    /// Extract the bounded `max_depth`-hop neighborhood around `seed_files`, returning its
+    /// `nodes`, `internal_edges`, `boundary_inbound` callers, and `boundary_outbound` dependencies.
+    pub fn extract_subgraph(&self, seed_files: &[String], max_depth: usize) -> SubgraphReport {
+        let unique_seeds = dedup_normalized_paths(seed_files);
+        let mut found_seeds = Vec::new();
+        let mut missing_seeds = Vec::new();
+        for f in &unique_seeds {
+            if self.node(f).is_some() {
+                found_seeds.push(f.clone());
+            } else {
+                missing_seeds.push(f.clone());
+            }
+        }
+        let found = !found_seeds.is_empty();
+
+        let mut slice_set: BTreeSet<String> = found_seeds.iter().cloned().collect();
+        if max_depth > 0 && !found_seeds.is_empty() {
+            let br = self.multi_blast_radius(&found_seeds, max_depth);
+            for h in br.upstream {
+                slice_set.insert(h.file);
+            }
+            for h in br.downstream {
+                slice_set.insert(h.file);
+            }
+        }
+
+        let mut nodes: Vec<NodeRecord> = slice_set
+            .iter()
+            .filter_map(|file| self.node(file).cloned())
+            .collect();
+        nodes.sort_by(|a, b| a.file.cmp(&b.file));
+
+        let mut internal_edges = Vec::new();
+        let mut boundary_inbound = Vec::new();
+        let mut boundary_outbound = Vec::new();
+
+        for edge in &self.edges {
+            let from_in = slice_set.contains(&edge.from);
+            let to_in = slice_set.contains(&edge.to);
+            match (from_in, to_in) {
+                (true, true) => internal_edges.push(edge.clone()),
+                (false, true) => boundary_inbound.push(edge.clone()),
+                (true, false) => boundary_outbound.push(edge.clone()),
+                (false, false) => {}
+            }
+        }
+
+        let edge_cmp =
+            |a: &EdgeRecord, b: &EdgeRecord| a.from.cmp(&b.from).then_with(|| a.to.cmp(&b.to));
+        internal_edges.sort_by(edge_cmp);
+        boundary_inbound.sort_by(edge_cmp);
+        boundary_outbound.sort_by(edge_cmp);
+
+        SubgraphReport {
+            seed_files: unique_seeds,
+            found_seeds,
+            missing_seeds,
+            found,
+            max_depth,
+            nodes,
+            internal_edges,
+            boundary_inbound,
+            boundary_outbound,
+        }
+    }
+
+    /// Compute structural, cycle, public-export, and instability deltas between `baseline` and `current`.
+    pub fn diff_graphs(baseline: &CodeGraph, current: &CodeGraph) -> GraphDiff {
+        diff_graphs(baseline, current)
+    }
+
     fn build_adjacency_maps(
         &self,
     ) -> (
@@ -2400,6 +2720,216 @@ impl CodeGraph {
             stats,
         })
     }
+}
+
+/// Compute structural, cycle, public-export, and instability (`|delta| >= 0.15`) deltas
+/// between a `baseline` [`CodeGraph`] and a `current` [`CodeGraph`].
+pub fn diff_graphs(baseline: &CodeGraph, current: &CodeGraph) -> GraphDiff {
+    let base_nodes: BTreeMap<&str, &NodeRecord> =
+        baseline.nodes.iter().map(|n| (n.file.as_str(), n)).collect();
+    let curr_nodes: BTreeMap<&str, &NodeRecord> =
+        current.nodes.iter().map(|n| (n.file.as_str(), n)).collect();
+
+    let added_nodes: Vec<String> = curr_nodes
+        .keys()
+        .filter(|&&f| !base_nodes.contains_key(f))
+        .map(|&f| f.to_string())
+        .collect();
+    let removed_nodes: Vec<String> = base_nodes
+        .keys()
+        .filter(|&&f| !curr_nodes.contains_key(f))
+        .map(|&f| f.to_string())
+        .collect();
+
+    let mut base_edges: BTreeMap<(&str, &str), &EdgeRecord> = BTreeMap::new();
+    for e in &baseline.edges {
+        base_edges
+            .entry((e.from.as_str(), e.to.as_str()))
+            .or_insert(e);
+    }
+    let mut curr_edges: BTreeMap<(&str, &str), &EdgeRecord> = BTreeMap::new();
+    for e in &current.edges {
+        curr_edges
+            .entry((e.from.as_str(), e.to.as_str()))
+            .or_insert(e);
+    }
+
+    let added_edges: Vec<EdgeRecord> = curr_edges
+        .iter()
+        .filter(|(k, _)| !base_edges.contains_key(*k))
+        .map(|(_, &e)| e.clone())
+        .collect();
+    let removed_edges: Vec<EdgeRecord> = base_edges
+        .iter()
+        .filter(|(k, _)| !curr_edges.contains_key(*k))
+        .map(|(_, &e)| e.clone())
+        .collect();
+
+    let base_cycles = baseline.find_cycles();
+    let curr_cycles = current.find_cycles();
+    let base_cycle_keys: BTreeSet<(&str, &[String])> = base_cycles
+        .iter()
+        .map(|c| (c.kind.as_str(), c.nodes.as_slice()))
+        .collect();
+    let curr_cycle_keys: BTreeSet<(&str, &[String])> = curr_cycles
+        .iter()
+        .map(|c| (c.kind.as_str(), c.nodes.as_slice()))
+        .collect();
+    let curr_scc_sets: Vec<BTreeSet<&str>> = curr_cycles
+        .iter()
+        .filter(|c| c.kind == "scc")
+        .map(|c| c.nodes.iter().map(String::as_str).collect())
+        .collect();
+
+    let new_cycles: Vec<CycleRecord> = curr_cycles
+        .iter()
+        .filter(|c| !base_cycle_keys.contains(&(c.kind.as_str(), c.nodes.as_slice())))
+        .cloned()
+        .collect();
+
+    let mut resolved_cycles: Vec<CycleRecord> = Vec::new();
+    for c in &base_cycles {
+        if curr_cycle_keys.contains(&(c.kind.as_str(), c.nodes.as_slice())) {
+            continue;
+        }
+        if c.kind == "scc"
+            && curr_scc_sets
+                .iter()
+                .any(|s| c.nodes.iter().all(|n| s.contains(n.as_str())))
+        {
+            // Absorbed into a larger strongly connected component, not resolved.
+            continue;
+        }
+        resolved_cycles.push(c.clone());
+    }
+
+    let base_exports = collect_exports_by_file(baseline);
+    let curr_exports = collect_exports_by_file(current);
+    let mut removed_exports: Vec<RemovedExport> = Vec::new();
+    for (file, exports_map) in base_exports {
+        let file_removed =
+            !curr_nodes.contains_key(file.as_str()) && !current.file_cache.contains_key(&file);
+        let curr_file_exports = curr_exports.get(&file);
+        for (name, kind) in exports_map {
+            let still_exported = curr_file_exports.is_some_and(|m| m.contains_key(&name));
+            if !still_exported {
+                removed_exports.push(RemovedExport {
+                    file: file.clone(),
+                    name,
+                    kind,
+                    file_removed,
+                });
+            }
+        }
+    }
+
+    let mut instability_deltas: Vec<InstabilityDelta> = Vec::new();
+    for (&file, &curr_node) in &curr_nodes {
+        let Some(&base_node) = base_nodes.get(file) else {
+            continue;
+        };
+        let before = round3(base_node.instability);
+        let after = round3(curr_node.instability);
+        let delta = round3(after - before);
+        if delta.abs() >= INSTABILITY_DELTA_THRESHOLD {
+            instability_deltas.push(InstabilityDelta {
+                file: file.to_string(),
+                before,
+                after,
+                delta,
+            });
+        }
+    }
+    instability_deltas.sort_by(|a, b| {
+        b.delta
+            .abs()
+            .total_cmp(&a.delta.abs())
+            .then_with(|| a.file.cmp(&b.file))
+    });
+
+    GraphDiff {
+        added_nodes,
+        removed_nodes,
+        added_edges,
+        removed_edges,
+        new_cycles,
+        resolved_cycles,
+        removed_exports,
+        instability_deltas,
+    }
+}
+
+fn dedup_normalized_paths(raw_paths: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw_paths.len());
+    let mut seen = BTreeSet::new();
+    for raw in raw_paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = normalize_rel_path(trimmed).unwrap_or_else(|_| trimmed.to_string());
+        if seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+fn collect_exports_by_file(
+    graph: &CodeGraph,
+) -> BTreeMap<String, BTreeMap<String, Option<SymbolKind>>> {
+    let mut map: BTreeMap<String, BTreeMap<String, Option<SymbolKind>>> = BTreeMap::new();
+
+    for node in &graph.nodes {
+        for exp in &node.exports {
+            if !exp.is_empty() && exp != "*" {
+                map.entry(node.file.clone())
+                    .or_default()
+                    .entry(exp.clone())
+                    .or_insert(None);
+            }
+        }
+    }
+
+    for (rel_path, cached) in &graph.file_cache {
+        for exp in &cached.scanned.exports {
+            if !exp.is_empty() && exp != "*" {
+                map.entry(rel_path.clone())
+                    .or_default()
+                    .entry(exp.clone())
+                    .or_insert(None);
+            }
+        }
+        for def in &cached.scanned.definitions {
+            if def.exported && !def.name.is_empty() {
+                let slot = map
+                    .entry(rel_path.clone())
+                    .or_default()
+                    .entry(def.name.clone())
+                    .or_insert(None);
+                if slot.is_none() {
+                    *slot = Some(def.kind);
+                }
+            }
+        }
+    }
+
+    for entry in graph.symbols.values() {
+        for def in &entry.definitions {
+            if def.exported && !def.name.is_empty() {
+                let slot = map
+                    .entry(def.file.clone())
+                    .or_default()
+                    .entry(def.name.clone())
+                    .or_insert(None);
+                if slot.is_none() {
+                    *slot = Some(def.kind);
+                }
+            }
+        }
+    }
+
+    map
 }
 
 fn bfs_hops<'a>(
@@ -3179,5 +3709,314 @@ mod tests {
         assert_eq!(sp_same.path, vec!["src/a.ts"]);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compute_overlap_detects_disjoint_direct_boundary_and_blast_collisions() {
+        let tmp = make_unique_temp_dir("phase4-overlap");
+        let src_dir = tmp.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        // Component 1: entry.ts -> { a.ts, b.ts }, a.ts -> mid.ts -> b.ts, both a.ts & b.ts -> common.ts
+        // Component 2 (disjoint): iso_head.ts -> iso_leaf.ts
+        fs::write(
+            src_dir.join("entry.ts"),
+            "import { runA } from './a';\nimport { runB } from './b';\nexport function boot() { return runA() + runB(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("a.ts"),
+            "import { bridge } from './mid';\nimport { utilVal } from './common';\nexport function runA() { return bridge() + utilVal; }\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("mid.ts"),
+            "import { runB } from './b';\nexport function bridge() { return runB(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("b.ts"),
+            "import { utilVal } from './common';\nexport function runB() { return utilVal; }\n",
+        )
+        .unwrap();
+        fs::write(src_dir.join("common.ts"), "export const utilVal = 1;\n").unwrap();
+        fs::write(
+            src_dir.join("iso_head.ts"),
+            "import { isoVal } from './iso_leaf';\nexport function runIso() { return isoVal; }\n",
+        )
+        .unwrap();
+        fs::write(src_dir.join("iso_leaf.ts"), "export const isoVal = 9;\n").unwrap();
+
+        let g = build_and_persist(&tmp, BuildOptions::default()).expect("build overlap graph");
+
+        // 1. Disjoint slices have zero conflicts.
+        let disjoint = g.compute_overlap(
+            &["src/a.ts".to_string()],
+            &["src/iso_head.ts".to_string()],
+            3,
+        );
+        assert!(!disjoint.conflicts);
+        assert!(disjoint.shared_files.is_empty());
+        assert!(disjoint.shared_upstream.is_empty());
+        assert!(disjoint.shared_downstream.is_empty());
+        assert!(disjoint.shared_blast_radius.is_empty());
+        assert!(disjoint.boundary_edges.is_empty());
+
+        // 2. Blast-radius overlap (common caller `entry.ts`, common callee `common.ts`, bridge `mid.ts`) at depth=1.
+        let blast_collide =
+            g.compute_overlap(&["src/a.ts".to_string()], &["src/b.ts".to_string()], 1);
+        assert!(blast_collide.conflicts);
+        assert!(blast_collide.shared_files.is_empty());
+        assert!(blast_collide.boundary_edges.is_empty());
+        assert_eq!(blast_collide.shared_upstream, vec!["src/entry.ts"]);
+        assert_eq!(blast_collide.shared_downstream, vec!["src/common.ts"]);
+        let blast_files: Vec<&str> = blast_collide
+            .shared_blast_radius
+            .iter()
+            .map(|h| h.file.as_str())
+            .collect();
+        assert_eq!(
+            blast_files,
+            vec!["src/common.ts", "src/entry.ts", "src/mid.ts"]
+        );
+
+        // At depth=0, non-adjacent `a.ts` and `b.ts` do not directly collide.
+        let depth_zero =
+            g.compute_overlap(&["src/a.ts".to_string()], &["src/b.ts".to_string()], 0);
+        assert!(!depth_zero.conflicts);
+
+        // 3. Direct boundary edge (`a.ts` -> `mid.ts`) collides even at depth=0.
+        let boundary_collide =
+            g.compute_overlap(&["src/a.ts".to_string()], &["src/mid.ts".to_string()], 0);
+        assert!(boundary_collide.conflicts);
+        assert_eq!(boundary_collide.boundary_edges.len(), 1);
+        assert_eq!(boundary_collide.boundary_edges[0].from, "src/a.ts");
+        assert_eq!(boundary_collide.boundary_edges[0].to, "src/mid.ts");
+        assert_eq!(boundary_collide.boundary_edges[0].symbols, vec!["bridge"]);
+
+        // 4. Direct shared file collides even at depth=0.
+        let direct_collide = g.compute_overlap(
+            &["./src/a.ts".to_string(), "src/mid.ts".to_string()],
+            &["src/a.ts".to_string()],
+            0,
+        );
+        assert!(direct_collide.conflicts);
+        assert_eq!(direct_collide.shared_files, vec!["src/a.ts"]);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extract_subgraph_partitions_internal_inbound_and_outbound_contract_edges() {
+        let tmp = make_unique_temp_dir("phase4-subgraph");
+        let src_dir = tmp.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        fs::write(
+            src_dir.join("caller.ts"),
+            "import { startSvc } from './svc';\nexport function runApp() { return startSvc(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("svc.ts"),
+            "import { parseItem } from './worker';\nexport function startSvc() { return parseItem(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("worker.ts"),
+            "import { dbQuery } from './db';\nexport function parseItem() { return dbQuery(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("db.ts"),
+            "export function dbQuery() { return 42; }\n",
+        )
+        .unwrap();
+
+        let g = build_and_persist(&tmp, BuildOptions::default()).expect("build subgraph fixture");
+
+        // Depth 0 slice over `[svc.ts, worker.ts]`
+        let sg0 = g.extract_subgraph(
+            &["src/svc.ts".to_string(), "src/worker.ts".to_string()],
+            0,
+        );
+        assert!(sg0.found);
+        let node_files: Vec<&str> = sg0.nodes.iter().map(|n| n.file.as_str()).collect();
+        assert_eq!(node_files, vec!["src/svc.ts", "src/worker.ts"]);
+        assert_eq!(sg0.internal_edges.len(), 1);
+        assert_eq!(sg0.internal_edges[0].from, "src/svc.ts");
+        assert_eq!(sg0.internal_edges[0].to, "src/worker.ts");
+        assert_eq!(sg0.internal_edges[0].symbols, vec!["parseItem"]);
+
+        assert_eq!(sg0.boundary_inbound.len(), 1);
+        assert_eq!(sg0.boundary_inbound[0].from, "src/caller.ts");
+        assert_eq!(sg0.boundary_inbound[0].to, "src/svc.ts");
+        assert_eq!(sg0.boundary_inbound[0].symbols, vec!["startSvc"]);
+
+        assert_eq!(sg0.boundary_outbound.len(), 1);
+        assert_eq!(sg0.boundary_outbound[0].from, "src/worker.ts");
+        assert_eq!(sg0.boundary_outbound[0].to, "src/db.ts");
+        assert_eq!(sg0.boundary_outbound[0].symbols, vec!["dbQuery"]);
+
+        // Depth 1 around `[svc.ts]` expands to `{caller.ts, svc.ts, worker.ts}`, leaving `worker.ts -> db.ts` outbound
+        let sg1 = g.extract_subgraph(&["src/svc.ts".to_string()], 1);
+        let sg1_files: Vec<&str> = sg1.nodes.iter().map(|n| n.file.as_str()).collect();
+        assert_eq!(
+            sg1_files,
+            vec!["src/caller.ts", "src/svc.ts", "src/worker.ts"]
+        );
+        assert_eq!(sg1.internal_edges.len(), 2);
+        assert!(sg1.boundary_inbound.is_empty());
+        assert_eq!(sg1.boundary_outbound.len(), 1);
+        assert_eq!(sg1.boundary_outbound[0].to, "src/db.ts");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn diff_graphs_computes_nodes_edges_cycles_removed_exports_and_instability_deltas() {
+        let tmp_base = make_unique_temp_dir("phase4-diff-base");
+        let tmp_curr = make_unique_temp_dir("phase4-diff-curr");
+        fs::create_dir_all(tmp_base.join("src")).unwrap();
+        fs::create_dir_all(tmp_curr.join("src")).unwrap();
+
+        // Baseline:
+        // - a.ts -> b.ts (no cycle between a & b), exports `keepFn` and `deprecatedFn`
+        // - old_cycle_1.ts <-> old_cycle_2.ts (cycle to be resolved in current)
+        // - removed.ts exports `goneApi`
+        fs::write(
+            tmp_base.join("src/a.ts"),
+            "import { runB } from './b';\nexport function keepFn() { return runB(); }\nexport function deprecatedFn() { return 0; }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp_base.join("src/b.ts"),
+            "export function runB() { return 1; }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp_base.join("src/old_cycle_1.ts"),
+            "import { c2 } from './old_cycle_2';\nexport function c1() { return c2(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp_base.join("src/old_cycle_2.ts"),
+            "import { c1 } from './old_cycle_1';\nexport function c2() { return c1(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp_base.join("src/removed.ts"),
+            "export const goneApi = true;\n",
+        )
+        .unwrap();
+
+        // Current:
+        // - a.ts -> b.ts AND b.ts -> a.ts (newly introduced cycle!), `deprecatedFn` removed from a.ts
+        // - b.ts also imports added.ts (`b.ts` instability shifts from 0.0 -> 2/(1+2) = 0.667, delta +0.667;
+        //   `a.ts` instability shifts from 1.0 -> 1/(1+1) = 0.5, delta -0.5)
+        // - old_cycle_2.ts no longer imports old_cycle_1.ts (resolved cycle!)
+        // - removed.ts deleted; added.ts added
+        fs::write(
+            tmp_curr.join("src/a.ts"),
+            "// added header comment shifting line numbers\nimport { runB } from './b';\nexport function keepFn() { return runB(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp_curr.join("src/b.ts"),
+            "import { keepFn } from './a';\nimport { extraVal } from './added';\nexport function runB() { return extraVal + (keepFn ? 1 : 0); }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp_curr.join("src/old_cycle_1.ts"),
+            "import { c2 } from './old_cycle_2';\nexport function c1() { return c2(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp_curr.join("src/old_cycle_2.ts"),
+            "export function c2() { return 2; }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp_curr.join("src/added.ts"),
+            "export const extraVal = 10;\n",
+        )
+        .unwrap();
+
+        let base_g = build_and_persist(&tmp_base, BuildOptions::default()).expect("build base");
+        let curr_g = build_and_persist(&tmp_curr, BuildOptions::default()).expect("build curr");
+
+        let diff = CodeGraph::diff_graphs(&base_g, &curr_g);
+        assert!(diff.has_changes());
+        assert_eq!(diff.added_nodes, vec!["src/added.ts"]);
+        assert_eq!(diff.removed_nodes, vec!["src/removed.ts"]);
+
+        let added_edge_pairs: Vec<(&str, &str)> = diff
+            .added_edges
+            .iter()
+            .map(|e| (e.from.as_str(), e.to.as_str()))
+            .collect();
+        assert_eq!(
+            added_edge_pairs,
+            vec![("src/b.ts", "src/a.ts"), ("src/b.ts", "src/added.ts")]
+        );
+        let removed_edge_pairs: Vec<(&str, &str)> = diff
+            .removed_edges
+            .iter()
+            .map(|e| (e.from.as_str(), e.to.as_str()))
+            .collect();
+        assert_eq!(
+            removed_edge_pairs,
+            vec![("src/old_cycle_2.ts", "src/old_cycle_1.ts")]
+        );
+
+        assert_eq!(diff.new_cycles.len(), 1);
+        assert_eq!(diff.new_cycles[0].nodes, vec!["src/a.ts", "src/b.ts"]);
+        assert_eq!(diff.resolved_cycles.len(), 1);
+        assert_eq!(
+            diff.resolved_cycles[0].nodes,
+            vec!["src/old_cycle_1.ts", "src/old_cycle_2.ts"]
+        );
+
+        let removed_exp_summary: Vec<(&str, &str, bool)> = diff
+            .removed_exports
+            .iter()
+            .map(|r| (r.file.as_str(), r.name.as_str(), r.file_removed))
+            .collect();
+        assert_eq!(
+            removed_exp_summary,
+            vec![
+                ("src/a.ts", "deprecatedFn", false),
+                ("src/removed.ts", "goneApi", true),
+            ]
+        );
+
+        // Verify instability deltas sorted descending by |delta| (`src/old_cycle_2.ts`: -0.5, `src/b.ts`: +0.667, etc.)
+        assert!(!diff.instability_deltas.is_empty());
+        for pair in diff.instability_deltas.windows(2) {
+            assert!(pair[0].delta.abs() >= pair[1].delta.abs());
+        }
+        assert_eq!(diff.instability_deltas[0].file, "src/b.ts");
+        assert_eq!(diff.instability_deltas[0].delta, 0.667);
+
+        // Identical graph diff reports zero changes (and checks exact 0.15 IEEE-754 threshold).
+        assert!(!diff_graphs(&curr_g, &curr_g).has_changes());
+        let mut tweaked = curr_g.clone();
+        if let Some(n) = tweaked.nodes.iter_mut().find(|n| n.file == "src/added.ts") {
+            n.instability = 0.20;
+        }
+        let mut tweaked_after = tweaked.clone();
+        if let Some(n) = tweaked_after
+            .nodes
+            .iter_mut()
+            .find(|n| n.file == "src/added.ts")
+        {
+            n.instability = 0.35; // 0.35 - 0.20 in IEEE-754 is 0.14999999999999997 without round3!
+        }
+        let boundary_diff = diff_graphs(&tweaked, &tweaked_after);
+        assert_eq!(boundary_diff.instability_deltas.len(), 1);
+        assert_eq!(boundary_diff.instability_deltas[0].delta, 0.15);
+
+        let _ = fs::remove_dir_all(&tmp_base);
+        let _ = fs::remove_dir_all(&tmp_curr);
     }
 }
