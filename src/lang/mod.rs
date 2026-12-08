@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 
 use crate::walk::{DiscoveredFile, Language};
 
-pub use resolve::{join_and_normalize_within_root, LocalResolver};
+pub use resolve::{join_and_normalize_within_root, strip_jsonc, LocalResolver};
 pub use strip::{
     build_line_starts, collect_identifier_references, is_plain_ident, is_string_tok, lex_tokens,
     line_for_offset, strip_comments_and_strings, CommentStyle, StringLit, StrippedSource, Token,

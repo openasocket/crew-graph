@@ -33,6 +33,7 @@ pub fn scan_rust(src: &str) -> ScannedFile {
     let mut export_set: BTreeSet<String> = BTreeSet::new();
     let mut definitions: Vec<SymbolDef> = Vec::new();
     let mut defined_names: BTreeSet<String> = BTreeSet::new();
+    let mut imported_leaf_syms: BTreeSet<String> = BTreeSet::new();
 
     let mut pending_mod_path_attr: Option<String> = None;
     let mut i = 0usize;
@@ -111,8 +112,9 @@ pub fn scan_rust(src: &str) -> ScannedFile {
             }
         }
 
-        // `use crate::...;`, `use super::...;`, `use self::...;`
-        if kw == "use" {
+        // `use crate::...;`, `use super::...;`, `use self::...;`, `use other_crate::...;`
+        // (guard `tokens[j + 1].text != "<"` against Rust 2024 `+ use<'a, T>` precise-capturing bounds)
+        if kw == "use" && j + 1 < tokens.len() && tokens[j + 1].text != "<" {
             pending_mod_path_attr = None;
             let (end_idx, use_tokens) = collect_until_semicolon(&tokens, j + 1);
             let expanded = expand_rust_use_tree(&use_tokens);
@@ -124,26 +126,29 @@ pub fn scan_rust(src: &str) -> ScannedFile {
                         }
                     }
                 }
-                if path_str.starts_with("crate::")
-                    || path_str.starts_with("super::")
-                    || path_str.starts_with("self::")
-                    || path_str == "crate"
-                    || path_str == "super"
-                    || path_str == "self"
-                {
-                    let mut syms = Vec::new();
-                    if let Some(sym) = leaf_sym {
-                        if sym != "self" {
-                            syms.push(sym);
-                        }
-                    }
-                    imports.push(ImportSpec {
-                        raw: path_str,
-                        kind: ImportKind::RustUse,
-                        symbols: syms,
-                        line: stmt_line,
-                    });
+                let first_seg = path_str.split("::").next().unwrap_or("");
+                if first_seg.is_empty() || first_seg == "Self" {
+                    continue;
                 }
+                let is_rel_kw = matches!(first_seg, "crate" | "super" | "self");
+                if !is_rel_kw && imported_leaf_syms.contains(first_seg) {
+                    continue;
+                }
+                let mut syms = Vec::new();
+                if let Some(sym) = leaf_sym {
+                    if sym != "self" {
+                        if sym != "*" {
+                            imported_leaf_syms.insert(sym.clone());
+                        }
+                        syms.push(sym);
+                    }
+                }
+                imports.push(ImportSpec {
+                    raw: path_str,
+                    kind: ImportKind::RustUse,
+                    symbols: syms,
+                    line: stmt_line,
+                });
             }
             i = end_idx;
             continue;
@@ -199,6 +204,19 @@ pub fn scan_rust(src: &str) -> ScannedFile {
         }
         i += 1;
     }
+
+    // Drop intra-file `use LocalEnum::*;` / `use inline_mod::item;` referencing items declared
+    // in the same file so they are not mistaken for external crate imports.
+    imports.retain(|imp| {
+        if imp.kind == ImportKind::RustUse {
+            let first_seg = imp.raw.split("::").next().unwrap_or("");
+            if !matches!(first_seg, "crate" | "super" | "self") && defined_names.contains(first_seg)
+            {
+                return false;
+            }
+        }
+        true
+    });
 
     let references =
         collect_identifier_references(&stripped.masked, RUST_KEYWORDS, &defined_names);

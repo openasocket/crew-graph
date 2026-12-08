@@ -919,7 +919,7 @@ pub fn build_in_memory(root: &Path, options: BuildOptions) -> Result<CodeGraph, 
         retained_files.push(file.clone());
     }
 
-    let resolver = LocalResolver::from_root_and_files(&resolved_root, &retained_files);
+    let resolver = LocalResolver::try_from_root_and_files(&resolved_root, &retained_files)?;
     let mut graph = CodeGraph::assemble(
         &retained_files,
         file_cache,
