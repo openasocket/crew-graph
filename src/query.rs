@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 
 use crate::dataflow::{FlowDirection, SinkKind, SinkSite};
 use crate::graph::{
-    active_flashmob_owner, build_and_persist, diff_graphs, load_or_refresh_with_options,
+    active_flashmob_owner, build_and_persist, diff_graphs, load_or_refresh_with_policy,
     resolve_path_within_root, validate_owner_id, write_atomic_within_root, BlastHop, BuildOptions,
     CodeGraph, DataflowBoundary, DataflowHop, DataflowOrigin, EdgeRecord, GraphError,
     PathEdgeStep, StalenessReport, WrapperSink, DEFAULT_DATAFLOW_DEPTH, FLASHMOB_OWNER,
-    GRAPH_REL_PATH, MAX_DATAFLOW_DEPTH, MAX_GRAPH_READ_BYTES,
+    GRAPH_CACHE_REL_PATH, GRAPH_REL_PATH, MAX_DATAFLOW_DEPTH, MAX_GRAPH_READ_BYTES,
 };
 use crate::json::JsonVal;
 use crate::lang::{ImportKind, LocalResolver, SymbolKind};
@@ -145,6 +145,22 @@ impl Subcommand {
             Subcommand::Dataflow { .. } => "dataflow",
         }
     }
+
+    /// Returns `true` if this subcommand requires per-file scan cache (`file_cache`) or symbol
+    /// index hydration from `.crew/graph-cache.json`.
+    pub fn needs_cache(&self) -> bool {
+        matches!(
+            self,
+            Subcommand::Outline { .. }
+                | Subcommand::Symbol { .. }
+                | Subcommand::Symbols
+                | Subcommand::DeadExports
+                | Subcommand::Diff { .. }
+                | Subcommand::Batch
+                | Subcommand::Stores
+                | Subcommand::Dataflow { .. }
+        )
+    }
 }
 
 /// Parsed CLI flags and subcommand.
@@ -277,6 +293,8 @@ pub struct CliRequest {
     pub out: Option<String>,
     pub owner: Option<String>,
     pub respect_owner: bool,
+    pub max_bytes: Option<u64>,
+    pub max_files: Option<usize>,
     pub json: bool,
     pub force: bool,
 }
@@ -393,6 +411,8 @@ pub fn help_text() -> &'static str {
         "  --out <path>                 Write full untruncated JSON report inside --root\n",
         "  --owner <id>                 Record graph owner slug (e.g. crew-flashmob, neckbeard)\n",
         "  --respect-owner              Yield writes if crew-flashmob owns the graph\n",
+        "  --max-bytes <n>              Override max total walked source bytes (default: 268435456 / 256 MiB)\n",
+        "  --max-files <n>              Override max indexed source files (default: 25000)\n",
         "  --json                       Emit compact <= 8192-byte UTF-8 JSON (including errors)\n",
         "  --force                      Ignore mtime/size cache and rescan all files\n",
         "  -h, --help                   Show this help message\n",
@@ -533,6 +553,8 @@ where
     let mut out: Option<String> = None;
     let mut owner: Option<String> = None;
     let mut respect_owner = false;
+    let mut max_bytes: Option<u64> = None;
+    let mut max_files: Option<usize> = None;
     let mut json = false;
     let mut force = false;
     let mut vs_split_pos: Option<usize> = None;
@@ -879,6 +901,34 @@ where
             idx += 1;
             continue;
         }
+        if let Some(val) = arg.strip_prefix("--max-bytes=") {
+            max_bytes = Some(parse_positive_u64_flag("--max-bytes", val)?);
+            idx += 1;
+            continue;
+        }
+        if arg == "--max-bytes" {
+            idx += 1;
+            let val = raw_args
+                .get(idx)
+                .ok_or_else(|| CliError::Usage("--max-bytes requires a positive integer".into()))?;
+            max_bytes = Some(parse_positive_u64_flag("--max-bytes", val)?);
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--max-files=") {
+            max_files = Some(parse_positive_usize_flag("--max-files", val)?);
+            idx += 1;
+            continue;
+        }
+        if arg == "--max-files" {
+            idx += 1;
+            let val = raw_args
+                .get(idx)
+                .ok_or_else(|| CliError::Usage("--max-files requires a positive integer".into()))?;
+            max_files = Some(parse_positive_usize_flag("--max-files", val)?);
+            idx += 1;
+            continue;
+        }
 
         if arg.starts_with('-') {
             return Err(CliError::Usage(format!("unknown flag: {arg}")));
@@ -1211,6 +1261,8 @@ where
         out,
         owner,
         respect_owner,
+        max_bytes,
+        max_files,
         json,
         force,
     }))
@@ -1291,6 +1343,26 @@ fn parse_prefix_flag(raw: &str) -> Result<String, CliError> {
 fn parse_usize_flag(flag: &str, raw: &str) -> Result<usize, CliError> {
     raw.parse::<usize>()
         .map_err(|_| CliError::Usage(format!("{flag} expects a non-negative integer, got '{raw}'")))
+}
+
+fn parse_positive_usize_flag(flag: &str, raw: &str) -> Result<usize, CliError> {
+    let parsed = raw
+        .parse::<usize>()
+        .map_err(|_| CliError::Usage(format!("{flag} expects a positive integer, got '{raw}'")))?;
+    if parsed == 0 {
+        return Err(CliError::Usage(format!("{flag} must be >= 1, got '0'")));
+    }
+    Ok(parsed)
+}
+
+fn parse_positive_u64_flag(flag: &str, raw: &str) -> Result<u64, CliError> {
+    let parsed = raw
+        .parse::<u64>()
+        .map_err(|_| CliError::Usage(format!("{flag} expects a positive integer, got '{raw}'")))?;
+    if parsed == 0 {
+        return Err(CliError::Usage(format!("{flag} must be >= 1, got '0'")));
+    }
+    Ok(parsed)
 }
 
 fn expect_arg_count(cmd: &str, positionals: &[String], expected_total: usize) -> Result<(), CliError> {
@@ -1377,9 +1449,9 @@ pub fn execute_request_with_stdin<R: Read>(
     let validated_out_rel = match &req.out {
         Some(raw_out) => {
             let rel = resolve_path_within_root(&resolved_root, raw_out).map_err(GraphError::from)?;
-            if rel == GRAPH_REL_PATH {
+            if rel == GRAPH_REL_PATH || rel == GRAPH_CACHE_REL_PATH {
                 return Err(CliError::Usage(format!(
-                    "--out must not overwrite internal graph store '{GRAPH_REL_PATH}'"
+                    "--out must not overwrite internal graph store '{rel}'"
                 )));
             }
             Some(rel)
@@ -1427,15 +1499,28 @@ pub fn execute_request_with_stdin<R: Read>(
 
     let query_read_only = flashmob_owner.is_some();
     let filters = QueryFilters::from_request(req);
-
-    if matches!(req.command, Subcommand::Batch) {
-        let (g, stale) = load_or_refresh_with_options(
+    let mut walk_limits = WalkLimits::default();
+    if let Some(max_bytes) = req.max_bytes {
+        walk_limits.max_total_bytes = max_bytes;
+    }
+    if let Some(max_files) = req.max_files {
+        walk_limits.max_files = max_files;
+    }
+    let needs_cache = req.command.needs_cache();
+    let load_graph = || {
+        load_or_refresh_with_policy(
             &resolved_root,
             req.refresh,
             req.force,
             req.owner.clone(),
             query_read_only,
-        )?;
+            needs_cache,
+            walk_limits,
+        )
+    };
+
+    if matches!(req.command, Subcommand::Batch) {
+        let (g, stale) = load_graph()?;
         return execute_batch(
             &resolved_root,
             &g,
@@ -1453,7 +1538,7 @@ pub fn execute_request_with_stdin<R: Read>(
                 &resolved_root,
                 BuildOptions {
                     force: req.force,
-                    limits: WalkLimits::default(),
+                    limits: walk_limits,
                     owner: req.owner.clone(),
                 },
             )?;
@@ -1463,13 +1548,7 @@ pub fn execute_request_with_stdin<R: Read>(
         Subcommand::Deps { files } => {
             let targets =
                 resolve_target_files("deps", &resolved_root, files, req.stdin, stdin_reader)?;
-            let (g, stale) = load_or_refresh_with_options(
-                &resolved_root,
-                req.refresh,
-                req.force,
-                req.owner.clone(),
-                query_read_only,
-            )?;
+            let (g, stale) = load_graph()?;
             let p = if targets.len() == 1 {
                 deps_payload_filtered(&g, &targets[0], &filters)
             } else {
@@ -1480,13 +1559,7 @@ pub fn execute_request_with_stdin<R: Read>(
         Subcommand::Rdeps { files } => {
             let targets =
                 resolve_target_files("rdeps", &resolved_root, files, req.stdin, stdin_reader)?;
-            let (g, stale) = load_or_refresh_with_options(
-                &resolved_root,
-                req.refresh,
-                req.force,
-                req.owner.clone(),
-                query_read_only,
-            )?;
+            let (g, stale) = load_graph()?;
             let p = if targets.len() == 1 {
                 rdeps_payload_filtered(&g, &targets[0], &filters)
             } else {
@@ -1502,13 +1575,7 @@ pub fn execute_request_with_stdin<R: Read>(
                 req.stdin,
                 stdin_reader,
             )?;
-            let (g, stale) = load_or_refresh_with_options(
-                &resolved_root,
-                req.refresh,
-                req.force,
-                req.owner.clone(),
-                query_read_only,
-            )?;
+            let (g, stale) = load_graph()?;
             let p = if targets.len() == 1 {
                 blast_radius_payload_filtered(&g, &targets[0], req.depth, &filters)
             } else {
@@ -1521,13 +1588,7 @@ pub fn execute_request_with_stdin<R: Read>(
                 resolve_path_within_root(&resolved_root, from).map_err(GraphError::from)?;
             let to_rel =
                 resolve_path_within_root(&resolved_root, to).map_err(GraphError::from)?;
-            let (g, stale) = load_or_refresh_with_options(
-                &resolved_root,
-                req.refresh,
-                req.force,
-                req.owner.clone(),
-                query_read_only,
-            )?;
+            let (g, stale) = load_graph()?;
             let max_paths = req.top.unwrap_or(1).max(1);
             let p = path_payload(&g, &from_rel, &to_rel, max_paths);
             (g, stale, p)
@@ -1535,35 +1596,17 @@ pub fn execute_request_with_stdin<R: Read>(
         Subcommand::Outline { file } => {
             let target_rel =
                 resolve_path_within_root(&resolved_root, file).map_err(GraphError::from)?;
-            let (g, stale) = load_or_refresh_with_options(
-                &resolved_root,
-                req.refresh,
-                req.force,
-                req.owner.clone(),
-                query_read_only,
-            )?;
+            let (g, stale) = load_graph()?;
             let p = outline_payload(&g, &target_rel);
             (g, stale, p)
         }
         Subcommand::Cycles => {
-            let (g, stale) = load_or_refresh_with_options(
-                &resolved_root,
-                req.refresh,
-                req.force,
-                req.owner.clone(),
-                query_read_only,
-            )?;
+            let (g, stale) = load_graph()?;
             let p = cycles_payload_filtered(&g, &filters);
             (g, stale, p)
         }
         Subcommand::Symbol { name } => {
-            let (g, stale) = load_or_refresh_with_options(
-                &resolved_root,
-                req.refresh,
-                req.force,
-                req.owner.clone(),
-                query_read_only,
-            )?;
+            let (g, stale) = load_graph()?;
             let p = symbol_payload_filtered(&g, name, &filters);
             (g, stale, p)
         }
@@ -1575,13 +1618,7 @@ pub fn execute_request_with_stdin<R: Read>(
                 ),
                 None => None,
             };
-            let (g, stale) = load_or_refresh_with_options(
-                &resolved_root,
-                req.refresh,
-                req.force,
-                req.owner.clone(),
-                query_read_only,
-            )?;
+            let (g, stale) = load_graph()?;
             let mut sym_filters = filters.clone();
             sym_filters.prefix = None;
             let p = symbols_payload_filtered(
@@ -1593,84 +1630,42 @@ pub fn execute_request_with_stdin<R: Read>(
             (g, stale, p)
         }
         Subcommand::Modules => {
-            let (g, stale) = load_or_refresh_with_options(
-                &resolved_root,
-                req.refresh,
-                req.force,
-                req.owner.clone(),
-                query_read_only,
-            )?;
+            let (g, stale) = load_graph()?;
             let p = modules_payload_filtered(&g, req.level, &filters);
             (g, stale, p)
         }
         Subcommand::Orphans => {
-            let (g, stale) = load_or_refresh_with_options(
-                &resolved_root,
-                req.refresh,
-                req.force,
-                req.owner.clone(),
-                query_read_only,
-            )?;
+            let (g, stale) = load_graph()?;
             let p = orphans_payload_filtered(&g, &filters);
             (g, stale, p)
         }
         Subcommand::DeadExports => {
-            let (g, stale) = load_or_refresh_with_options(
-                &resolved_root,
-                req.refresh,
-                req.force,
-                req.owner.clone(),
-                query_read_only,
-            )?;
+            let (g, stale) = load_graph()?;
             let p = dead_exports_payload_filtered(&g, &filters);
             (g, stale, p)
         }
         Subcommand::Stats => {
-            let (g, stale) = load_or_refresh_with_options(
-                &resolved_root,
-                req.refresh,
-                req.force,
-                req.owner.clone(),
-                query_read_only,
-            )?;
+            let (g, stale) = load_graph()?;
             let p = stats_payload_filtered(&g, &filters);
             (g, stale, p)
         }
         Subcommand::Overlap { set_a, set_b } => {
             let norm_a = resolve_path_list(&resolved_root, set_a)?;
             let norm_b = resolve_path_list(&resolved_root, set_b)?;
-            let (g, stale) = load_or_refresh_with_options(
-                &resolved_root,
-                req.refresh,
-                req.force,
-                req.owner.clone(),
-                query_read_only,
-            )?;
+            let (g, stale) = load_graph()?;
             let p = overlap_payload(&g, &norm_a, &norm_b, req.depth);
             (g, stale, p)
         }
         Subcommand::Subgraph { files } => {
             let targets =
                 resolve_target_files("subgraph", &resolved_root, files, req.stdin, stdin_reader)?;
-            let (g, stale) = load_or_refresh_with_options(
-                &resolved_root,
-                req.refresh,
-                req.force,
-                req.owner.clone(),
-                query_read_only,
-            )?;
+            let (g, stale) = load_graph()?;
             let p = subgraph_payload(&g, &targets, req.depth);
             (g, stale, p)
         }
         Subcommand::Diff { against } => {
             let (against_rel, baseline) = load_graph_snapshot(&resolved_root, against)?;
-            let (g, stale) = load_or_refresh_with_options(
-                &resolved_root,
-                req.refresh,
-                req.force,
-                req.owner.clone(),
-                query_read_only,
-            )?;
+            let (g, stale) = load_graph()?;
             let p = diff_payload(&baseline, &g, &against_rel);
             (g, stale, p)
         }
@@ -1682,13 +1677,7 @@ pub fn execute_request_with_stdin<R: Read>(
                 ),
                 None => None,
             };
-            let (g, stale) = load_or_refresh_with_options(
-                &resolved_root,
-                req.refresh,
-                req.force,
-                req.owner.clone(),
-                query_read_only,
-            )?;
+            let (g, stale) = load_graph()?;
             let mut p = export_payload_filtered(
                 &g,
                 *format,
@@ -1721,13 +1710,7 @@ pub fn execute_request_with_stdin<R: Read>(
                 ),
                 None => None,
             };
-            let (g, stale) = load_or_refresh_with_options(
-                &resolved_root,
-                req.refresh,
-                req.force,
-                req.owner.clone(),
-                query_read_only,
-            )?;
+            let (g, stale) = load_graph()?;
             let p = externals_payload_filtered(
                 &g,
                 file_rel.as_deref(),
@@ -1743,24 +1726,12 @@ pub fn execute_request_with_stdin<R: Read>(
                 ),
                 None => None,
             };
-            let (g, stale) = load_or_refresh_with_options(
-                &resolved_root,
-                req.refresh,
-                req.force,
-                req.owner.clone(),
-                query_read_only,
-            )?;
+            let (g, stale) = load_graph()?;
             let p = unresolved_payload_filtered(&g, file_rel.as_deref(), &filters);
             (g, stale, p)
         }
         Subcommand::Stores => {
-            let (g, stale) = load_or_refresh_with_options(
-                &resolved_root,
-                req.refresh,
-                req.force,
-                req.owner.clone(),
-                query_read_only,
-            )?;
+            let (g, stale) = load_graph()?;
             let p = stores_payload_filtered(&g, req.sink, !req.direct_only, &filters);
             (g, stale, p)
         }
@@ -1771,13 +1742,7 @@ pub fn execute_request_with_stdin<R: Read>(
                 ),
                 None => None,
             };
-            let (g, stale) = load_or_refresh_with_options(
-                &resolved_root,
-                req.refresh,
-                req.force,
-                req.owner.clone(),
-                query_read_only,
-            )?;
+            let (g, stale) = load_graph()?;
             let p = dataflow_payload(
                 &g,
                 symbol,
@@ -1844,6 +1809,7 @@ pub fn attach_freshness_meta(
 pub fn build_payload(graph: &CodeGraph) -> JsonVal {
     let mut m = base_envelope("build");
     m.insert("graphPath".to_string(), JsonVal::from(GRAPH_REL_PATH));
+    m.insert("cachePath".to_string(), JsonVal::from(GRAPH_CACHE_REL_PATH));
     m.insert("owner".to_string(), JsonVal::from(graph.owner.as_str()));
     insert_core_stats(&mut m, graph);
     JsonVal::Obj(m)
@@ -4659,6 +4625,10 @@ fn insert_core_stats(m: &mut BTreeMap<String, JsonVal>, graph: &CodeGraph) {
         "truncatedByMaxFiles".to_string(),
         JsonVal::from(graph.stats.walk.truncated_by_max_files),
     );
+    walk_map.insert(
+        "truncatedByBytes".to_string(),
+        JsonVal::from(graph.stats.walk.truncated_by_bytes),
+    );
     m.insert("walk".to_string(), JsonVal::Obj(walk_map));
 }
 
@@ -5749,6 +5719,8 @@ mod tests {
                 out: Some("reports/blast.json".to_string()),
                 owner: None,
                 respect_owner: false,
+                max_bytes: None,
+                max_files: None,
                 json: true,
                 force: true,
             })
@@ -5830,6 +5802,8 @@ mod tests {
             out: Some("../escape.json".to_string()),
             owner: None,
             respect_owner: false,
+            max_bytes: None,
+            max_files: None,
             json: true,
             force: false,
         };

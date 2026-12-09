@@ -32,8 +32,17 @@ pub const GRAPH_FILE_NAME: &str = "graph.json";
 /// Relative path from `--root` to the persisted graph JSON file.
 pub const GRAPH_REL_PATH: &str = ".crew/graph.json";
 
+/// Default persisted sibling cache filename inside [`GRAPH_DIR_NAME`].
+pub const GRAPH_CACHE_FILE_NAME: &str = "graph-cache.json";
+
+/// Relative path from `--root` to the persisted incremental cache JSON file.
+pub const GRAPH_CACHE_REL_PATH: &str = ".crew/graph-cache.json";
+
 /// Schema identifier written to `.crew/graph.json`.
 pub const GRAPH_SCHEMA: &str = "crew.code-graph.v1";
+
+/// Schema identifier written to `.crew/graph-cache.json`.
+pub const GRAPH_CACHE_SCHEMA: &str = "crew.code-graph-cache.v1";
 
 /// Default graph owner identifier when `--owner` is not supplied.
 pub const DEFAULT_OWNER: &str = "crew-graph";
@@ -46,6 +55,9 @@ pub const MAX_OWNER_FILE_BYTES: u64 = 16 * 1024;
 
 /// Maximum persisted `graph.json` size read back from disk (`32 MiB`).
 pub const MAX_GRAPH_READ_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Maximum persisted `graph-cache.json` size read back from disk (`128 MiB`).
+pub const MAX_CACHE_READ_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Validate an owner slug (`[a-z0-9][a-z0-9._-]{0,63}`).
 pub fn validate_owner_id(raw: &str) -> Result<String, String> {
@@ -1047,14 +1059,26 @@ pub fn build_in_memory(root: &Path, options: BuildOptions) -> Result<CodeGraph, 
     Ok(graph)
 }
 
-/// Build (incrementally unless `options.force` is set) and atomically persist `.crew/graph.json`.
+/// Build (incrementally unless `options.force` is set) and atomically persist `.crew/graph.json`
+/// (lean structural graph) and `.crew/graph-cache.json` (incremental per-file scan cache).
 pub fn build_and_persist(root: &Path, options: BuildOptions) -> Result<CodeGraph, GraphError> {
     let resolved_root = validate_root_dir(root)?;
-    // Refuse symlinked `.crew` or `.crew/graph.json` up front.
+    // Refuse symlinked `.crew`, `.crew/graph.json`, or `.crew/graph-cache.json` up front.
     verify_no_symlink_from_root(&resolved_root, GRAPH_REL_PATH)?;
     check_target_not_symlink_or_dir(&resolved_root.join(GRAPH_DIR_NAME).join(GRAPH_FILE_NAME))?;
+    verify_no_symlink_from_root(&resolved_root, GRAPH_CACHE_REL_PATH)?;
+    check_target_not_symlink_or_dir(
+        &resolved_root.join(GRAPH_DIR_NAME).join(GRAPH_CACHE_FILE_NAME),
+    )?;
 
     let graph = build_in_memory(&resolved_root, options)?;
+
+    // Persist sibling cache before committing lean `.crew/graph.json` so readers observing the
+    // new `builtAt` in `graph.json` always find a matching `graph-cache.json`.
+    let cache_serialized = graph.to_cache_json_val().to_compact_string();
+    let mut cache_bytes = cache_serialized.into_bytes();
+    cache_bytes.push(b'\n');
+    write_atomic_within_root(&resolved_root, GRAPH_CACHE_REL_PATH, &cache_bytes)?;
 
     let serialized = graph.to_json_val().to_compact_string();
     let mut out_bytes = serialized.into_bytes();
@@ -1065,6 +1089,7 @@ pub fn build_and_persist(root: &Path, options: BuildOptions) -> Result<CodeGraph
 }
 
 /// Fast staleness inspection comparing discovered workspace files against `graph.file_cache`
+/// (or `graph.nodes` when loaded from a lean `.crew/graph.json` without hydrating the cache)
 /// without rescanning file contents.
 pub fn check_staleness(
     resolved_root: &Path,
@@ -1075,26 +1100,52 @@ pub fn check_staleness(
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     let mut added = 0usize;
     let mut modified = 0usize;
+    let mut removed = 0usize;
 
-    for file in &walk.files {
-        seen.insert(file.rel_path.as_str());
-        match graph.file_cache.get(&file.rel_path) {
-            None => added += 1,
-            Some(cached) => {
-                if cached.mtime_secs != file.mtime_secs
-                    || cached.size_bytes != file.size_bytes
-                    || cached.language != file.language
-                {
-                    modified += 1;
+    if !graph.file_cache.is_empty() {
+        for file in &walk.files {
+            seen.insert(file.rel_path.as_str());
+            match graph.file_cache.get(&file.rel_path) {
+                None => added += 1,
+                Some(cached) => {
+                    if cached.mtime_secs != file.mtime_secs
+                        || cached.size_bytes != file.size_bytes
+                        || cached.language != file.language
+                    {
+                        modified += 1;
+                    }
                 }
             }
         }
-    }
-
-    let mut removed = 0usize;
-    for cached_path in graph.file_cache.keys() {
-        if !seen.contains(cached_path.as_str()) {
-            removed += 1;
+        for cached_path in graph.file_cache.keys() {
+            if !seen.contains(cached_path.as_str()) {
+                removed += 1;
+            }
+        }
+    } else {
+        let node_meta: BTreeMap<&str, (u64, u64, Language)> = graph
+            .nodes
+            .iter()
+            .map(|n| (n.file.as_str(), (n.mtime_secs, n.size_bytes, n.language)))
+            .collect();
+        for file in &walk.files {
+            seen.insert(file.rel_path.as_str());
+            match node_meta.get(file.rel_path.as_str()) {
+                None => added += 1,
+                Some(&(mtime_secs, size_bytes, language)) => {
+                    if mtime_secs != file.mtime_secs
+                        || size_bytes != file.size_bytes
+                        || language != file.language
+                    {
+                        modified += 1;
+                    }
+                }
+            }
+        }
+        for node_path in node_meta.keys() {
+            if !seen.contains(node_path) {
+                removed += 1;
+            }
         }
     }
 
@@ -1111,16 +1162,28 @@ pub fn check_staleness(
 /// Load persisted `.crew/graph.json` (and compute a cheap [`StalenessReport`]) when `refresh == false`,
 /// or run an incremental rebuild when `refresh == true` (or `force == true`, or no graph exists).
 /// Honors `read_only` (e.g. `--respect-owner`) by building in memory instead of writing `.crew/graph.json`.
-pub fn load_or_refresh_with_options(
+///
+/// When `needs_cache == true` and the persisted `.crew/graph.json` omits inline `fileCache`,
+/// hydrates `file_cache` (and derives `symbols`) from `.crew/graph-cache.json`. If the sibling
+/// cache is missing, corrupt, or has a mismatched `builtAt`, falls back to rebuilding cleanly.
+pub fn load_or_refresh_with_policy(
     root: &Path,
     refresh: bool,
     force: bool,
     owner: Option<String>,
     read_only: bool,
+    needs_cache: bool,
+    limits: WalkLimits,
 ) -> Result<(CodeGraph, Option<StalenessReport>), GraphError> {
     let resolved_root = validate_root_dir(root)?;
     verify_no_symlink_from_root(&resolved_root, GRAPH_REL_PATH)?;
     check_target_not_symlink_or_dir(&resolved_root.join(GRAPH_DIR_NAME).join(GRAPH_FILE_NAME))?;
+    if needs_cache || !read_only {
+        verify_no_symlink_from_root(&resolved_root, GRAPH_CACHE_REL_PATH)?;
+        check_target_not_symlink_or_dir(
+            &resolved_root.join(GRAPH_DIR_NAME).join(GRAPH_CACHE_FILE_NAME),
+        )?;
+    }
 
     if !refresh && !force {
         for candidate in [GRAPH_REL_PATH, ".propellerhead-graph/graph.json"] {
@@ -1133,9 +1196,21 @@ pub fn load_or_refresh_with_options(
                 Ok(bytes) => {
                     if let Ok(text) = std::str::from_utf8(&bytes) {
                         if let Ok(val) = parse_json(text) {
-                            if let Ok(graph) = CodeGraph::from_json_val(&val) {
-                                let report =
-                                    check_staleness(&resolved_root, &graph, WalkLimits::default())?;
+                            if let Ok(mut graph) = CodeGraph::from_json_val(&val) {
+                                let expects_sibling_cache = candidate == GRAPH_REL_PATH
+                                    && (val.get("cachePath").is_some()
+                                        || !val
+                                            .as_obj()
+                                            .is_some_and(|o| o.contains_key("fileCache")));
+                                if expects_sibling_cache && needs_cache {
+                                    let hydrated =
+                                        hydrate_graph_cache(&resolved_root, &mut graph)?;
+                                    if !hydrated && !graph.nodes.is_empty() {
+                                        // Sibling cache missing or out-of-sync: rebuild cleanly.
+                                        break;
+                                    }
+                                }
+                                let report = check_staleness(&resolved_root, &graph, limits)?;
                                 return Ok((graph, Some(report)));
                             }
                         }
@@ -1151,7 +1226,7 @@ pub fn load_or_refresh_with_options(
 
     let opts = BuildOptions {
         force,
-        limits: WalkLimits::default(),
+        limits,
         owner,
     };
     let graph = if read_only {
@@ -1160,6 +1235,27 @@ pub fn load_or_refresh_with_options(
         build_and_persist(&resolved_root, opts)?
     };
     Ok((graph, None))
+}
+
+/// Load persisted `.crew/graph.json` (and compute a cheap [`StalenessReport`]) when `refresh == false`,
+/// or run an incremental rebuild when `refresh == true` (or `force == true`, or no graph exists).
+/// Honors `read_only` (e.g. `--respect-owner`) by building in memory instead of writing `.crew/graph.json`.
+pub fn load_or_refresh_with_options(
+    root: &Path,
+    refresh: bool,
+    force: bool,
+    owner: Option<String>,
+    read_only: bool,
+) -> Result<(CodeGraph, Option<StalenessReport>), GraphError> {
+    load_or_refresh_with_policy(
+        root,
+        refresh,
+        force,
+        owner,
+        read_only,
+        true,
+        WalkLimits::default(),
+    )
 }
 
 /// Load persisted `.crew/graph.json` if present (and `force == false`), otherwise
@@ -1173,6 +1269,10 @@ pub fn load_or_build_with_options(
     let resolved_root = validate_root_dir(root)?;
     verify_no_symlink_from_root(&resolved_root, GRAPH_REL_PATH)?;
     check_target_not_symlink_or_dir(&resolved_root.join(GRAPH_DIR_NAME).join(GRAPH_FILE_NAME))?;
+    verify_no_symlink_from_root(&resolved_root, GRAPH_CACHE_REL_PATH)?;
+    check_target_not_symlink_or_dir(
+        &resolved_root.join(GRAPH_DIR_NAME).join(GRAPH_CACHE_FILE_NAME),
+    )?;
 
     if !force {
         for candidate in [GRAPH_REL_PATH, ".propellerhead-graph/graph.json"] {
@@ -1185,7 +1285,19 @@ pub fn load_or_build_with_options(
                 Ok(bytes) => {
                     if let Ok(text) = std::str::from_utf8(&bytes) {
                         if let Ok(val) = parse_json(text) {
-                            if let Ok(graph) = CodeGraph::from_json_val(&val) {
+                            if let Ok(mut graph) = CodeGraph::from_json_val(&val) {
+                                let expects_sibling_cache = candidate == GRAPH_REL_PATH
+                                    && (val.get("cachePath").is_some()
+                                        || !val
+                                            .as_obj()
+                                            .is_some_and(|o| o.contains_key("fileCache")));
+                                if expects_sibling_cache {
+                                    let hydrated =
+                                        hydrate_graph_cache(&resolved_root, &mut graph)?;
+                                    if !hydrated && !graph.nodes.is_empty() {
+                                        break;
+                                    }
+                                }
                                 return Ok(graph);
                             }
                         }
@@ -1217,9 +1329,159 @@ pub fn load_or_build(root: &Path, force: bool) -> Result<CodeGraph, GraphError> 
     load_or_build_with_options(root, force, None, false)
 }
 
+/// Deterministically build the symbol definition & cross-file reference index from `file_cache`.
+pub fn build_symbol_index(
+    file_cache: &BTreeMap<String, CachedFileEntry>,
+) -> BTreeMap<String, SymbolEntry> {
+    let mut symbols: BTreeMap<String, SymbolEntry> = BTreeMap::new();
+    for (rel_path, cached) in file_cache {
+        for def in &cached.scanned.definitions {
+            if def.name.is_empty() {
+                continue;
+            }
+            symbols
+                .entry(def.name.clone())
+                .or_default()
+                .definitions
+                .push(SymbolLocation {
+                    file: rel_path.clone(),
+                    name: def.name.clone(),
+                    kind: def.kind,
+                    line: def.line,
+                    exported: def.exported,
+                });
+        }
+    }
+    for (rel_path, cached) in file_cache {
+        for ident in &cached.scanned.references {
+            if let Some(sym_entry) = symbols.get_mut(ident) {
+                sym_entry.referenced_in.push(rel_path.clone());
+            }
+        }
+    }
+    for sym_entry in symbols.values_mut() {
+        sym_entry.definitions.sort_by(|a, b| {
+            a.file
+                .cmp(&b.file)
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
+        });
+        sym_entry.referenced_in.sort();
+        sym_entry.referenced_in.dedup();
+    }
+    symbols
+}
+
+fn parse_file_cache_map(
+    cache_obj: &BTreeMap<String, JsonVal>,
+    require_dataflow_fields: bool,
+) -> BTreeMap<String, CachedFileEntry> {
+    let mut out = BTreeMap::new();
+    for (rel_path, entry_val) in cache_obj {
+        let Ok(clean_rel) = normalize_rel_path(rel_path) else {
+            continue;
+        };
+        if require_dataflow_fields {
+            // Upgrade older pre-v0.2 cache entries that predate `functions` / `sinks` on rebuild.
+            let has_dataflow_fields = entry_val
+                .as_obj()
+                .is_some_and(|o| o.contains_key("functions") && o.contains_key("sinks"));
+            if !has_dataflow_fields {
+                continue;
+            }
+        }
+        if let Some(entry) = parse_cached_file_entry(&clean_rel, entry_val) {
+            out.insert(clean_rel, entry);
+        }
+    }
+    out
+}
+
+fn hydrate_graph_cache(
+    resolved_root: &Path,
+    graph: &mut CodeGraph,
+) -> Result<bool, GraphError> {
+    if !graph.file_cache.is_empty() {
+        if graph.symbols.is_empty() {
+            graph.symbols = build_symbol_index(&graph.file_cache);
+            if graph.stats.symbol_count == 0 {
+                graph.stats.symbol_count = graph.symbols.len();
+            }
+        }
+        return Ok(true);
+    }
+
+    verify_no_symlink_from_root(resolved_root, GRAPH_CACHE_REL_PATH)?;
+    check_target_not_symlink_or_dir(
+        &resolved_root.join(GRAPH_DIR_NAME).join(GRAPH_CACHE_FILE_NAME),
+    )?;
+
+    let bytes = match read_regular_file_bounded(
+        resolved_root,
+        GRAPH_CACHE_REL_PATH,
+        MAX_CACHE_READ_BYTES,
+    ) {
+        Ok(b) => b,
+        Err(WalkError::Io { ref source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            return Ok(false);
+        }
+        Err(err) => return Err(GraphError::Walk(err)),
+    };
+
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(false);
+    };
+    let Ok(parsed) = parse_json(text) else {
+        return Ok(false);
+    };
+    let Some(obj) = parsed.as_obj() else {
+        return Ok(false);
+    };
+    if obj.get("schema").and_then(JsonVal::as_str) != Some(GRAPH_CACHE_SCHEMA) {
+        return Ok(false);
+    }
+    let cache_built_at = obj.get("builtAt").and_then(JsonVal::as_u64).unwrap_or(0);
+    if graph.built_at > 0 && cache_built_at != graph.built_at {
+        return Ok(false);
+    }
+    let Some(cache_obj) = obj.get("fileCache").and_then(JsonVal::as_obj) else {
+        return Ok(false);
+    };
+
+    let file_cache = parse_file_cache_map(cache_obj, false);
+    graph.file_cache = file_cache;
+    if graph.symbols.is_empty() {
+        graph.symbols = build_symbol_index(&graph.file_cache);
+        graph.stats.symbol_count = graph.symbols.len();
+    }
+    Ok(true)
+}
+
 fn load_existing_file_cache(
     resolved_root: &Path,
 ) -> Result<BTreeMap<String, CachedFileEntry>, GraphError> {
+    // 1. Prefer sibling `.crew/graph-cache.json` (fail-closed on symlinks).
+    verify_no_symlink_from_root(resolved_root, GRAPH_CACHE_REL_PATH)?;
+    check_target_not_symlink_or_dir(
+        &resolved_root.join(GRAPH_DIR_NAME).join(GRAPH_CACHE_FILE_NAME),
+    )?;
+    match read_regular_file_bounded(resolved_root, GRAPH_CACHE_REL_PATH, MAX_CACHE_READ_BYTES) {
+        Ok(bytes) => {
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                if let Ok(parsed) = parse_json(text) {
+                    if parsed.get("schema").and_then(JsonVal::as_str) == Some(GRAPH_CACHE_SCHEMA) {
+                        if let Some(cache_obj) = parsed.get("fileCache").and_then(JsonVal::as_obj) {
+                            return Ok(parse_file_cache_map(cache_obj, true));
+                        }
+                    }
+                }
+            }
+        }
+        Err(WalkError::Io { ref source, .. }) if source.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(GraphError::Walk(err)),
+    }
+
+    // 2. Fallback: upgrade from legacy single-file `.crew/graph.json` carrying inline `fileCache`.
     let bytes = match read_regular_file_bounded(resolved_root, GRAPH_REL_PATH, MAX_GRAPH_READ_BYTES)
     {
         Ok(b) => b,
@@ -1239,23 +1501,7 @@ fn load_existing_file_cache(
         return Ok(BTreeMap::new());
     };
 
-    let mut out = BTreeMap::new();
-    for (rel_path, entry_val) in cache_obj {
-        let Ok(clean_rel) = normalize_rel_path(rel_path) else {
-            continue;
-        };
-        // Upgrade older pre-v0.2 cache entries that predate `functions` / `sinks` on rebuild.
-        let has_dataflow_fields = entry_val
-            .as_obj()
-            .is_some_and(|o| o.contains_key("functions") && o.contains_key("sinks"));
-        if !has_dataflow_fields {
-            continue;
-        }
-        if let Some(entry) = parse_cached_file_entry(&clean_rel, entry_val) {
-            out.insert(clean_rel, entry);
-        }
-    }
-    Ok(out)
+    Ok(parse_file_cache_map(cache_obj, true))
 }
 
 fn normalize_scanned_file(scanned: &mut ScannedFile) {
@@ -1393,42 +1639,7 @@ impl CodeGraph {
         }
 
         // Build symbol definition & cross-file reference index.
-        let mut symbols: BTreeMap<String, SymbolEntry> = BTreeMap::new();
-        for (rel_path, cached) in &file_cache {
-            for def in &cached.scanned.definitions {
-                if def.name.is_empty() {
-                    continue;
-                }
-                symbols
-                    .entry(def.name.clone())
-                    .or_default()
-                    .definitions
-                    .push(SymbolLocation {
-                        file: rel_path.clone(),
-                        name: def.name.clone(),
-                        kind: def.kind,
-                        line: def.line,
-                        exported: def.exported,
-                    });
-            }
-        }
-        for (rel_path, cached) in &file_cache {
-            for ident in &cached.scanned.references {
-                if let Some(sym_entry) = symbols.get_mut(ident) {
-                    sym_entry.referenced_in.push(rel_path.clone());
-                }
-            }
-        }
-        for sym_entry in symbols.values_mut() {
-            sym_entry.definitions.sort_by(|a, b| {
-                a.file
-                    .cmp(&b.file)
-                    .then_with(|| a.line.cmp(&b.line))
-                    .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
-            });
-            sym_entry.referenced_in.sort();
-            sym_entry.referenced_in.dedup();
-        }
+        let symbols = build_symbol_index(&file_cache);
 
         let by_language = count_nodes_by_language(files);
         let cycle_count = find_tarjan_cycles(&nodes, &edges).len();
@@ -2950,7 +3161,24 @@ impl CodeGraph {
         (node_map, out_adj, in_adj)
     }
 
-    /// Serialize [`CodeGraph`] to a deterministic [`JsonVal`] object for `.crew/graph.json`.
+    /// Serialize the sibling incremental cache (`fileCache`) to a deterministic [`JsonVal`]
+    /// for `.crew/graph-cache.json`.
+    pub fn to_cache_json_val(&self) -> JsonVal {
+        let mut cache_map = BTreeMap::new();
+        for (rel_path, entry) in &self.file_cache {
+            cache_map.insert(rel_path.clone(), cached_file_entry_to_json(entry));
+        }
+
+        let mut root_map = BTreeMap::new();
+        root_map.insert("schema".to_string(), JsonVal::from(GRAPH_CACHE_SCHEMA));
+        root_map.insert("version".to_string(), JsonVal::from(self.version.as_str()));
+        root_map.insert("builtAt".to_string(), JsonVal::from(self.built_at));
+        root_map.insert("fileCache".to_string(), JsonVal::Obj(cache_map));
+        JsonVal::Obj(root_map)
+    }
+
+    /// Serialize lean [`CodeGraph`] to a deterministic [`JsonVal`] object for `.crew/graph.json`
+    /// (persisting `fileCache` and derived symbol tables in `.crew/graph-cache.json`).
     pub fn to_json_val(&self) -> JsonVal {
         let nodes_arr: Vec<JsonVal> = self
             .nodes
@@ -3001,36 +3229,6 @@ impl CodeGraph {
             })
             .collect();
 
-        let mut cache_map = BTreeMap::new();
-        for (rel_path, entry) in &self.file_cache {
-            cache_map.insert(rel_path.clone(), cached_file_entry_to_json(entry));
-        }
-
-        let mut sym_map = BTreeMap::new();
-        for (name, entry) in &self.symbols {
-            let defs: Vec<JsonVal> = entry
-                .definitions
-                .iter()
-                .map(|d| {
-                    let mut dm = BTreeMap::new();
-                    dm.insert("file".to_string(), JsonVal::from(d.file.as_str()));
-                    dm.insert("kind".to_string(), JsonVal::from(d.kind.as_str()));
-                    dm.insert("line".to_string(), JsonVal::from(d.line));
-                    dm.insert("exported".to_string(), JsonVal::from(d.exported));
-                    JsonVal::Obj(dm)
-                })
-                .collect();
-            let refs: Vec<JsonVal> = entry
-                .referenced_in
-                .iter()
-                .map(|r| JsonVal::from(r.as_str()))
-                .collect();
-            let mut sm = BTreeMap::new();
-            sm.insert("definitions".to_string(), JsonVal::Arr(defs));
-            sm.insert("referencedIn".to_string(), JsonVal::Arr(refs));
-            sym_map.insert(name.clone(), JsonVal::Obj(sm));
-        }
-
         let mut lang_map = BTreeMap::new();
         for (lang, count) in &self.stats.by_language {
             lang_map.insert(lang.clone(), JsonVal::from(*count));
@@ -3075,6 +3273,10 @@ impl CodeGraph {
             "truncatedByMaxFiles".to_string(),
             JsonVal::from(self.stats.walk.truncated_by_max_files),
         );
+        stats_map.insert(
+            "truncatedByBytes".to_string(),
+            JsonVal::from(self.stats.walk.truncated_by_bytes),
+        );
 
         let mut ext_map = BTreeMap::new();
         for (rel_path, pkgs) in &self.externals {
@@ -3105,10 +3307,9 @@ impl CodeGraph {
         root_map.insert("version".to_string(), JsonVal::from(self.version.as_str()));
         root_map.insert("owner".to_string(), JsonVal::from(self.owner.as_str()));
         root_map.insert("builtAt".to_string(), JsonVal::from(self.built_at));
+        root_map.insert("cachePath".to_string(), JsonVal::from(GRAPH_CACHE_REL_PATH));
         root_map.insert("nodes".to_string(), JsonVal::Arr(nodes_arr));
         root_map.insert("edges".to_string(), JsonVal::Arr(edges_arr));
-        root_map.insert("fileCache".to_string(), JsonVal::Obj(cache_map));
-        root_map.insert("symbols".to_string(), JsonVal::Obj(sym_map));
         root_map.insert("externals".to_string(), JsonVal::Obj(ext_map));
         root_map.insert("unresolved".to_string(), JsonVal::Arr(unresolved_arr));
         root_map.insert("stats".to_string(), JsonVal::Obj(stats_map));
@@ -3335,7 +3536,10 @@ impl CodeGraph {
         let mut cache_hits = 0usize;
         let mut rescanned = 0usize;
 
+        let mut persisted_symbol_count: Option<usize> = None;
+
         if let Some(sobj) = obj.get("stats").and_then(JsonVal::as_obj) {
+            persisted_symbol_count = sobj.get("symbolCount").and_then(JsonVal::as_usize);
             cache_hits = sobj.get("cacheHits").and_then(JsonVal::as_usize).unwrap_or(0);
             rescanned = sobj.get("rescanned").and_then(JsonVal::as_usize).unwrap_or(0);
             walk.skipped_symlinks = sobj
@@ -3366,6 +3570,10 @@ impl CodeGraph {
                 .get("truncatedByMaxFiles")
                 .and_then(JsonVal::as_bool)
                 .unwrap_or(false);
+            walk.truncated_by_bytes = sobj
+                .get("truncatedByBytes")
+                .and_then(JsonVal::as_bool)
+                .unwrap_or(false);
             if let Some(lobj) = sobj.get("byLanguage").and_then(JsonVal::as_obj) {
                 for (k, v) in lobj {
                     if let Some(c) = v.as_usize() {
@@ -3383,11 +3591,16 @@ impl CodeGraph {
         }
 
         let cycle_count = find_tarjan_cycles(&nodes, &edges).len();
+        let symbol_count = if !symbols.is_empty() {
+            symbols.len()
+        } else {
+            persisted_symbol_count.unwrap_or(0)
+        };
         let stats = GraphStats {
             node_count: nodes.len(),
             edge_count: edges.len(),
             cycle_count,
-            symbol_count: symbols.len(),
+            symbol_count,
             cache_hits,
             rescanned,
             by_language,
@@ -5119,13 +5332,46 @@ mod tests {
         assert_eq!(g1.stats.cycle_count, 1);
 
         let graph_file = tmp.join(GRAPH_DIR_NAME).join(GRAPH_FILE_NAME);
+        let cache_file = tmp.join(GRAPH_DIR_NAME).join(GRAPH_CACHE_FILE_NAME);
         assert!(graph_file.is_file());
+        assert!(cache_file.is_file());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::symlink_metadata(&graph_file).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
+            let cache_mode = fs::symlink_metadata(&cache_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(cache_mode, 0o600);
         }
+
+        // Verify `.crew/graph.json` is lean (omits inline `fileCache` and `symbols`) while
+        // `.crew/graph-cache.json` holds `fileCache` and hydrates `symbols` seamlessly.
+        let persisted_graph_val =
+            parse_json(&fs::read_to_string(&graph_file).unwrap()).expect("parse lean graph.json");
+        let graph_obj = persisted_graph_val.as_obj().unwrap();
+        assert!(!graph_obj.contains_key("fileCache"));
+        assert!(!graph_obj.contains_key("symbols"));
+        assert_eq!(
+            graph_obj.get("cachePath").and_then(JsonVal::as_str),
+            Some(GRAPH_CACHE_REL_PATH)
+        );
+        let persisted_cache_val =
+            parse_json(&fs::read_to_string(&cache_file).unwrap()).expect("parse graph-cache.json");
+        assert_eq!(
+            persisted_cache_val.get("schema").and_then(JsonVal::as_str),
+            Some(GRAPH_CACHE_SCHEMA)
+        );
+        assert!(persisted_cache_val
+            .get("fileCache")
+            .and_then(JsonVal::as_obj)
+            .is_some_and(|m| m.len() == 4));
+
+        // Loading via `load_or_build` hydrates `file_cache` and `symbols` from sibling cache.
+        let loaded = load_or_build(&tmp, false).expect("load_or_build hydrates sibling cache");
+        assert_eq!(loaded.file_cache.len(), 4);
+        assert!(loaded.symbols.contains_key("runA"));
+        assert!(loaded.symbols.contains_key("leafVal"));
+        assert_eq!(loaded.stats.symbol_count, g1.stats.symbol_count);
 
         // Verify Martin instability `I = Ce / (Ca + Ce)`:
         // entry.ts: Ca=0, Ce=1 -> 1.0
@@ -5214,6 +5460,25 @@ mod tests {
         let err_file = build_and_persist(&tmp, BuildOptions::default()).unwrap_err();
         assert!(matches!(
             err_file,
+            GraphError::Walk(WalkError::SymlinkRefused(_))
+        ));
+        fs::remove_file(tmp.join(GRAPH_DIR_NAME).join(GRAPH_FILE_NAME)).unwrap();
+
+        // Real `.crew` directory with symlinked `graph-cache.json` rejected on both build & load
+        symlink(
+            &victim,
+            tmp.join(GRAPH_DIR_NAME).join(GRAPH_CACHE_FILE_NAME),
+        )
+        .unwrap();
+        let err_cache_build = build_and_persist(&tmp, BuildOptions::default()).unwrap_err();
+        assert!(matches!(
+            err_cache_build,
+            GraphError::Walk(WalkError::SymlinkRefused(_))
+        ));
+        let err_cache_load =
+            load_or_refresh_with_options(&tmp, false, false, None, false).unwrap_err();
+        assert!(matches!(
+            err_cache_load,
             GraphError::Walk(WalkError::SymlinkRefused(_))
         ));
 

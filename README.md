@@ -6,7 +6,7 @@ Pure-Rust, zero-dependency, 25-language code dependency graph indexer and compac
 
 - **Zero external crate dependencies** (`[dependencies]` is empty) — fast compiles, ~640 KB stripped binary, zero C/FFI supply-chain surface.
 - **25 languages:** TypeScript, JavaScript, Rust, Python, Go, Java, Kotlin, Scala, C, C++, Objective-C, C#, Swift, PHP, Ruby, Elixir, Dart, Lua, Zig, Shell, Vue/Svelte/Astro SFCs, and more.
-- **Canonical store:** `.crew/graph.json` (`crew.code-graph.v1`), backward-compatible with legacy `propellerhead.code-graph.v1`.
+- **Canonical store:** Lean `.crew/graph.json` (`crew.code-graph.v1`, backward-compatible with legacy `propellerhead.code-graph.v1`) paired with sibling incremental cache `.crew/graph-cache.json` (`0600`, atomic, symlink-safe).
 - **Bounded agent-safe output:** Every `--json` query obeys a hard `<= 8192`-byte UTF-8 stdout budget, with optional `--out <rel-path>` for full untruncated reports.
 - **Fail-closed security:** Refuses symlinked roots, `.crew/` directories, and `graph.json` targets; blocks path traversal outside `--root`.
 - **Solo-persona → CrewFlashMob ownership handoff:**
@@ -89,6 +89,7 @@ crew-graph stats --refresh --json
 - `--out <path>` — Write full untruncated JSON report to a relative path inside `--root`.
 - `--top <n>` / `--offset <n>` — Paginate/cap array lengths.
 - `--owner <id>` / `--respect-owner` — Coordinate `.crew/graph.json` write ownership.
+- `--max-bytes <n>` / `--max-files <n>` — Override default walk budgets (`256 MiB` total bytes, `25,000` files).
 
 ## License
 

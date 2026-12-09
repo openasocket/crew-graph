@@ -10,14 +10,14 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 /// Maximum size of any single scanned source file (`512 KiB`).
 pub const MAX_FILE_BYTES: u64 = 512 * 1024;
 
-/// Maximum number of source files indexed per project root (`10,000`).
-pub const MAX_FILES: usize = 10_000;
+/// Maximum number of source files indexed per project root (`25,000`).
+pub const MAX_FILES: usize = 25_000;
 
 /// Maximum directory recursion depth relative to project root.
 pub const MAX_DEPTH: usize = 64;
 
-/// Maximum total byte budget of discovered files per walk (`64 MiB`).
-pub const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum total byte budget of discovered files per walk (`256 MiB`).
+pub const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Default wall-clock traversal budget in milliseconds (`30s`).
 pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
@@ -41,6 +41,13 @@ pub const IGNORED_DIRS: &[&str] = &[
     ".crew",
     ".propellerhead-graph",
     "rustygraphify-out",
+    ".claude",
+    ".codex",
+    ".cursor",
+    ".gemini",
+    ".grok",
+    ".worktrees",
+    "worktrees",
 ];
 
 #[cfg(target_os = "macos")]
@@ -614,7 +621,7 @@ pub fn is_ignored_dir_name(dir_name: &str) -> bool {
     IGNORED_DIRS.contains(&dir_name)
 }
 
-/// Walk `root` with default [`WalkLimits`] (`MAX_FILES = 10_000`, `MAX_FILE_BYTES = 512 KiB`).
+/// Walk `root` with default [`WalkLimits`] (`MAX_FILES = 25_000`, `MAX_TOTAL_BYTES = 256 MiB`, `MAX_FILE_BYTES = 512 KiB`).
 pub fn walk_project(root: &Path) -> Result<WalkResult, WalkError> {
     walk_project_with_limits(root, WalkLimits::default())
 }
@@ -1376,6 +1383,66 @@ mod tests {
         assert_eq!(res.stats.skipped_oversized, 1);
         assert_eq!(res.stats.skipped_over_limit, 1);
         assert!(res.stats.truncated_by_max_files);
+    }
+
+    #[test]
+    fn ignores_agent_harness_and_worktree_dirs_without_gitignore() {
+        let tmp = TempDirGuard::new("agent_worktrees");
+        // Deliberately NO `.gitignore` anywhere in the repo.
+        let ignored_rel_files = [
+            ".claude/worktrees/feat-alpha/src/clone.ts",
+            ".claude/settings/helper.js",
+            ".codex/skills/tool.py",
+            ".cursor/rules/check.ts",
+            ".gemini/scratch/tmp.rs",
+            ".grok/cache/idx.js",
+            ".worktrees/wt-1/src/dup.ts",
+            "worktrees/wt-2/src/dup2.ts",
+            "packages/sub/worktrees/wt-3/src/nested_dup.ts",
+            "packages/sub/.worktrees/wt-4/src/nested_dot_dup.ts",
+        ];
+        for rel in &ignored_rel_files {
+            let full = tmp.path().join(rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(&full, "export const shouldNotBeIndexed = true;\n").unwrap();
+        }
+        fs::create_dir_all(tmp.path().join("src")).unwrap();
+        fs::write(tmp.path().join("src/real.ts"), "export const ok = 1;\n").unwrap();
+
+        let res = walk_project(tmp.path()).expect("walk succeeds");
+        let paths: Vec<&str> = res.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(paths, vec!["src/real.ts"]);
+        assert!(
+            res.stats.skipped_ignored_dirs >= 9,
+            "expected >= 9 ignored harness/worktree dirs, got {}",
+            res.stats.skipped_ignored_dirs
+        );
+    }
+
+    #[test]
+    fn default_walk_limits_and_max_total_bytes_enforcement() {
+        let defaults = WalkLimits::default();
+        assert_eq!(defaults.max_total_bytes, 256 * 1024 * 1024);
+        assert_eq!(defaults.max_files, 25_000);
+
+        let tmp = TempDirGuard::new("max_total_bytes");
+        fs::write(tmp.path().join("a.ts"), vec![b'a'; 64]).unwrap();
+        fs::write(tmp.path().join("b.ts"), vec![b'b'; 64]).unwrap();
+        fs::write(tmp.path().join("c.ts"), vec![b'c'; 64]).unwrap();
+
+        let res = walk_project_with_limits(
+            tmp.path(),
+            WalkLimits {
+                max_total_bytes: 128,
+                ..WalkLimits::default()
+            },
+        )
+        .expect("walk with tight byte budget");
+
+        let paths: Vec<&str> = res.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(paths, vec!["a.ts", "b.ts"]);
+        assert_eq!(res.stats.skipped_over_limit, 1);
+        assert!(res.stats.truncated_by_bytes);
     }
 
     #[test]

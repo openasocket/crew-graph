@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crew_graph::graph::{
     build_and_persist, check_staleness, is_entrypoint_path, module_prefix_for_path,
-    resolve_path_within_root, BuildOptions, CodeGraph, GraphError, GRAPH_DIR_NAME, GRAPH_FILE_NAME,
-    GRAPH_REL_PATH,
+    resolve_path_within_root, BuildOptions, CodeGraph, GraphError, GRAPH_CACHE_FILE_NAME,
+    GRAPH_CACHE_REL_PATH, GRAPH_CACHE_SCHEMA, GRAPH_DIR_NAME, GRAPH_FILE_NAME, GRAPH_REL_PATH,
 };
 use crew_graph::json::{parse_json, JsonVal};
 use crew_graph::lang::scan_source;
@@ -5049,4 +5049,198 @@ fn phase6_incremental_cache_and_legacy_v1_compat() {
     let (legacy_df, _) = parse_cli_json(&["dataflow", "hello", "--json", "--root", legacy_root]);
     assert_eq!(legacy_df.get("ok").and_then(JsonVal::as_bool), Some(true));
     assert_eq!(legacy_df.get("found").and_then(JsonVal::as_bool), Some(false));
+}
+
+#[test]
+fn split_cache_lean_graph_worktree_ignores_and_walk_limit_flags() {
+    let ws = TempWorkspace::new("split-cache-and-limits");
+    ws.write(
+        "src/core.ts",
+        "export function computeAnswer(x: number): number { return x * 2; }\n",
+    );
+    ws.write(
+        "src/app.ts",
+        "import { computeAnswer } from './core';\nexport function runApp() { return computeAnswer(21); }\n",
+    );
+    // Worktree and agent harness directories with NO `.gitignore` must be ignored.
+    ws.write(".claude/worktrees/wt1/src/core.ts", "export const dup = 1;\n");
+    ws.write(".codex/agent/helper.py", "def dup(): pass\n");
+    ws.write(".cursor/rules/check.ts", "export const dup = 2;\n");
+    ws.write(".gemini/scratch/tmp.rs", "pub fn dup() {}\n");
+    ws.write(".grok/cache/x.js", "export const dup = 3;\n");
+    ws.write(".worktrees/wt2/src/core.ts", "export const dup = 4;\n");
+    ws.write("worktrees/wt3/src/core.ts", "export const dup = 5;\n");
+
+    let root = ws.path().to_str().unwrap();
+    let (build_json, _) = parse_cli_json(&["build", "--owner", "crew-flashmob", "--json", "--root", root]);
+    assert_eq!(build_json.get("nodeCount").and_then(JsonVal::as_usize), Some(2));
+    assert_eq!(build_json.get("cachePath").and_then(JsonVal::as_str), Some(GRAPH_CACHE_REL_PATH));
+    assert_eq!(
+        build_json
+            .get("walk")
+            .and_then(|w| w.get("skippedOverLimit"))
+            .and_then(JsonVal::as_usize),
+        Some(0)
+    );
+    assert_eq!(
+        build_json
+            .get("walk")
+            .and_then(|w| w.get("truncatedByBytes"))
+            .and_then(JsonVal::as_bool),
+        Some(false)
+    );
+
+    // 1. Verify `.crew/graph.json` is lean (no inline `fileCache` or `symbols`) and backward-compatible.
+    let graph_path = ws.path().join(GRAPH_REL_PATH);
+    let cache_path = ws.path().join(GRAPH_CACHE_REL_PATH);
+    assert!(graph_path.is_file());
+    assert!(cache_path.is_file());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let gmode = fs::symlink_metadata(&graph_path).unwrap().permissions().mode() & 0o777;
+        let cmode = fs::symlink_metadata(&cache_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(gmode, 0o600);
+        assert_eq!(cmode, 0o600);
+    }
+
+    let graph_val = parse_json(&fs::read_to_string(&graph_path).unwrap()).unwrap();
+    let gobj = graph_val.as_obj().unwrap();
+    assert_eq!(gobj.get("schema").and_then(JsonVal::as_str), Some("crew.code-graph.v1"));
+    assert_eq!(gobj.get("owner").and_then(JsonVal::as_str), Some("crew-flashmob"));
+    assert!(gobj.contains_key("version"));
+    assert!(gobj.contains_key("nodes"));
+    assert!(gobj.contains_key("edges"));
+    assert!(gobj.contains_key("stats"));
+    assert!(!gobj.contains_key("fileCache"), "lean graph.json must not inline fileCache");
+    assert!(!gobj.contains_key("symbols"), "lean graph.json must not inline symbols");
+    assert_eq!(
+        gobj.get("cachePath").and_then(JsonVal::as_str),
+        Some(GRAPH_CACHE_REL_PATH)
+    );
+
+    let cache_val = parse_json(&fs::read_to_string(&cache_path).unwrap()).unwrap();
+    assert_eq!(
+        cache_val.get("schema").and_then(JsonVal::as_str),
+        Some(GRAPH_CACHE_SCHEMA)
+    );
+    assert_eq!(
+        cache_val
+            .get("fileCache")
+            .and_then(JsonVal::as_obj)
+            .map(BTreeMap::len),
+        Some(2)
+    );
+
+    // 2. Structural queries (`stats`, `deps`) and cache-hydrated queries (`symbol`, `outline`) work seamlessly.
+    let (stats_json, _) = parse_cli_json(&["stats", "--json", "--root", root]);
+    assert_eq!(stats_json.get("nodeCount").and_then(JsonVal::as_usize), Some(2));
+    assert!(
+        stats_json
+            .get("symbolCount")
+            .and_then(JsonVal::as_usize)
+            .unwrap_or(0)
+            >= 2
+    );
+
+    let (sym_json, _) = parse_cli_json(&["symbol", "computeAnswer", "--json", "--root", root]);
+    assert!(sym_json
+        .get("definitions")
+        .and_then(JsonVal::as_arr)
+        .is_some_and(|arr| arr.iter().any(|d| d.get("file").and_then(JsonVal::as_str) == Some("src/core.ts"))));
+    assert!(sym_json
+        .get("referencedIn")
+        .and_then(JsonVal::as_arr)
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("src/app.ts"))));
+
+    let (outline_json, _) = parse_cli_json(&["outline", "src/app.ts", "--json", "--root", root]);
+    assert_eq!(outline_json.get("found").and_then(JsonVal::as_bool), Some(true));
+    assert!(outline_json
+        .get("definitions")
+        .and_then(JsonVal::as_arr)
+        .is_some_and(|arr| arr.iter().any(|d| d.get("name").and_then(JsonVal::as_str) == Some("runApp"))));
+
+    // 3. Deleting `.crew/graph-cache.json` causes cache-requiring queries to rebuild transparently.
+    fs::remove_file(&cache_path).unwrap();
+    let (sym_after_del, _) = parse_cli_json(&["symbol", "computeAnswer", "--json", "--root", root]);
+    assert!(sym_after_del
+        .get("definitions")
+        .and_then(JsonVal::as_arr)
+        .is_some_and(|arr| arr.iter().any(|d| d.get("file").and_then(JsonVal::as_str) == Some("src/core.ts"))));
+    assert!(cache_path.is_file(), "sibling graph-cache.json should be restored on rebuild");
+
+    // 4. `--out .crew/graph-cache.json` must be rejected.
+    let bad_out = run_cli(&["stats", "--json", "--out", GRAPH_CACHE_REL_PATH, "--root", root]);
+    assert!(!bad_out.status.success());
+
+    // 5. `--max-files` and `--max-bytes` flags enforce custom limits and reject 0.
+    let (capped_files, _) = parse_cli_json(&[
+        "build",
+        "--force",
+        "--max-files",
+        "1",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(capped_files.get("nodeCount").and_then(JsonVal::as_usize), Some(1));
+    assert_eq!(
+        capped_files
+            .get("walk")
+            .and_then(|w| w.get("truncatedByMaxFiles"))
+            .and_then(JsonVal::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        capped_files
+            .get("walk")
+            .and_then(|w| w.get("skippedOverLimit"))
+            .and_then(JsonVal::as_usize),
+        Some(1)
+    );
+
+    let (capped_bytes, _) = parse_cli_json(&[
+        "build",
+        "--force",
+        "--max-bytes=85",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(capped_bytes.get("nodeCount").and_then(JsonVal::as_usize), Some(1));
+    assert_eq!(
+        capped_bytes
+            .get("walk")
+            .and_then(|w| w.get("truncatedByBytes"))
+            .and_then(JsonVal::as_bool),
+        Some(true)
+    );
+
+    assert!(parse_cli_args(&["build", "--max-bytes", "0"]).is_err());
+    assert!(parse_cli_args(&["build", "--max-files", "0"]).is_err());
+
+    // 6. Symlinked `.crew/graph-cache.json` must be refused fail-closed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = TempWorkspace::new("outside-cache-symlink");
+        outside.write("victim.json", "{}");
+        fs::remove_file(&cache_path).unwrap();
+        symlink(
+            outside.path().join("victim.json"),
+            ws.path().join(GRAPH_DIR_NAME).join(GRAPH_CACHE_FILE_NAME),
+        )
+        .unwrap();
+        let sym_err = run_cli(&["symbol", "computeAnswer", "--json", "--root", root]);
+        assert!(!sym_err.status.success());
+        let err_json = parse_json(String::from_utf8_lossy(&sym_err.stdout).trim()).unwrap();
+        assert_eq!(
+            err_json
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonVal::as_str),
+            Some("symlink_refused")
+        );
+    }
 }
