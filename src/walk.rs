@@ -7,8 +7,8 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-/// Maximum size of any single scanned source file (`512 KiB`).
-pub const MAX_FILE_BYTES: u64 = 512 * 1024;
+/// Maximum size of any single scanned source file (`2 MiB`).
+pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Maximum number of source files indexed per project root (`25,000`).
 pub const MAX_FILES: usize = 25_000;
@@ -621,7 +621,7 @@ pub fn is_ignored_dir_name(dir_name: &str) -> bool {
     IGNORED_DIRS.contains(&dir_name)
 }
 
-/// Walk `root` with default [`WalkLimits`] (`MAX_FILES = 25_000`, `MAX_TOTAL_BYTES = 256 MiB`, `MAX_FILE_BYTES = 512 KiB`).
+/// Walk `root` with default [`WalkLimits`] (`MAX_FILES = 25_000`, `MAX_TOTAL_BYTES = 256 MiB`, `MAX_FILE_BYTES = 2 MiB`).
 pub fn walk_project(root: &Path) -> Result<WalkResult, WalkError> {
     walk_project_with_limits(root, WalkLimits::default())
 }
@@ -1422,6 +1422,7 @@ mod tests {
     #[test]
     fn default_walk_limits_and_max_total_bytes_enforcement() {
         let defaults = WalkLimits::default();
+        assert_eq!(defaults.max_file_bytes, 2 * 1024 * 1024);
         assert_eq!(defaults.max_total_bytes, 256 * 1024 * 1024);
         assert_eq!(defaults.max_files, 25_000);
 

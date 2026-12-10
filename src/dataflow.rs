@@ -272,6 +272,8 @@ pub fn analyze_file_dataflow(rel_path: &str, language: Language, src: &str) -> F
         Vec::new()
     };
 
+    let func_index = FuncSpanIndex::new(&raw_funcs);
+
     let mod_state = detect_module_state(
         rel_path,
         language,
@@ -279,7 +281,7 @@ pub fn analyze_file_dataflow(rel_path: &str, language: Language, src: &str) -> F
         &code_tokens,
         effective_src,
         &line_starts,
-        &raw_funcs,
+        &func_index,
     );
 
     let mut all_sinks: Vec<SinkSite> = mod_state.decl_sinks;
@@ -291,13 +293,26 @@ pub fn analyze_file_dataflow(rel_path: &str, language: Language, src: &str) -> F
         &code_tokens,
         &stripped,
         &line_starts,
-        &raw_funcs,
+        &func_index,
     );
     all_sinks.extend(api_sinks);
 
     // 2. SQL DML/DDL string literals from `stripped.literals` (never matches inside comments).
-    let sql_sinks = detect_sql_literal_sinks(rel_path, &stripped, &raw_funcs, &all_sinks);
+    let sql_sinks = detect_sql_literal_sinks(rel_path, &stripped, &func_index, &all_sinks);
     all_sinks.extend(sql_sinks);
+
+    // Pre-bucket module/API/SQL sinks by their innermost enclosing function index (`O(S log F)`).
+    let mut sinks_by_fn: BTreeMap<usize, Vec<SinkSite>> = BTreeMap::new();
+    for sink in &all_sinks {
+        if let Some(enclosing_idx) = func_index.innermost_index_for_line(sink.line) {
+            if sink.function.as_deref() == Some(raw_funcs[enclosing_idx].name.as_str()) {
+                sinks_by_fn
+                    .entry(enclosing_idx)
+                    .or_default()
+                    .push(sink.clone());
+            }
+        }
+    }
 
     // 3. Build per-function summaries (intra-function taint, CallFlow, returns_params, mutates_state).
     let mut functions: Vec<FunctionSummary> = Vec::with_capacity(raw_funcs.len());
@@ -307,7 +322,7 @@ pub fn analyze_file_dataflow(rel_path: &str, language: Language, src: &str) -> F
             language,
             rf,
             fn_idx,
-            &raw_funcs,
+            &func_index,
             &code_tokens,
             &line_starts,
             &mod_state.globals,
@@ -317,16 +332,11 @@ pub fn analyze_file_dataflow(rel_path: &str, language: Language, src: &str) -> F
             all_sinks.push(sink.clone());
         }
         // Attach API/SQL sinks whose innermost enclosing function is `rf`.
-        for sink in &all_sinks {
-            if sink.function.as_deref() == Some(rf.name.as_str())
-                && sink.line >= rf.line
-                && sink.line <= rf.end_line
-                && !summary.sinks.iter().any(|s| {
+        if let Some(fn_sinks) = sinks_by_fn.get(&fn_idx) {
+            for sink in fn_sinks {
+                if !summary.sinks.iter().any(|s| {
                     s.line == sink.line && s.kind == sink.kind && s.api == sink.api
-                })
-            {
-                // Verify innermost span when same-named overloaded/nested functions exist in one file.
-                if innermost_func_index(&raw_funcs, sink.line) == Some(fn_idx) {
+                }) {
                     summary.sinks.push(sink.clone());
                 }
             }
@@ -1773,38 +1783,147 @@ fn extract_python_functions(
     out
 }
 
-fn innermost_func_for_offset<'a>(funcs: &'a [RawFuncSpan], offset: usize) -> Option<&'a RawFuncSpan> {
-    let mut best: Option<&RawFuncSpan> = None;
-    for f in funcs {
-        if offset >= f.body_start_byte && offset <= f.body_end_byte {
-            let span = f.body_end_byte.saturating_sub(f.body_start_byte);
-            match best {
-                None => best = Some(f),
-                Some(prev) => {
-                    let prev_span = prev.body_end_byte.saturating_sub(prev.body_start_byte);
-                    if span <= prev_span {
-                        best = Some(f);
+/// Indexed view over [`RawFuncSpan`] supporting `O(log F)` point-in-span lookups and nested
+/// function discovery so large (1–2 MiB) files with thousands of functions avoid `O(N * F)` scans.
+struct FuncSpanIndex<'a> {
+    funcs: &'a [RawFuncSpan],
+    by_byte_start: Vec<usize>,
+    prefix_max_byte_end: Vec<usize>,
+    by_line_start: Vec<usize>,
+    prefix_max_line_end: Vec<usize>,
+}
+
+impl<'a> FuncSpanIndex<'a> {
+    fn new(funcs: &'a [RawFuncSpan]) -> Self {
+        let n = funcs.len();
+        let mut by_byte_start: Vec<usize> = (0..n).collect();
+        by_byte_start.sort_by(|&a, &b| {
+            funcs[a]
+                .body_start_byte
+                .cmp(&funcs[b].body_start_byte)
+                .then_with(|| a.cmp(&b))
+        });
+        let mut prefix_max_byte_end = Vec::with_capacity(n);
+        let mut cur_max_byte = 0usize;
+        for &idx in &by_byte_start {
+            cur_max_byte = cur_max_byte.max(funcs[idx].body_end_byte);
+            prefix_max_byte_end.push(cur_max_byte);
+        }
+
+        let mut by_line_start: Vec<usize> = (0..n).collect();
+        by_line_start.sort_by(|&a, &b| {
+            funcs[a]
+                .line
+                .cmp(&funcs[b].line)
+                .then_with(|| a.cmp(&b))
+        });
+        let mut prefix_max_line_end = Vec::with_capacity(n);
+        let mut cur_max_line = 0usize;
+        for &idx in &by_line_start {
+            cur_max_line = cur_max_line.max(funcs[idx].end_line);
+            prefix_max_line_end.push(cur_max_line);
+        }
+
+        Self {
+            funcs,
+            by_byte_start,
+            prefix_max_byte_end,
+            by_line_start,
+            prefix_max_line_end,
+        }
+    }
+
+    fn innermost_for_offset(&self, offset: usize) -> Option<&'a RawFuncSpan> {
+        let hi = self
+            .by_byte_start
+            .partition_point(|&i| self.funcs[i].body_start_byte <= offset);
+        let mut best: Option<(usize, usize)> = None; // (orig_idx, span_len)
+        let mut pos = hi;
+        while pos > 0 {
+            pos -= 1;
+            if self.prefix_max_byte_end[pos] < offset {
+                break;
+            }
+            let idx = self.by_byte_start[pos];
+            let f = &self.funcs[idx];
+            if offset >= f.body_start_byte && offset <= f.body_end_byte {
+                let span = f.body_end_byte.saturating_sub(f.body_start_byte);
+                match best {
+                    None => best = Some((idx, span)),
+                    Some((prev_idx, prev_span))
+                        if span < prev_span || (span == prev_span && idx > prev_idx) =>
+                    {
+                        best = Some((idx, span));
                     }
+                    _ => {}
                 }
             }
         }
+        best.map(|(idx, _)| &self.funcs[idx])
     }
-    best
-}
 
-fn innermost_func_index(funcs: &[RawFuncSpan], line: usize) -> Option<usize> {
-    let mut best: Option<(usize, usize)> = None;
-    for (idx, f) in funcs.iter().enumerate() {
-        if line >= f.line && line <= f.end_line {
-            let span = f.end_line.saturating_sub(f.line);
-            match best {
-                None => best = Some((idx, span)),
-                Some((_, prev_span)) if span <= prev_span => best = Some((idx, span)),
-                _ => {}
+    fn innermost_index_for_line(&self, line: usize) -> Option<usize> {
+        let hi = self
+            .by_line_start
+            .partition_point(|&i| self.funcs[i].line <= line);
+        let mut best: Option<(usize, usize)> = None;
+        let mut pos = hi;
+        while pos > 0 {
+            pos -= 1;
+            if self.prefix_max_line_end[pos] < line {
+                break;
+            }
+            let idx = self.by_line_start[pos];
+            let f = &self.funcs[idx];
+            if line >= f.line && line <= f.end_line {
+                let span = f.end_line.saturating_sub(f.line);
+                match best {
+                    None => best = Some((idx, span)),
+                    Some((prev_idx, prev_span))
+                        if span < prev_span || (span == prev_span && idx > prev_idx) =>
+                    {
+                        best = Some((idx, span));
+                    }
+                    _ => {}
+                }
             }
         }
+        best.map(|(idx, _)| idx)
     }
-    best.map(|(idx, _)| idx)
+
+    fn has_func_at_line(&self, name: &str, line: usize) -> bool {
+        let start = self
+            .by_line_start
+            .partition_point(|&i| self.funcs[i].line < line);
+        for &idx in &self.by_line_start[start..] {
+            let f = &self.funcs[idx];
+            if f.line > line {
+                break;
+            }
+            if f.name == name {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn nested_byte_spans_for(&self, fn_idx: usize) -> Vec<(usize, usize)> {
+        let rf = &self.funcs[fn_idx];
+        let start = self
+            .by_byte_start
+            .partition_point(|&i| self.funcs[i].body_start_byte < rf.body_start_byte);
+        let mut nested = Vec::new();
+        for &other_idx in &self.by_byte_start[start..] {
+            let other = &self.funcs[other_idx];
+            if other.body_start_byte > rf.body_end_byte {
+                break;
+            }
+            if other_idx != fn_idx && other.body_end_byte <= rf.body_end_byte {
+                nested.push((other.body_start_byte, other.body_end_byte));
+            }
+        }
+        nested
+    }
 }
 
 fn detect_module_state(
@@ -1814,7 +1933,7 @@ fn detect_module_state(
     code_tokens: &[Token<'_>],
     src: &str,
     line_starts: &[usize],
-    funcs: &[RawFuncSpan],
+    funcs: &FuncSpanIndex<'_>,
 ) -> ModuleStateInfo {
     let mut info = ModuleStateInfo::default();
     let delims = build_delim_maps(code_tokens);
@@ -1823,7 +1942,7 @@ fn detect_module_state(
         Language::Rust => {
             let mut i = 0usize;
             while i < code_tokens.len() {
-                if innermost_func_for_offset(funcs, code_tokens[i].start).is_some() {
+                if funcs.innermost_for_offset(code_tokens[i].start).is_some() {
                     i += 1;
                     continue;
                 }
@@ -1897,7 +2016,7 @@ fn detect_module_state(
             let mut i = 0usize;
             while i < code_tokens.len() {
                 if delims.brace_depth[i] == 0
-                    && innermost_func_for_offset(funcs, code_tokens[i].start).is_none()
+                    && funcs.innermost_for_offset(code_tokens[i].start).is_none()
                     && matches!(code_tokens[i].text, "const" | "let" | "var")
                     && i + 1 < code_tokens.len()
                     && is_var_ident(code_tokens[i + 1].text, lang)
@@ -1906,7 +2025,7 @@ fn detect_module_state(
                     let name = code_tokens[i + 1].text.to_string();
                     let line = line_for_offset(line_starts, code_tokens[i].start);
                     // Skip if this `const/let/var` is itself a function declaration.
-                    if funcs.iter().any(|f| f.name == name && f.line == line) {
+                    if funcs.has_func_at_line(&name, line) {
                         i += 2;
                         continue;
                     }
@@ -2024,7 +2143,7 @@ fn detect_module_state(
             let mut i = 0usize;
             while i < code_tokens.len() {
                 if delims.brace_depth[i] == 0
-                    && innermost_func_for_offset(funcs, code_tokens[i].start).is_none()
+                    && funcs.innermost_for_offset(code_tokens[i].start).is_none()
                     && code_tokens[i].text == "var"
                     && i + 1 < code_tokens.len()
                 {
@@ -2113,7 +2232,7 @@ fn detect_api_sinks(
     toks: &[Token<'_>],
     stripped: &StrippedSource,
     line_starts: &[usize],
-    funcs: &[RawFuncSpan],
+    funcs: &FuncSpanIndex<'_>,
 ) -> Vec<SinkSite> {
     let delims = build_delim_maps(toks);
     let mut sinks = Vec::new();
@@ -3222,7 +3341,7 @@ fn args_indicate_http_write(arg_toks: &[Token<'_>], stripped: &StrippedSource) -
 fn detect_sql_literal_sinks(
     rel_path: &str,
     stripped: &StrippedSource,
-    funcs: &[RawFuncSpan],
+    funcs: &FuncSpanIndex<'_>,
     existing_sinks: &[SinkSite],
 ) -> Vec<SinkSite> {
     let mut out = Vec::new();
@@ -3238,7 +3357,9 @@ fn detect_sql_literal_sinks(
         {
             continue;
         }
-        let fn_name = innermost_func_for_offset(funcs, lit.start).map(|f| f.name.clone());
+        let fn_name = funcs
+            .innermost_for_offset(lit.start)
+            .map(|f| f.name.clone());
         out.push(SinkSite {
             file: rel_path.to_string(),
             function: fn_name,
@@ -3367,7 +3488,7 @@ fn classify_sql_statement(raw: &str) -> Option<(SinkKind, &'static str)> {
 fn push_sink_at(
     sinks: &mut Vec<SinkSite>,
     rel_path: &str,
-    funcs: &[RawFuncSpan],
+    funcs: &FuncSpanIndex<'_>,
     line_starts: &[usize],
     offset: usize,
     kind: SinkKind,
@@ -3376,7 +3497,7 @@ fn push_sink_at(
     detail: &str,
 ) {
     let line = line_for_offset(line_starts, offset);
-    let function = innermost_func_for_offset(funcs, offset).map(|f| f.name.clone());
+    let function = funcs.innermost_for_offset(offset).map(|f| f.name.clone());
     sinks.push(SinkSite {
         file: rel_path.to_string(),
         function,
@@ -3487,7 +3608,7 @@ fn build_function_summary(
     language: Language,
     rf: &RawFuncSpan,
     fn_idx: usize,
-    all_funcs: &[RawFuncSpan],
+    func_index: &FuncSpanIndex<'_>,
     toks: &[Token<'_>],
     line_starts: &[usize],
     module_globals: &BTreeSet<String>,
@@ -3499,20 +3620,12 @@ fn build_function_summary(
     let body_delims = build_delim_maps(body);
 
     // Exclude tokens belonging to nested named functions so inner functions don't pollute outer summaries.
+    let nested_spans = func_index.nested_byte_spans_for(fn_idx);
     let is_in_nested_fn = |tok_offset: usize| -> bool {
-        for (other_idx, other) in all_funcs.iter().enumerate() {
-            if other_idx == fn_idx {
-                continue;
-            }
-            if other.body_start_byte >= rf.body_start_byte
-                && other.body_end_byte <= rf.body_end_byte
-                && tok_offset >= other.body_start_byte
-                && tok_offset <= other.body_end_byte
-            {
-                return true;
-            }
-        }
-        false
+        !nested_spans.is_empty()
+            && nested_spans
+                .iter()
+                .any(|&(s, e)| tok_offset >= s && tok_offset <= e)
     };
 
     // Initialize taint map: param_name -> {param_idx}.

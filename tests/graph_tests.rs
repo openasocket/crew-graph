@@ -5217,8 +5217,49 @@ fn split_cache_lean_graph_worktree_ignores_and_walk_limit_flags() {
         Some(true)
     );
 
+    assert!(parse_cli_args(&["build", "--max-file-bytes", "0"]).is_err());
     assert!(parse_cli_args(&["build", "--max-bytes", "0"]).is_err());
     assert!(parse_cli_args(&["build", "--max-files", "0"]).is_err());
+
+    // 5b. A ~1 MiB formatted source file is indexed by default (2 MiB cap) and skipped when
+    // `--max-file-bytes` is lowered beneath its size.
+    let big_ws = TempWorkspace::new("large-single-file");
+    let mut big_py = String::with_capacity(1_100_000);
+    big_py.push_str("def big_entry():\n    return 1\n");
+    for i in 0..35_000usize {
+        big_py.push_str(&format!("def helper_{i:05}(): return {i}\n"));
+    }
+    assert!(big_py.len() > 1024 * 1024 && big_py.len() < 2 * 1024 * 1024);
+    big_ws.write("app.py", &big_py);
+    let big_root = big_ws.path().to_str().unwrap();
+
+    let (big_default, _) = parse_cli_json(&["build", "--force", "--json", "--root", big_root]);
+    assert_eq!(big_default.get("nodeCount").and_then(JsonVal::as_usize), Some(1));
+    assert_eq!(
+        big_default
+            .get("walk")
+            .and_then(|w| w.get("skippedOversized"))
+            .and_then(JsonVal::as_usize),
+        Some(0)
+    );
+
+    let (big_capped, _) = parse_cli_json(&[
+        "build",
+        "--force",
+        "--max-file-bytes",
+        "524288",
+        "--json",
+        "--root",
+        big_root,
+    ]);
+    assert_eq!(big_capped.get("nodeCount").and_then(JsonVal::as_usize), Some(0));
+    assert_eq!(
+        big_capped
+            .get("walk")
+            .and_then(|w| w.get("skippedOversized"))
+            .and_then(JsonVal::as_usize),
+        Some(1)
+    );
 
     // 6. Symlinked `.crew/graph-cache.json` must be refused fail-closed.
     #[cfg(unix)]

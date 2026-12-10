@@ -293,6 +293,7 @@ pub struct CliRequest {
     pub out: Option<String>,
     pub owner: Option<String>,
     pub respect_owner: bool,
+    pub max_file_bytes: Option<u64>,
     pub max_bytes: Option<u64>,
     pub max_files: Option<usize>,
     pub json: bool,
@@ -411,6 +412,7 @@ pub fn help_text() -> &'static str {
         "  --out <path>                 Write full untruncated JSON report inside --root\n",
         "  --owner <id>                 Record graph owner slug (e.g. crew-flashmob, neckbeard)\n",
         "  --respect-owner              Yield writes if crew-flashmob owns the graph\n",
+        "  --max-file-bytes <n>         Override max single source file size in bytes (default: 2097152 / 2 MiB)\n",
         "  --max-bytes <n>              Override max total walked source bytes (default: 268435456 / 256 MiB)\n",
         "  --max-files <n>              Override max indexed source files (default: 25000)\n",
         "  --json                       Emit compact <= 8192-byte UTF-8 JSON (including errors)\n",
@@ -553,6 +555,7 @@ where
     let mut out: Option<String> = None;
     let mut owner: Option<String> = None;
     let mut respect_owner = false;
+    let mut max_file_bytes: Option<u64> = None;
     let mut max_bytes: Option<u64> = None;
     let mut max_files: Option<usize> = None;
     let mut json = false;
@@ -898,6 +901,20 @@ where
                 CliError::Usage("--format requires one of: mermaid, dot".into())
             })?;
             format = Some(parse_export_format_flag(val)?);
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--max-file-bytes=") {
+            max_file_bytes = Some(parse_positive_u64_flag("--max-file-bytes", val)?);
+            idx += 1;
+            continue;
+        }
+        if arg == "--max-file-bytes" {
+            idx += 1;
+            let val = raw_args.get(idx).ok_or_else(|| {
+                CliError::Usage("--max-file-bytes requires a positive integer".into())
+            })?;
+            max_file_bytes = Some(parse_positive_u64_flag("--max-file-bytes", val)?);
             idx += 1;
             continue;
         }
@@ -1261,6 +1278,7 @@ where
         out,
         owner,
         respect_owner,
+        max_file_bytes,
         max_bytes,
         max_files,
         json,
@@ -1500,6 +1518,9 @@ pub fn execute_request_with_stdin<R: Read>(
     let query_read_only = flashmob_owner.is_some();
     let filters = QueryFilters::from_request(req);
     let mut walk_limits = WalkLimits::default();
+    if let Some(max_file_bytes) = req.max_file_bytes {
+        walk_limits.max_file_bytes = max_file_bytes;
+    }
     if let Some(max_bytes) = req.max_bytes {
         walk_limits.max_total_bytes = max_bytes;
     }
@@ -5719,6 +5740,7 @@ mod tests {
                 out: Some("reports/blast.json".to_string()),
                 owner: None,
                 respect_owner: false,
+                max_file_bytes: None,
                 max_bytes: None,
                 max_files: None,
                 json: true,
@@ -5802,6 +5824,7 @@ mod tests {
             out: Some("../escape.json".to_string()),
             owner: None,
             respect_owner: false,
+            max_file_bytes: None,
             max_bytes: None,
             max_files: None,
             json: true,
