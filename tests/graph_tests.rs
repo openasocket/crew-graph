@@ -1224,8 +1224,28 @@ fn cli_flags_help_version_usage_errors_and_deterministic_graph_bytes() {
     let out2 = execute_request(&req2).expect("build 2");
     let bytes2 = fs::read(ws.path().join(GRAPH_REL_PATH)).expect("read graph 2");
 
-    assert_eq!(out1, out2, "CLI build --json output must be deterministic");
-    assert_eq!(bytes1, bytes2, "persisted graph.json bytes must be deterministic");
+    let strip_built_at = |raw: &str| -> String {
+        let mut val = parse_json(raw).expect("valid json");
+        if let Some(obj) = val.as_obj_mut() {
+            assert!(
+                obj.get("builtAt").and_then(JsonVal::as_u64).unwrap_or(0) > 0,
+                "builtAt must be populated"
+            );
+            obj.insert("builtAt".to_string(), JsonVal::from(0u64));
+        }
+        val.to_compact_string()
+    };
+
+    assert_eq!(
+        strip_built_at(&out1),
+        strip_built_at(&out2),
+        "CLI build --json output must be deterministic (modulo builtAt)"
+    );
+    assert_eq!(
+        strip_built_at(&String::from_utf8(bytes1.clone()).unwrap()),
+        strip_built_at(&String::from_utf8(bytes2).unwrap()),
+        "persisted graph.json bytes must be deterministic (modulo builtAt)"
+    );
 
     // Verify Cargo.toml licensing and zero-dependency invariants.
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));

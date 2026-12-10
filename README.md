@@ -4,7 +4,7 @@ Pure-Rust, zero-dependency, 25-language code dependency graph indexer and compac
 
 ## Highlights
 
-- **Zero external crate dependencies** (`[dependencies]` is empty) — fast compiles, ~640 KB stripped binary, zero C/FFI supply-chain surface.
+- **Zero external crate dependencies** (`[dependencies]` is empty) — fast compiles, ~1 MB stripped binary, zero C/FFI supply-chain surface.
 - **25 languages:** TypeScript, JavaScript, Rust, Python, Go, Java, Kotlin, Scala, C, C++, Objective-C, C#, Swift, PHP, Ruby, Elixir, Dart, Lua, Zig, Shell, Vue/Svelte/Astro SFCs, and more.
 - **Canonical store:** Lean `.crew/graph.json` (`crew.code-graph.v1`, backward-compatible with legacy `propellerhead.code-graph.v1`) paired with sibling incremental cache `.crew/graph-cache.json` (`0600`, atomic, symlink-safe).
 - **Bounded agent-safe output:** Every `--json` query obeys a hard `<= 8192`-byte UTF-8 stdout budget, with optional `--out <rel-path>` for full untruncated reports.
