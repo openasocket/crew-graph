@@ -5260,6 +5260,96 @@ fn split_cache_lean_graph_worktree_ignores_and_walk_limit_flags() {
             .and_then(JsonVal::as_usize),
         Some(1)
     );
+    // Verify structured oversized diagnostic report + warnings with line count, classification, and hint.
+    let skipped_reports = big_capped
+        .get("skippedOversizedFiles")
+        .and_then(JsonVal::as_arr)
+        .expect("skippedOversizedFiles report array");
+    assert_eq!(skipped_reports.len(), 1);
+    let rep = &skipped_reports[0];
+    assert_eq!(rep.get("file").and_then(JsonVal::as_str), Some("app.py"));
+    assert_eq!(rep.get("lines").and_then(JsonVal::as_usize), Some(35_002));
+    assert_eq!(
+        rep.get("classification").and_then(JsonVal::as_str),
+        Some("pure-code")
+    );
+    assert_eq!(rep.get("codePct").and_then(JsonVal::as_u64), Some(100));
+    assert_eq!(rep.get("dataPct").and_then(JsonVal::as_u64), Some(0));
+    assert!(rep
+        .get("hint")
+        .and_then(JsonVal::as_str)
+        .is_some_and(|h| h.contains("--max-file-bytes")));
+    assert!(big_capped
+        .get("warnings")
+        .and_then(JsonVal::as_arr)
+        .is_some_and(|w| !w.is_empty()));
+
+    // Human build output also prints actionable oversized warning with line count and classification.
+    let big_human = run_cli(&[
+        "build",
+        "--force",
+        "--max-file-bytes",
+        "524288",
+        "--root",
+        big_root,
+    ]);
+    assert!(big_human.status.success());
+    let big_human_out = String::from_utf8_lossy(&big_human.stdout);
+    assert!(big_human_out.contains("warning: skipped 1 oversized file(s)"));
+    assert!(big_human_out.contains("35002 lines"));
+    assert!(big_human_out.contains("pure-code"));
+    assert!(big_human_out.contains("--max-file-bytes"));
+
+    // 5c. A file whose raw size exceeds `--max-file-bytes` because of embedded base64/JSON data
+    // has its data stripped and its code portion analyzed seamlessly (with exact line numbers).
+    let emb_ws = TempWorkspace::new("embedded-data-code-only");
+    emb_ws.write("src/helper.ts", "export function renderAsset(x: string) { return x.length; }\n");
+    let mut emb_js = String::new();
+    emb_js.push_str("import { renderAsset } from './helper';\n");
+    emb_js.push_str("export const HUGE_B64 = \"");
+    emb_js.push_str(&"B".repeat(40_000));
+    emb_js.push_str("\";\n");
+    emb_js.push_str("export const FIXTURES = [\n");
+    for i in 0..800usize {
+        emb_js.push_str(&format!("  {{\"idx\": {i}, \"val\": \"row_{i:04}\"}},\n"));
+    }
+    emb_js.push_str("];\n");
+    emb_js.push_str("export function drawAsset() {\n  return renderAsset(HUGE_B64);\n}\n");
+    assert!(emb_js.len() > 60_000);
+    emb_ws.write("src/app.ts", &emb_js);
+    let emb_root = emb_ws.path().to_str().unwrap();
+
+    // Limit is 16 KiB (< 60 KiB raw file), yet code portion is ~1 KiB -> indexed cleanly!
+    let (emb_build, _) = parse_cli_json(&[
+        "build",
+        "--force",
+        "--max-file-bytes",
+        "16384",
+        "--json",
+        "--root",
+        emb_root,
+    ]);
+    assert_eq!(emb_build.get("nodeCount").and_then(JsonVal::as_usize), Some(2));
+    assert_eq!(emb_build.get("edgeCount").and_then(JsonVal::as_usize), Some(1));
+    assert_eq!(
+        emb_build
+            .get("walk")
+            .and_then(|w| w.get("skippedOversized"))
+            .and_then(JsonVal::as_usize),
+        Some(0)
+    );
+    assert_eq!(
+        emb_build
+            .get("walk")
+            .and_then(|w| w.get("strippedEmbeddedDataFiles"))
+            .and_then(JsonVal::as_usize),
+        Some(1)
+    );
+    let (emb_sym, _) = parse_cli_json(&["symbol", "drawAsset", "--json", "--root", emb_root]);
+    let emb_defs = emb_sym.get("definitions").and_then(JsonVal::as_arr).unwrap();
+    assert_eq!(emb_defs.len(), 1);
+    // Line 1: import, line 2: HUGE_B64, line 3: FIXTURES=[, lines 4..=803: 800 rows, line 804: ];, line 805: drawAsset
+    assert_eq!(emb_defs[0].get("line").and_then(JsonVal::as_usize), Some(805));
 
     // 6. Symlinked `.crew/graph-cache.json` must be refused fail-closed.
     #[cfg(unix)]

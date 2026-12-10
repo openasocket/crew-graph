@@ -18,9 +18,10 @@ use crate::lang::{
     LocalResolver, ScannedFile, SymbolDef, SymbolKind, UnresolvedKind,
 };
 use crate::walk::{
-    is_test_path, normalize_lexical_abs, normalize_rel_path, read_regular_file_bounded,
-    validate_root_dir, verify_no_symlink_from_root, walk_project_with_limits, DiscoveredFile,
-    Language, WalkError, WalkLimits, WalkStats,
+    analyze_and_strip_embedded_data, is_minified_source, is_test_path, max_embedded_probe_bytes,
+    normalize_lexical_abs, normalize_rel_path, read_regular_file_bounded, validate_root_dir,
+    verify_no_symlink_from_root, walk_project_with_limits, DiscoveredFile, Language,
+    OversizedFileReport, WalkError, WalkLimits, WalkStats,
 };
 
 /// Default per-worktree directory storing persisted graph artifacts.
@@ -954,25 +955,6 @@ fn check_target_not_symlink_or_dir(target_path: &Path) -> Result<(), WalkError> 
     }
 }
 
-fn is_minified_source(src: &str) -> bool {
-    if src.len() < 8192 {
-        return false;
-    }
-    let mut line_count = 0usize;
-    let mut max_line_len = 0usize;
-    for line in src.split('\n').take(256) {
-        line_count += 1;
-        if line.len() > max_line_len {
-            max_line_len = line.len();
-        }
-        if max_line_len > 4096 {
-            return true;
-        }
-    }
-    let sample_bytes = src.split('\n').take(256).map(|l| l.len()).sum::<usize>();
-    line_count > 0 && (sample_bytes / line_count) > 500
-}
-
 /// Build the code graph in memory without writing `.crew/graph.json`.
 pub fn build_in_memory(root: &Path, options: BuildOptions) -> Result<CodeGraph, GraphError> {
     let resolved_root = validate_root_dir(root)?;
@@ -982,11 +964,12 @@ pub fn build_in_memory(root: &Path, options: BuildOptions) -> Result<CodeGraph, 
         load_existing_file_cache(&resolved_root).unwrap_or_default()
     };
 
-    let walk = walk_project_with_limits(&resolved_root, options.limits)?;
+    let mut walk = walk_project_with_limits(&resolved_root, options.limits)?;
     let mut file_cache: BTreeMap<String, CachedFileEntry> = BTreeMap::new();
     let mut cache_hits = 0usize;
     let mut rescanned = 0usize;
     let mut retained_files: Vec<DiscoveredFile> = Vec::with_capacity(walk.files.len());
+    let probe_cap = max_embedded_probe_bytes(options.limits.max_file_bytes);
 
     for file in &walk.files {
         if let Some(cached) = prev_cache.get(&file.rel_path) {
@@ -1001,11 +984,12 @@ pub fn build_in_memory(root: &Path, options: BuildOptions) -> Result<CodeGraph, 
             }
         }
 
-        let bytes = match read_regular_file_bounded(
-            &resolved_root,
-            &file.rel_path,
-            options.limits.max_file_bytes,
-        ) {
+        let max_read = if file.size_bytes > options.limits.max_file_bytes {
+            probe_cap
+        } else {
+            options.limits.max_file_bytes
+        };
+        let bytes = match read_regular_file_bounded(&resolved_root, &file.rel_path, max_read) {
             Ok(b) => b,
             Err(WalkError::Io { ref source, .. })
                 if source.kind() == io::ErrorKind::NotFound =>
@@ -1013,6 +997,7 @@ pub fn build_in_memory(root: &Path, options: BuildOptions) -> Result<CodeGraph, 
                 continue;
             }
             Err(WalkError::FileTooLarge { .. }) => {
+                walk.stats.skipped_oversized += 1;
                 continue;
             }
             Err(err) => return Err(GraphError::Walk(err)),
@@ -1022,12 +1007,18 @@ pub fn build_in_memory(root: &Path, options: BuildOptions) -> Result<CodeGraph, 
             continue;
         }
         let src = String::from_utf8_lossy(&bytes);
-        if is_minified_source(&src) {
+        let strip = analyze_and_strip_embedded_data(&src, file.language);
+        if is_minified_source(&strip.code) {
+            walk.stats.skipped_minified += 1;
             continue;
         }
-        let mut scanned = scan_source(file.language, &src);
+        if strip.stripped_blobs > 0 {
+            walk.stats.stripped_embedded_data_files += 1;
+        }
+        let code_src: &str = strip.code.as_ref();
+        let mut scanned = scan_source(file.language, code_src);
         normalize_scanned_file(&mut scanned);
-        let dataflow = analyze_file_dataflow(&file.rel_path, file.language, &src);
+        let dataflow = analyze_file_dataflow(&file.rel_path, file.language, code_src);
         rescanned += 1;
 
         file_cache.insert(
@@ -3277,6 +3268,23 @@ impl CodeGraph {
             "truncatedByBytes".to_string(),
             JsonVal::from(self.stats.walk.truncated_by_bytes),
         );
+        stats_map.insert(
+            "strippedEmbeddedDataFiles".to_string(),
+            JsonVal::from(self.stats.walk.stripped_embedded_data_files),
+        );
+        if !self.stats.walk.skipped_oversized_files.is_empty() {
+            stats_map.insert(
+                "skippedOversizedFiles".to_string(),
+                JsonVal::Arr(
+                    self.stats
+                        .walk
+                        .skipped_oversized_files
+                        .iter()
+                        .map(oversized_file_report_to_json)
+                        .collect(),
+                ),
+            );
+        }
 
         let mut ext_map = BTreeMap::new();
         for (rel_path, pkgs) in &self.externals {
@@ -3574,6 +3582,17 @@ impl CodeGraph {
                 .get("truncatedByBytes")
                 .and_then(JsonVal::as_bool)
                 .unwrap_or(false);
+            walk.stripped_embedded_data_files = sobj
+                .get("strippedEmbeddedDataFiles")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            if let Some(arr) = sobj.get("skippedOversizedFiles").and_then(JsonVal::as_arr) {
+                for item in arr {
+                    if let Some(rep) = parse_oversized_file_report(item) {
+                        walk.skipped_oversized_files.push(rep);
+                    }
+                }
+            }
             if let Some(lobj) = sobj.get("byLanguage").and_then(JsonVal::as_obj) {
                 for (k, v) in lobj {
                     if let Some(c) = v.as_usize() {
@@ -5176,6 +5195,65 @@ fn dedup_boundaries(items: &mut Vec<DataflowBoundary>) {
             .then_with(|| a.kind.cmp(&b.kind))
             .then_with(|| a.api.cmp(&b.api))
     });
+}
+
+/// Serialize an [`OversizedFileReport`] into a compact JSON object.
+pub fn oversized_file_report_to_json(r: &OversizedFileReport) -> JsonVal {
+    let mut m = BTreeMap::new();
+    m.insert("file".to_string(), JsonVal::from(r.file.as_str()));
+    m.insert("sizeBytes".to_string(), JsonVal::from(r.size_bytes));
+    m.insert("limitBytes".to_string(), JsonVal::from(r.limit_bytes));
+    m.insert("lines".to_string(), JsonVal::from(r.lines));
+    m.insert(
+        "classification".to_string(),
+        JsonVal::from(r.classification.as_str()),
+    );
+    m.insert("codeBytes".to_string(), JsonVal::from(r.code_bytes));
+    m.insert("dataBytes".to_string(), JsonVal::from(r.data_bytes));
+    m.insert("codePct".to_string(), JsonVal::from(r.code_pct as u64));
+    m.insert("dataPct".to_string(), JsonVal::from(r.data_pct as u64));
+    m.insert("reason".to_string(), JsonVal::from(r.reason.as_str()));
+    m.insert("hint".to_string(), JsonVal::from(r.hint.as_str()));
+    JsonVal::Obj(m)
+}
+
+fn parse_oversized_file_report(val: &JsonVal) -> Option<OversizedFileReport> {
+    let obj = val.as_obj()?;
+    let raw_file = obj.get("file")?.as_str()?;
+    let file = normalize_rel_path(raw_file).ok()?;
+    Some(OversizedFileReport {
+        file,
+        size_bytes: obj.get("sizeBytes").and_then(JsonVal::as_u64).unwrap_or(0),
+        limit_bytes: obj.get("limitBytes").and_then(JsonVal::as_u64).unwrap_or(0),
+        lines: obj.get("lines").and_then(JsonVal::as_usize).unwrap_or(0),
+        classification: obj
+            .get("classification")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("pure-code")
+            .to_string(),
+        code_bytes: obj.get("codeBytes").and_then(JsonVal::as_u64).unwrap_or(0),
+        data_bytes: obj.get("dataBytes").and_then(JsonVal::as_u64).unwrap_or(0),
+        code_pct: obj
+            .get("codePct")
+            .and_then(JsonVal::as_u64)
+            .unwrap_or(0)
+            .min(100) as u8,
+        data_pct: obj
+            .get("dataPct")
+            .and_then(JsonVal::as_u64)
+            .unwrap_or(0)
+            .min(100) as u8,
+        reason: obj
+            .get("reason")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("")
+            .to_string(),
+        hint: obj
+            .get("hint")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("")
+            .to_string(),
+    })
 }
 
 fn parse_import_spec(val: &JsonVal) -> Option<ImportSpec> {

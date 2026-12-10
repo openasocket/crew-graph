@@ -8,10 +8,11 @@ use std::path::{Path, PathBuf};
 use crate::dataflow::{FlowDirection, SinkKind, SinkSite};
 use crate::graph::{
     active_flashmob_owner, build_and_persist, diff_graphs, load_or_refresh_with_policy,
-    resolve_path_within_root, validate_owner_id, write_atomic_within_root, BlastHop, BuildOptions,
-    CodeGraph, DataflowBoundary, DataflowHop, DataflowOrigin, EdgeRecord, GraphError,
-    PathEdgeStep, StalenessReport, WrapperSink, DEFAULT_DATAFLOW_DEPTH, FLASHMOB_OWNER,
-    GRAPH_CACHE_REL_PATH, GRAPH_REL_PATH, MAX_DATAFLOW_DEPTH, MAX_GRAPH_READ_BYTES,
+    oversized_file_report_to_json, resolve_path_within_root, validate_owner_id,
+    write_atomic_within_root, BlastHop, BuildOptions, CodeGraph, DataflowBoundary, DataflowHop,
+    DataflowOrigin, EdgeRecord, GraphError, PathEdgeStep, StalenessReport, WrapperSink,
+    DEFAULT_DATAFLOW_DEPTH, FLASHMOB_OWNER, GRAPH_CACHE_REL_PATH, GRAPH_REL_PATH,
+    MAX_DATAFLOW_DEPTH, MAX_GRAPH_READ_BYTES,
 };
 use crate::json::JsonVal;
 use crate::lang::{ImportKind, LocalResolver, SymbolKind};
@@ -412,7 +413,7 @@ pub fn help_text() -> &'static str {
         "  --out <path>                 Write full untruncated JSON report inside --root\n",
         "  --owner <id>                 Record graph owner slug (e.g. crew-flashmob, neckbeard)\n",
         "  --respect-owner              Yield writes if crew-flashmob owns the graph\n",
-        "  --max-file-bytes <n>         Override max single source file size in bytes (default: 2097152 / 2 MiB)\n",
+        "  --max-file-bytes <n>         Override max single-file pure-code size in bytes (default: 10485760 / 10 MiB; embedded data stripped)\n",
         "  --max-bytes <n>              Override max total walked source bytes (default: 268435456 / 256 MiB)\n",
         "  --max-files <n>              Override max indexed source files (default: 25000)\n",
         "  --json                       Emit compact <= 8192-byte UTF-8 JSON (including errors)\n",
@@ -4650,7 +4651,35 @@ fn insert_core_stats(m: &mut BTreeMap<String, JsonVal>, graph: &CodeGraph) {
         "truncatedByBytes".to_string(),
         JsonVal::from(graph.stats.walk.truncated_by_bytes),
     );
+    walk_map.insert(
+        "strippedEmbeddedDataFiles".to_string(),
+        JsonVal::from(graph.stats.walk.stripped_embedded_data_files),
+    );
     m.insert("walk".to_string(), JsonVal::Obj(walk_map));
+
+    if !graph.stats.walk.skipped_oversized_files.is_empty() {
+        let reports: Vec<JsonVal> = graph
+            .stats
+            .walk
+            .skipped_oversized_files
+            .iter()
+            .map(oversized_file_report_to_json)
+            .collect();
+        let warnings: Vec<JsonVal> = graph
+            .stats
+            .walk
+            .skipped_oversized_files
+            .iter()
+            .map(|r| {
+                JsonVal::from(format!(
+                    "skipped oversized {}: {} — {}",
+                    r.file, r.reason, r.hint
+                ))
+            })
+            .collect();
+        m.insert("skippedOversizedFiles".to_string(), JsonVal::Arr(reports));
+        m.insert("warnings".to_string(), JsonVal::Arr(warnings));
+    }
 }
 
 /// Deterministically compact `payload` so the UTF-8 JSON output (including trailing newline when
@@ -5020,6 +5049,33 @@ fn format_targets_label(payload: &JsonVal, fallback_files: &[String]) -> String 
     fallback_files.join(", ")
 }
 
+fn append_oversized_and_embedded_notes(lines: &mut Vec<String>, graph: &CodeGraph) {
+    if graph.stats.walk.stripped_embedded_data_files > 0 {
+        lines.push(format!(
+            "note: stripped embedded data blobs from {} file(s) and analyzed their code portions",
+            graph.stats.walk.stripped_embedded_data_files
+        ));
+    }
+    if !graph.stats.walk.skipped_oversized_files.is_empty() {
+        lines.push(format!(
+            "warning: skipped {} oversized file(s) — analyze why each file is large and pass --max-file-bytes <n> if warranted:",
+            graph.stats.walk.skipped_oversized
+        ));
+        for rep in graph.stats.walk.skipped_oversized_files.iter().take(20) {
+            lines.push(format!(
+                "  - {}: {} ({} lines, {}, {}% code / {}% data). {}",
+                rep.file, rep.reason, rep.lines, rep.classification, rep.code_pct, rep.data_pct, rep.hint
+            ));
+        }
+        if graph.stats.walk.skipped_oversized > 20 {
+            lines.push(format!(
+                "  ... and {} more oversized file(s) (use --json --out <path> for full list)",
+                graph.stats.walk.skipped_oversized - 20
+            ));
+        }
+    }
+}
+
 fn format_human_summary(
     cmd: &Subcommand,
     graph: &CodeGraph,
@@ -5039,6 +5095,7 @@ fn format_human_summary(
                 graph.stats.rescanned,
                 GRAPH_REL_PATH
             ));
+            append_oversized_and_embedded_notes(&mut lines, graph);
         }
         Subcommand::Stats => {
             lines.push(format!(
@@ -5057,6 +5114,7 @@ fn format_human_summary(
                     .collect();
                 lines.push(format!("languages: {}", langs.join(", ")));
             }
+            append_oversized_and_embedded_notes(&mut lines, graph);
         }
         Subcommand::Deps { files } => {
             let label = format_targets_label(payload, files);

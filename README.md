@@ -89,7 +89,7 @@ crew-graph stats --refresh --json
 - `--out <path>` — Write full untruncated JSON report to a relative path inside `--root`.
 - `--top <n>` / `--offset <n>` — Paginate/cap array lengths.
 - `--owner <id>` / `--respect-owner` — Coordinate `.crew/graph.json` write ownership.
-- `--max-file-bytes <n>` / `--max-bytes <n>` / `--max-files <n>` — Override default walk budgets (`2 MiB` per file, `256 MiB` total bytes, `25,000` files).
+- `--max-file-bytes <n>` / `--max-bytes <n>` / `--max-files <n>` — Override default walk budgets (`10 MiB` pure-code cap per file with automatic embedded-data stripping, `256 MiB` total bytes, `25,000` files).
 
 ## License
 

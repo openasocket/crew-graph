@@ -8,7 +8,7 @@ use std::path::Path;
 use crate::json::{parse_json, JsonVal};
 use crate::walk::{
     glob_match, is_ignored_dir_name, read_regular_file_bounded, validate_root_dir, DiscoveredFile,
-    Language, WalkError, MAX_FILE_BYTES,
+    Language, WalkError, MAX_CONFIG_FILE_BYTES,
 };
 
 use super::{ImportKind, ImportSpec};
@@ -1555,7 +1555,7 @@ fn dir_within_scope(scope_dir: &str, dir: &str) -> bool {
     scope_dir.is_empty() || dir == scope_dir || dir.starts_with(&format!("{scope_dir}/"))
 }
 
-/// Safely read an optional UTF-8 config file within `resolved_root` bounded to [`MAX_FILE_BYTES`].
+/// Safely read an optional UTF-8 config file within `resolved_root` bounded to [`MAX_CONFIG_FILE_BYTES`].
 ///
 /// Missing files, non-regular directory placeholders, oversized configs, and non-UTF-8 files return
 /// `Ok(None)`, while symlinks and path traversals fail closed with `Err(WalkError)`.
@@ -1563,7 +1563,7 @@ fn read_optional_config_text(
     resolved_root: &Path,
     rel_path: &str,
 ) -> Result<Option<String>, WalkError> {
-    match read_regular_file_bounded(resolved_root, rel_path, MAX_FILE_BYTES) {
+    match read_regular_file_bounded(resolved_root, rel_path, MAX_CONFIG_FILE_BYTES) {
         Ok(bytes) => {
             let Ok(raw) = String::from_utf8(bytes) else {
                 return Ok(None);
