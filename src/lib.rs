@@ -4,5 +4,6 @@ pub mod dataflow;
 pub mod graph;
 pub mod json;
 pub mod lang;
+pub mod matcher;
 pub mod query;
 pub mod walk;

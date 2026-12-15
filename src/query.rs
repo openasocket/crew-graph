@@ -16,6 +16,7 @@ use crate::graph::{
 };
 use crate::json::JsonVal;
 use crate::lang::{ImportKind, LocalResolver, SymbolKind};
+use crate::matcher::{compile_pattern, match_pattern_in_files, PatternMatch};
 use crate::walk::{
     is_test_path, normalize_rel_path, read_regular_file_bounded, validate_root_dir, Language,
     WalkError, WalkLimits,
@@ -117,6 +118,9 @@ pub enum Subcommand {
         symbol: String,
         file: Option<String>,
     },
+    Match {
+        pattern: String,
+    },
 }
 
 impl Subcommand {
@@ -144,7 +148,31 @@ impl Subcommand {
             Subcommand::Unresolved { .. } => "unresolved",
             Subcommand::Stores => "stores",
             Subcommand::Dataflow { .. } => "dataflow",
+            Subcommand::Match { .. } => "match",
         }
+    }
+
+    /// Returns `true` if this subcommand produces a file-path list suitable for `--paths-only` / `--null`.
+    pub fn supports_paths_only(&self) -> bool {
+        matches!(
+            self,
+            Subcommand::Deps { .. }
+                | Subcommand::Rdeps { .. }
+                | Subcommand::BlastRadius { .. }
+                | Subcommand::Path { .. }
+                | Subcommand::Cycles
+                | Subcommand::Symbol { .. }
+                | Subcommand::Symbols
+                | Subcommand::Orphans
+                | Subcommand::DeadExports
+                | Subcommand::Overlap { .. }
+                | Subcommand::Subgraph { .. }
+                | Subcommand::Externals { .. }
+                | Subcommand::Unresolved { .. }
+                | Subcommand::Stores
+                | Subcommand::Dataflow { .. }
+                | Subcommand::Match { .. }
+        )
     }
 
     /// Returns `true` if this subcommand requires per-file scan cache (`file_cache`) or symbol
@@ -297,6 +325,10 @@ pub struct CliRequest {
     pub max_file_bytes: Option<u64>,
     pub max_bytes: Option<u64>,
     pub max_files: Option<usize>,
+    pub in_blast_radius: Option<String>,
+    pub jobs: Option<usize>,
+    pub paths_only: bool,
+    pub null_delim: bool,
     pub json: bool,
     pub force: bool,
 }
@@ -386,10 +418,11 @@ pub fn help_text() -> &'static str {
         "  externals [file]             List external/stdlib package dependencies and importing files\n",
         "  unresolved [file]            List unresolved local/relative import specifiers\n",
         "  stores                       List detected storage/state/network/process sinks and wrappers\n",
-        "  dataflow <symbol>            Trace forward/backward cross-function dataflow around <symbol>\n\n",
+        "  dataflow <symbol>            Trace forward/backward cross-function dataflow around <symbol>\n",
+        "  match <pattern>              Read-only token-aware structural search ($VAR / $$$) scoped by graph\n\n",
         "OPTIONS:\n",
         "  --root <dir>                 Project root directory (default: .)\n",
-        "  --depth <n>                  Max hop depth for blast-radius/overlap/subgraph/export/dataflow\n",
+        "  --depth <n>                  Max hop depth for blast-radius/overlap/subgraph/export/dataflow/match\n",
         "  --level <n>                  Directory prefix depth 1..=8 for modules/export (default: 2)\n",
         "  --vs                         Separator between file set A and set B for overlap\n",
         "  --against <path>             Relative path to baseline graph.json for diff\n",
@@ -397,10 +430,11 @@ pub fn help_text() -> &'static str {
         "  --package <name>             Filter externals to a single package name (e.g. serde, react)\n",
         "  --sink <kind>                Filter stores by sink kind (disk-write, db-write, memory-store, ...)\n",
         "  --direct-only                Exclude transitive wrapper functions from stores output\n",
-        "  --direction <dir>            Direction: blast-radius (upstream|downstream|both) or dataflow (in|out|both)\n",
+        "  --in-blast-radius <file>     Scope match to <file> and its N-hop blast radius\n",
+        "  --direction <dir>            Direction: blast-radius/match (upstream|downstream|both) or dataflow (in|out|both)\n",
         "  --lang <id>                  Filter results to a single language id (e.g. rust, typescript)\n",
         "  --prefix <dir|str>           Filter by relative directory prefix (or symbol prefix for symbols)\n",
-        "  --file <path>                Filter symbols or dataflow to a specific relative file path\n",
+        "  --file <path>                Filter symbols, dataflow, or match to a specific relative file path\n",
         "  --kind <symbol-kind>         Filter symbols by kind (e.g. function, struct, class, interface)\n",
         "  --exported-only              Include only exported symbol definitions\n",
         "  --strict                     Restrict symbol referencedIn to edge-confirmed references\n",
@@ -416,6 +450,9 @@ pub fn help_text() -> &'static str {
         "  --max-file-bytes <n>         Override max single-file pure-code size in bytes (default: 10485760 / 10 MiB; embedded data stripped)\n",
         "  --max-bytes <n>              Override max total walked source bytes (default: 268435456 / 256 MiB)\n",
         "  --max-files <n>              Override max indexed source files (default: 25000)\n",
+        "  -j, --jobs <n>               Worker thread count for parallel build/match (default: auto CPU cores)\n",
+        "  --paths-only                 Emit deduplicated relative file paths (one per line) for piping to sg/rg/xargs\n",
+        "  -0, --null                   Emit NUL-delimited relative file paths for safe `xargs -0` pipelines\n",
         "  --json                       Emit compact <= 8192-byte UTF-8 JSON (including errors)\n",
         "  --force                      Ignore mtime/size cache and rescan all files\n",
         "  -h, --help                   Show this help message\n",
@@ -531,7 +568,7 @@ where
 
     if raw_args.is_empty() {
         return Err(CliError::Usage(
-            "missing command (expected: build, deps, rdeps, blast-radius, path, outline, cycles, symbol, symbols, modules, orphans, dead-exports, stats, overlap, subgraph, diff, batch, export, externals, unresolved, stores, dataflow; pass --help for usage)".into(),
+            "missing command (expected: build, deps, rdeps, blast-radius, path, outline, cycles, symbol, symbols, modules, orphans, dead-exports, stats, overlap, subgraph, diff, batch, export, externals, unresolved, stores, dataflow, match; pass --help for usage)".into(),
         ));
     }
 
@@ -559,6 +596,10 @@ where
     let mut max_file_bytes: Option<u64> = None;
     let mut max_bytes: Option<u64> = None;
     let mut max_files: Option<usize> = None;
+    let mut in_blast_radius: Option<String> = None;
+    let mut jobs: Option<usize> = None;
+    let mut paths_only = false;
+    let mut null_delim = false;
     let mut json = false;
     let mut force = false;
     let mut vs_split_pos: Option<usize> = None;
@@ -584,6 +625,17 @@ where
 
         if arg == "--json" {
             json = true;
+            idx += 1;
+            continue;
+        }
+        if arg == "--paths-only" {
+            paths_only = true;
+            idx += 1;
+            continue;
+        }
+        if arg == "--null" || arg == "-0" {
+            null_delim = true;
+            paths_only = true;
             idx += 1;
             continue;
         }
@@ -947,6 +999,44 @@ where
             idx += 1;
             continue;
         }
+        if let Some(val) = arg.strip_prefix("--jobs=") {
+            jobs = Some(parse_positive_usize_flag("--jobs", val)?);
+            idx += 1;
+            continue;
+        }
+        if arg == "--jobs" || arg == "-j" {
+            idx += 1;
+            let val = raw_args
+                .get(idx)
+                .ok_or_else(|| CliError::Usage("--jobs requires a positive integer".into()))?;
+            jobs = Some(parse_positive_usize_flag("--jobs", val)?);
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--in-blast-radius=") {
+            if val.trim().is_empty() {
+                return Err(CliError::Usage(
+                    "--in-blast-radius requires a file path".into(),
+                ));
+            }
+            in_blast_radius = Some(val.to_string());
+            idx += 1;
+            continue;
+        }
+        if arg == "--in-blast-radius" {
+            idx += 1;
+            let val = raw_args.get(idx).ok_or_else(|| {
+                CliError::Usage("--in-blast-radius requires a file path".into())
+            })?;
+            if val.trim().is_empty() {
+                return Err(CliError::Usage(
+                    "--in-blast-radius requires a file path".into(),
+                ));
+            }
+            in_blast_radius = Some(val.clone());
+            idx += 1;
+            continue;
+        }
 
         if arg.starts_with('-') {
             return Err(CliError::Usage(format!("unknown flag: {arg}")));
@@ -1135,9 +1225,16 @@ where
                 file: file.take(),
             }
         }
+        "match" => {
+            expect_arg_count("match", &positionals, 2)?;
+            compile_pattern(&positionals[1]).map_err(|err| CliError::Usage(err.0))?;
+            Subcommand::Match {
+                pattern: positionals[1].clone(),
+            }
+        }
         other => {
             return Err(CliError::Usage(format!(
-                "unknown subcommand '{other}' (expected: build, deps, rdeps, blast-radius, path, outline, cycles, symbol, symbols, modules, orphans, dead-exports, stats, overlap, subgraph, diff, batch, export, externals, unresolved, stores, dataflow)"
+                "unknown subcommand '{other}' (expected: build, deps, rdeps, blast-radius, path, outline, cycles, symbol, symbols, modules, orphans, dead-exports, stats, overlap, subgraph, diff, batch, export, externals, unresolved, stores, dataflow, match)"
             )));
         }
     };
@@ -1151,7 +1248,7 @@ where
     };
 
     let (direction, flow_direction) = match (&command, raw_direction.as_deref()) {
-        (Subcommand::BlastRadius { .. }, Some(raw)) => {
+        (Subcommand::BlastRadius { .. } | Subcommand::Match { .. }, Some(raw)) => {
             (parse_direction_flag(raw)?, FlowDirection::Both)
         }
         (Subcommand::Dataflow { .. }, Some(raw)) => {
@@ -1160,7 +1257,7 @@ where
         (_, None) => (BlastDirection::Both, FlowDirection::Both),
         (_, Some(_)) => {
             return Err(CliError::Usage(
-                "--direction is only supported with 'blast-radius' and 'dataflow'".into(),
+                "--direction is only supported with 'blast-radius', 'dataflow', and 'match'".into(),
             ));
         }
     };
@@ -1195,10 +1292,26 @@ where
             "--direct-only is only supported with the 'stores' subcommand".into(),
         ));
     }
-    if file.is_some() && !matches!(command, Subcommand::Symbols) {
+    if in_blast_radius.is_some() && !matches!(command, Subcommand::Match { .. }) {
         return Err(CliError::Usage(
-            "--file is only supported with 'symbols' and 'dataflow'".into(),
+            "--in-blast-radius is only supported with the 'match' subcommand".into(),
         ));
+    }
+    if file.is_some() && !matches!(command, Subcommand::Symbols | Subcommand::Match { .. }) {
+        return Err(CliError::Usage(
+            "--file is only supported with 'symbols', 'dataflow', and 'match'".into(),
+        ));
+    }
+    if paths_only && json {
+        return Err(CliError::Usage(
+            "--paths-only/--null cannot be used together with --json".into(),
+        ));
+    }
+    if paths_only && !command.supports_paths_only() {
+        return Err(CliError::Usage(format!(
+            "--paths-only/--null is not supported with '{}'",
+            command.as_str()
+        )));
     }
 
     if depth.is_some()
@@ -1209,10 +1322,11 @@ where
                 | Subcommand::Subgraph { .. }
                 | Subcommand::Export { .. }
                 | Subcommand::Dataflow { .. }
+                | Subcommand::Match { .. }
         )
     {
         return Err(CliError::Usage(
-            "--depth is only supported with 'blast-radius', 'overlap', 'subgraph', 'export', and 'dataflow'"
+            "--depth is only supported with 'blast-radius', 'overlap', 'subgraph', 'export', 'dataflow', and 'match'"
                 .into(),
         ));
     }
@@ -1282,6 +1396,10 @@ where
         max_file_bytes,
         max_bytes,
         max_files,
+        in_blast_radius,
+        jobs,
+        paths_only,
+        null_delim,
         json,
         force,
     }))
@@ -1518,16 +1636,7 @@ pub fn execute_request_with_stdin<R: Read>(
 
     let query_read_only = flashmob_owner.is_some();
     let filters = QueryFilters::from_request(req);
-    let mut walk_limits = WalkLimits::default();
-    if let Some(max_file_bytes) = req.max_file_bytes {
-        walk_limits.max_file_bytes = max_file_bytes;
-    }
-    if let Some(max_bytes) = req.max_bytes {
-        walk_limits.max_total_bytes = max_bytes;
-    }
-    if let Some(max_files) = req.max_files {
-        walk_limits.max_files = max_files;
-    }
+    let walk_limits = walk_limits_from_request(req);
     let needs_cache = req.command.needs_cache();
     let load_graph = || {
         load_or_refresh_with_policy(
@@ -1538,6 +1647,7 @@ pub fn execute_request_with_stdin<R: Read>(
             query_read_only,
             needs_cache,
             walk_limits,
+            req.jobs,
         )
     };
 
@@ -1562,6 +1672,7 @@ pub fn execute_request_with_stdin<R: Read>(
                     force: req.force,
                     limits: walk_limits,
                     owner: req.owner.clone(),
+                    jobs: req.jobs,
                 },
             )?;
             let p = build_payload(&g);
@@ -1774,9 +1885,46 @@ pub fn execute_request_with_stdin<R: Read>(
             );
             (g, stale, p)
         }
+        Subcommand::Match { pattern } => {
+            let file_rel = match &req.file {
+                Some(raw) => Some(
+                    resolve_path_within_root(&resolved_root, raw).map_err(GraphError::from)?,
+                ),
+                None => None,
+            };
+            let blast_seed_rel = match &req.in_blast_radius {
+                Some(raw) => Some(
+                    resolve_path_within_root(&resolved_root, raw).map_err(GraphError::from)?,
+                ),
+                None => None,
+            };
+            let (g, stale) = load_graph()?;
+            let p = match_payload_filtered(
+                &resolved_root,
+                &g,
+                pattern,
+                file_rel.as_deref(),
+                blast_seed_rel.as_deref(),
+                req.depth,
+                &filters,
+                walk_limits,
+                req.jobs,
+            )?;
+            (g, stale, p)
+        }
     };
 
     attach_freshness_meta(&mut payload, &graph, staleness_opt.as_ref());
+
+    if req.paths_only {
+        if let Some(ref out_rel) = validated_out_rel {
+            let mut full_text = payload.to_pretty_string();
+            full_text.push('\n');
+            write_atomic_within_root(&resolved_root, out_rel, full_text.as_bytes())?;
+        }
+        let paths = extract_paths_from_payload(&req.command, &payload, req.top);
+        return Ok(format_paths_output(&paths, req.null_delim));
+    }
 
     let compact_top = if matches!(
         req.command,
@@ -1808,6 +1956,337 @@ pub fn execute_request_with_stdin<R: Read>(
         Ok(compacted.json)
     } else {
         Ok(format_human_summary(&req.command, &graph, &payload, &compacted))
+    }
+}
+
+fn walk_limits_from_request(req: &CliRequest) -> WalkLimits {
+    let mut walk_limits = WalkLimits::default();
+    if let Some(max_file_bytes) = req.max_file_bytes {
+        walk_limits.max_file_bytes = max_file_bytes;
+    }
+    if let Some(max_bytes) = req.max_bytes {
+        walk_limits.max_total_bytes = max_bytes;
+    }
+    if let Some(max_files) = req.max_files {
+        walk_limits.max_files = max_files;
+    }
+    walk_limits
+}
+
+fn pattern_match_json(hit: &PatternMatch) -> JsonVal {
+    let mut m = BTreeMap::new();
+    m.insert("file".to_string(), JsonVal::from(hit.file.as_str()));
+    m.insert(
+        "language".to_string(),
+        JsonVal::from(hit.language.as_str()),
+    );
+    m.insert("line".to_string(), JsonVal::from(hit.line));
+    m.insert("endLine".to_string(), JsonVal::from(hit.end_line));
+    m.insert("column".to_string(), JsonVal::from(hit.column));
+    if let Some(ref func) = hit.function {
+        m.insert("function".to_string(), JsonVal::from(func.as_str()));
+    }
+    m.insert("snippet".to_string(), JsonVal::from(hit.snippet.as_str()));
+    if !hit.captures.is_empty() {
+        let mut caps = BTreeMap::new();
+        for (k, v) in &hit.captures {
+            caps.insert(k.clone(), JsonVal::from(v.as_str()));
+        }
+        m.insert("captures".to_string(), JsonVal::Obj(caps));
+    }
+    JsonVal::Obj(m)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn match_payload_filtered(
+    resolved_root: &Path,
+    graph: &CodeGraph,
+    raw_pattern: &str,
+    file_filter: Option<&str>,
+    in_blast_radius: Option<&str>,
+    max_depth: usize,
+    filters: &QueryFilters,
+    walk_limits: WalkLimits,
+    jobs: Option<usize>,
+) -> Result<JsonVal, CliError> {
+    let compiled = compile_pattern(raw_pattern).map_err(|err| CliError::Usage(err.0))?;
+
+    let mut scope_seed_found = true;
+    let mut candidate_set: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(seed) = in_blast_radius {
+        let br = graph.blast_radius(seed, max_depth);
+        scope_seed_found = br.found;
+        if br.found {
+            candidate_set.insert(br.target.clone());
+        }
+        let include_upstream = matches!(
+            filters.direction,
+            BlastDirection::Upstream | BlastDirection::Both
+        );
+        let include_downstream = matches!(
+            filters.direction,
+            BlastDirection::Downstream | BlastDirection::Both
+        );
+        if include_upstream {
+            for hop in &br.upstream {
+                candidate_set.insert(hop.file.clone());
+            }
+        }
+        if include_downstream {
+            for hop in &br.downstream {
+                candidate_set.insert(hop.file.clone());
+            }
+        }
+    } else if let Some(target_file) = file_filter {
+        candidate_set.insert(target_file.to_string());
+    } else {
+        for node in &graph.nodes {
+            candidate_set.insert(node.file.clone());
+        }
+    }
+
+    if let (Some(target_file), Some(_)) = (file_filter, in_blast_radius) {
+        candidate_set.retain(|f| f == target_file);
+    }
+
+    let mut candidates: Vec<(String, Language)> = Vec::new();
+    for rel_path in candidate_set {
+        let lang_opt = graph
+            .node(&rel_path)
+            .map(|n| n.language)
+            .or_else(|| Language::from_path(Path::new(&rel_path)));
+        let Some(lang) = lang_opt else {
+            continue;
+        };
+        if !filters.matches_graph_file(graph, &rel_path) {
+            continue;
+        }
+        candidates.push((rel_path, lang));
+    }
+
+    let report = match_pattern_in_files(
+        resolved_root,
+        graph,
+        &candidates,
+        &compiled,
+        walk_limits,
+        jobs,
+    )
+    .map_err(CliError::Graph)?;
+
+    let total_matches = report.matches.len();
+    let matches_arr: Vec<JsonVal> = report
+        .matches
+        .iter()
+        .skip(filters.offset)
+        .map(pattern_match_json)
+        .collect();
+
+    let mut m = base_envelope("match");
+    m.insert("pattern".to_string(), JsonVal::from(compiled.raw.as_str()));
+    if let Some(target_file) = file_filter {
+        m.insert("file".to_string(), JsonVal::from(target_file));
+    }
+    if let Some(seed) = in_blast_radius {
+        let mut scope = BTreeMap::new();
+        scope.insert("inBlastRadius".to_string(), JsonVal::from(seed));
+        scope.insert("found".to_string(), JsonVal::from(scope_seed_found));
+        scope.insert(
+            "direction".to_string(),
+            JsonVal::from(filters.direction.as_str()),
+        );
+        scope.insert("maxDepth".to_string(), JsonVal::from(max_depth));
+        m.insert("scope".to_string(), JsonVal::Obj(scope));
+    }
+    if filters.offset > 0 {
+        m.insert("offset".to_string(), JsonVal::from(filters.offset));
+    }
+    m.insert(
+        "candidateFileCount".to_string(),
+        JsonVal::from(report.candidate_files),
+    );
+    m.insert(
+        "scannedFileCount".to_string(),
+        JsonVal::from(report.scanned_files),
+    );
+    m.insert(
+        "matchedFileCount".to_string(),
+        JsonVal::from(report.matched_files),
+    );
+    m.insert("totalMatches".to_string(), JsonVal::from(total_matches));
+    m.insert("matchCount".to_string(), JsonVal::from(matches_arr.len()));
+    m.insert("matches".to_string(), JsonVal::Arr(matches_arr));
+    Ok(JsonVal::Obj(m))
+}
+
+fn push_unique_path(out: &mut Vec<String>, seen: &mut BTreeSet<String>, path: &str) {
+    if !path.is_empty() && seen.insert(path.to_string()) {
+        out.push(path.to_string());
+    }
+}
+
+fn collect_object_file_field(
+    payload: &JsonVal,
+    array_key: &str,
+    field_key: &str,
+    out: &mut Vec<String>,
+    seen: &mut BTreeSet<String>,
+) {
+    if let Some(arr) = payload.get(array_key).and_then(JsonVal::as_arr) {
+        for item in arr {
+            if let Some(f) = item.get(field_key).and_then(JsonVal::as_str) {
+                push_unique_path(out, seen, f);
+            }
+        }
+    }
+}
+
+fn collect_string_array(
+    payload: &JsonVal,
+    array_key: &str,
+    out: &mut Vec<String>,
+    seen: &mut BTreeSet<String>,
+) {
+    if let Some(arr) = payload.get(array_key).and_then(JsonVal::as_arr) {
+        for item in arr {
+            if let Some(f) = item.as_str() {
+                push_unique_path(out, seen, f);
+            }
+        }
+    }
+}
+
+/// Extract deterministic deduplicated relative file paths from an uncompacted query payload
+/// for `--paths-only` / `--null` shell pipelines (`xargs sg ...`, `xargs -0 rg ...`).
+pub fn extract_paths_from_payload(
+    cmd: &Subcommand,
+    payload: &JsonVal,
+    top: Option<usize>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    match cmd {
+        Subcommand::Deps { .. } => {
+            collect_object_file_field(payload, "dependencies", "file", &mut out, &mut seen);
+        }
+        Subcommand::Rdeps { .. } => {
+            collect_object_file_field(payload, "dependents", "file", &mut out, &mut seen);
+        }
+        Subcommand::BlastRadius { .. } => {
+            collect_object_file_field(payload, "upstream", "file", &mut out, &mut seen);
+            collect_object_file_field(payload, "downstream", "file", &mut out, &mut seen);
+        }
+        Subcommand::Path { .. } => {
+            if let Some(paths_arr) = payload.get("paths").and_then(JsonVal::as_arr) {
+                for p in paths_arr {
+                    if let Some(nodes) = p.get("path").and_then(JsonVal::as_arr) {
+                        for n in nodes {
+                            if let Some(f) = n.as_str() {
+                                push_unique_path(&mut out, &mut seen, f);
+                            }
+                        }
+                    }
+                }
+            } else {
+                collect_string_array(payload, "path", &mut out, &mut seen);
+            }
+        }
+        Subcommand::Cycles => {
+            if let Some(cycles) = payload.get("cycles").and_then(JsonVal::as_arr) {
+                for c in cycles {
+                    if let Some(nodes) = c.get("nodes").and_then(JsonVal::as_arr) {
+                        for n in nodes {
+                            if let Some(f) = n.as_str() {
+                                push_unique_path(&mut out, &mut seen, f);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Subcommand::Symbol { .. } => {
+            collect_object_file_field(payload, "definitions", "file", &mut out, &mut seen);
+            collect_string_array(payload, "exportedBy", &mut out, &mut seen);
+            collect_string_array(payload, "referencedIn", &mut out, &mut seen);
+        }
+        Subcommand::Symbols => {
+            collect_object_file_field(payload, "symbols", "file", &mut out, &mut seen);
+        }
+        Subcommand::Orphans => {
+            collect_object_file_field(payload, "orphans", "file", &mut out, &mut seen);
+        }
+        Subcommand::DeadExports => {
+            collect_object_file_field(payload, "deadExports", "file", &mut out, &mut seen);
+        }
+        Subcommand::Overlap { .. } => {
+            collect_string_array(payload, "sharedFiles", &mut out, &mut seen);
+            collect_string_array(payload, "sharedUpstream", &mut out, &mut seen);
+            collect_string_array(payload, "sharedDownstream", &mut out, &mut seen);
+            collect_object_file_field(payload, "sharedBlastRadius", "file", &mut out, &mut seen);
+        }
+        Subcommand::Subgraph { .. } => {
+            collect_object_file_field(payload, "nodes", "file", &mut out, &mut seen);
+        }
+        Subcommand::Externals { .. } => {
+            if let Some(pkgs) = payload.get("packages").and_then(JsonVal::as_arr) {
+                for p in pkgs {
+                    if let Some(files) = p.get("files").and_then(JsonVal::as_arr) {
+                        for f in files {
+                            if let Some(path) = f.as_str() {
+                                push_unique_path(&mut out, &mut seen, path);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Subcommand::Unresolved { .. } => {
+            collect_object_file_field(payload, "unresolved", "file", &mut out, &mut seen);
+        }
+        Subcommand::Stores => {
+            collect_object_file_field(payload, "sinks", "file", &mut out, &mut seen);
+            collect_object_file_field(payload, "wrappers", "file", &mut out, &mut seen);
+        }
+        Subcommand::Dataflow { .. } => {
+            collect_object_file_field(payload, "origins", "file", &mut out, &mut seen);
+            collect_object_file_field(payload, "forward", "file", &mut out, &mut seen);
+            collect_object_file_field(payload, "sinks", "file", &mut out, &mut seen);
+            collect_object_file_field(payload, "backward", "file", &mut out, &mut seen);
+            collect_object_file_field(payload, "sources", "file", &mut out, &mut seen);
+        }
+        Subcommand::Match { .. } => {
+            collect_object_file_field(payload, "matches", "file", &mut out, &mut seen);
+        }
+        Subcommand::Build
+        | Subcommand::Outline { .. }
+        | Subcommand::Modules
+        | Subcommand::Stats
+        | Subcommand::Diff { .. }
+        | Subcommand::Batch
+        | Subcommand::Export { .. } => {}
+    }
+
+    if let Some(limit) = top {
+        out.truncate(limit);
+    }
+    out
+}
+
+fn format_paths_output(paths: &[String], null_delim: bool) -> String {
+    if paths.is_empty() {
+        return String::new();
+    }
+    if null_delim {
+        let mut s = String::new();
+        for p in paths {
+            s.push_str(p);
+            s.push('\0');
+        }
+        s
+    } else {
+        paths.join("\n")
     }
 }
 
@@ -4312,6 +4791,45 @@ fn execute_batch_line(
                 item_top,
             )
         }
+        "match" => {
+            let pat = obj
+                .get("pattern")
+                .and_then(JsonVal::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CliError::Usage("batch 'match': requires non-empty 'pattern' string".into())
+                })?;
+            let file_rel = match obj.get("file").and_then(JsonVal::as_str) {
+                Some(raw_f) => {
+                    Some(resolve_path_within_root(resolved_root, raw_f).map_err(GraphError::from)?)
+                }
+                None => None,
+            };
+            let blast_seed_rel = match obj
+                .get("inBlastRadius")
+                .or_else(|| obj.get("in_blast_radius"))
+                .and_then(JsonVal::as_str)
+            {
+                Some(raw_s) => {
+                    Some(resolve_path_within_root(resolved_root, raw_s).map_err(GraphError::from)?)
+                }
+                None => None,
+            };
+            let walk_limits = walk_limits_from_request(req);
+            let p = match_payload_filtered(
+                resolved_root,
+                graph,
+                pat,
+                file_rel.as_deref(),
+                blast_seed_rel.as_deref(),
+                depth,
+                &filters,
+                walk_limits,
+                req.jobs,
+            )?;
+            (p, item_top)
+        }
         other => {
             return Err(CliError::Usage(format!(
                 "unknown batch command '{other}'"
@@ -5703,6 +6221,37 @@ fn format_human_summary(
                 }
             }
         }
+        Subcommand::Match { pattern } => {
+            let total = payload
+                .get("totalMatches")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            let matched_files = payload
+                .get("matchedFileCount")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            let candidates = payload
+                .get("candidateFileCount")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            lines.push(format!(
+                "match ({pattern}): {total} matches across {matched_files}/{candidates} files"
+            ));
+            if let Some(marr) = payload.get("matches").and_then(JsonVal::as_arr) {
+                for m in marr.iter().take(40) {
+                    let file = m.get("file").and_then(JsonVal::as_str).unwrap_or("?");
+                    let line = m.get("line").and_then(JsonVal::as_usize).unwrap_or(0);
+                    let col = m.get("column").and_then(JsonVal::as_usize).unwrap_or(0);
+                    let func_part = m
+                        .get("function")
+                        .and_then(JsonVal::as_str)
+                        .map(|f| format!(" [{f}]"))
+                        .unwrap_or_default();
+                    let snippet = m.get("snippet").and_then(JsonVal::as_str).unwrap_or("");
+                    lines.push(format!("  {file}:{line}:{col}{func_part}: {snippet}"));
+                }
+            }
+        }
     }
 
     if let Some(ref out_rel) = compacted.full_report_path {
@@ -5801,6 +6350,10 @@ mod tests {
                 max_file_bytes: None,
                 max_bytes: None,
                 max_files: None,
+                in_blast_radius: None,
+                jobs: None,
+                paths_only: false,
+                null_delim: false,
                 json: true,
                 force: true,
             })
@@ -5885,6 +6438,10 @@ mod tests {
             max_file_bytes: None,
             max_bytes: None,
             max_files: None,
+            in_blast_radius: None,
+            jobs: None,
+            paths_only: false,
+            null_delim: false,
             json: true,
             force: false,
         };

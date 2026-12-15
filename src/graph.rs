@@ -5,7 +5,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::dataflow::{
@@ -190,6 +190,8 @@ pub struct BuildOptions {
     pub force: bool,
     pub limits: WalkLimits,
     pub owner: Option<String>,
+    /// Optional worker thread count for parallel file scanning (`None` = auto-detect CPU cores).
+    pub jobs: Option<usize>,
 }
 
 impl Default for BuildOptions {
@@ -198,6 +200,32 @@ impl Default for BuildOptions {
             force: false,
             limits: WalkLimits::default(),
             owner: None,
+            jobs: None,
+        }
+    }
+}
+
+/// Minimum cache-miss count before auto-parallelizing file scanning across CPU cores.
+const PARALLEL_SCAN_THRESHOLD: usize = 8;
+
+/// Resolve effective worker thread count for parallel file scanning.
+pub fn resolve_worker_count(jobs: Option<usize>, work_items: usize) -> usize {
+    if work_items <= 1 {
+        return 1;
+    }
+    match jobs {
+        Some(1) => 1,
+        Some(n) => n.max(1).min(work_items),
+        None => {
+            if work_items < PARALLEL_SCAN_THRESHOLD {
+                1
+            } else {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .min(work_items)
+                    .max(1)
+            }
         }
     }
 }
@@ -955,6 +983,66 @@ fn check_target_not_symlink_or_dir(target_path: &Path) -> Result<(), WalkError> 
     }
 }
 
+enum SingleFileScanOutcome {
+    NotFound,
+    Binary,
+    Oversized,
+    Minified,
+    Indexed {
+        entry: CachedFileEntry,
+        stripped_embedded: bool,
+    },
+}
+
+fn scan_single_file(
+    resolved_root: &Path,
+    file: &DiscoveredFile,
+    max_file_bytes: u64,
+    probe_cap: u64,
+) -> Result<SingleFileScanOutcome, GraphError> {
+    let max_read = if file.size_bytes > max_file_bytes {
+        probe_cap
+    } else {
+        max_file_bytes
+    };
+    let bytes = match read_regular_file_bounded(resolved_root, &file.rel_path, max_read) {
+        Ok(b) => b,
+        Err(WalkError::Io { ref source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            return Ok(SingleFileScanOutcome::NotFound);
+        }
+        Err(WalkError::FileTooLarge { .. }) => {
+            return Ok(SingleFileScanOutcome::Oversized);
+        }
+        Err(err) => return Err(GraphError::Walk(err)),
+    };
+
+    if bytes.iter().take(8192).any(|&b| b == 0) {
+        return Ok(SingleFileScanOutcome::Binary);
+    }
+    let src = String::from_utf8_lossy(&bytes);
+    let strip = analyze_and_strip_embedded_data(&src, file.language);
+    if is_minified_source(&strip.code) {
+        return Ok(SingleFileScanOutcome::Minified);
+    }
+    let stripped_embedded = strip.stripped_blobs > 0;
+    let code_src: &str = strip.code.as_ref();
+    let mut scanned = scan_source(file.language, code_src);
+    normalize_scanned_file(&mut scanned);
+    let dataflow = analyze_file_dataflow(&file.rel_path, file.language, code_src);
+
+    Ok(SingleFileScanOutcome::Indexed {
+        entry: CachedFileEntry {
+            mtime_secs: file.mtime_secs,
+            size_bytes: file.size_bytes,
+            language: file.language,
+            scanned,
+            functions: dataflow.functions,
+            sinks: dataflow.sinks,
+        },
+        stripped_embedded,
+    })
+}
+
 /// Build the code graph in memory without writing `.crew/graph.json`.
 pub fn build_in_memory(root: &Path, options: BuildOptions) -> Result<CodeGraph, GraphError> {
     let resolved_root = validate_root_dir(root)?;
@@ -968,10 +1056,13 @@ pub fn build_in_memory(root: &Path, options: BuildOptions) -> Result<CodeGraph, 
     let mut file_cache: BTreeMap<String, CachedFileEntry> = BTreeMap::new();
     let mut cache_hits = 0usize;
     let mut rescanned = 0usize;
-    let mut retained_files: Vec<DiscoveredFile> = Vec::with_capacity(walk.files.len());
     let probe_cap = max_embedded_probe_bytes(options.limits.max_file_bytes);
 
-    for file in &walk.files {
+    // Partition discovered files into cache hits and cache misses while preserving original indices.
+    let mut hit_mask: Vec<bool> = vec![false; walk.files.len()];
+    let mut miss_indices: Vec<usize> = Vec::new();
+
+    for (idx, file) in walk.files.iter().enumerate() {
         if let Some(cached) = prev_cache.get(&file.rel_path) {
             if cached.mtime_secs == file.mtime_secs
                 && cached.size_bytes == file.size_bytes
@@ -979,60 +1070,125 @@ pub fn build_in_memory(root: &Path, options: BuildOptions) -> Result<CodeGraph, 
             {
                 cache_hits += 1;
                 file_cache.insert(file.rel_path.clone(), cached.clone());
-                retained_files.push(file.clone());
+                hit_mask[idx] = true;
                 continue;
             }
         }
+        miss_indices.push(idx);
+    }
 
-        let max_read = if file.size_bytes > options.limits.max_file_bytes {
-            probe_cap
-        } else {
-            options.limits.max_file_bytes
-        };
-        let bytes = match read_regular_file_bounded(&resolved_root, &file.rel_path, max_read) {
-            Ok(b) => b,
-            Err(WalkError::Io { ref source, .. })
-                if source.kind() == io::ErrorKind::NotFound =>
-            {
-                continue;
+    let workers = resolve_worker_count(options.jobs, miss_indices.len());
+    let mut miss_outcomes: Vec<(usize, SingleFileScanOutcome)> =
+        Vec::with_capacity(miss_indices.len());
+
+    if workers <= 1 {
+        for &orig_idx in &miss_indices {
+            let outcome = scan_single_file(
+                &resolved_root,
+                &walk.files[orig_idx],
+                options.limits.max_file_bytes,
+                probe_cap,
+            )?;
+            miss_outcomes.push((orig_idx, outcome));
+        }
+    } else {
+        let next_pos = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let files_ref = &walk.files;
+        let miss_ref = &miss_indices;
+        let root_ref = &resolved_root;
+        let max_file_bytes = options.limits.max_file_bytes;
+
+        let worker_results: Vec<
+            Result<Vec<(usize, SingleFileScanOutcome)>, (usize, GraphError)>,
+        > = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let next_pos = &next_pos;
+                let failed = &failed;
+                handles.push(s.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        if failed.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let pos = next_pos.fetch_add(1, Ordering::Relaxed);
+                        if pos >= miss_ref.len() {
+                            break;
+                        }
+                        let orig_idx = miss_ref[pos];
+                        match scan_single_file(
+                            root_ref,
+                            &files_ref[orig_idx],
+                            max_file_bytes,
+                            probe_cap,
+                        ) {
+                            Ok(outcome) => local.push((orig_idx, outcome)),
+                            Err(err) => {
+                                failed.store(true, Ordering::Relaxed);
+                                return Err((orig_idx, err));
+                            }
+                        }
+                    }
+                    Ok(local)
+                }));
             }
-            Err(WalkError::FileTooLarge { .. }) => {
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("crew-graph scan worker panicked"))
+                .collect()
+        });
+
+        let mut first_err: Option<(usize, GraphError)> = None;
+        for res in worker_results {
+            match res {
+                Ok(chunk) => miss_outcomes.extend(chunk),
+                Err((orig_idx, err)) => {
+                    let replace = match &first_err {
+                        None => true,
+                        Some((best_idx, _)) => orig_idx < *best_idx,
+                    };
+                    if replace {
+                        first_err = Some((orig_idx, err));
+                    }
+                }
+            }
+        }
+        if let Some((_, err)) = first_err {
+            return Err(err);
+        }
+        miss_outcomes.sort_unstable_by_key(|(orig_idx, _)| *orig_idx);
+    }
+
+    let mut miss_retained: Vec<bool> = vec![false; walk.files.len()];
+    for (orig_idx, outcome) in miss_outcomes {
+        match outcome {
+            SingleFileScanOutcome::NotFound | SingleFileScanOutcome::Binary => {}
+            SingleFileScanOutcome::Oversized => {
                 walk.stats.skipped_oversized += 1;
-                continue;
             }
-            Err(err) => return Err(GraphError::Walk(err)),
-        };
+            SingleFileScanOutcome::Minified => {
+                walk.stats.skipped_minified += 1;
+            }
+            SingleFileScanOutcome::Indexed {
+                entry,
+                stripped_embedded,
+            } => {
+                if stripped_embedded {
+                    walk.stats.stripped_embedded_data_files += 1;
+                }
+                rescanned += 1;
+                file_cache.insert(walk.files[orig_idx].rel_path.clone(), entry);
+                miss_retained[orig_idx] = true;
+            }
+        }
+    }
 
-        if bytes.iter().take(8192).any(|&b| b == 0) {
-            continue;
+    let mut retained_files: Vec<DiscoveredFile> = Vec::with_capacity(walk.files.len());
+    for (idx, file) in walk.files.iter().enumerate() {
+        if hit_mask[idx] || miss_retained[idx] {
+            retained_files.push(file.clone());
         }
-        let src = String::from_utf8_lossy(&bytes);
-        let strip = analyze_and_strip_embedded_data(&src, file.language);
-        if is_minified_source(&strip.code) {
-            walk.stats.skipped_minified += 1;
-            continue;
-        }
-        if strip.stripped_blobs > 0 {
-            walk.stats.stripped_embedded_data_files += 1;
-        }
-        let code_src: &str = strip.code.as_ref();
-        let mut scanned = scan_source(file.language, code_src);
-        normalize_scanned_file(&mut scanned);
-        let dataflow = analyze_file_dataflow(&file.rel_path, file.language, code_src);
-        rescanned += 1;
-
-        file_cache.insert(
-            file.rel_path.clone(),
-            CachedFileEntry {
-                mtime_secs: file.mtime_secs,
-                size_bytes: file.size_bytes,
-                language: file.language,
-                scanned,
-                functions: dataflow.functions,
-                sinks: dataflow.sinks,
-            },
-        );
-        retained_files.push(file.clone());
     }
 
     let resolver = LocalResolver::try_from_root_and_files(&resolved_root, &retained_files)?;
@@ -1165,6 +1321,7 @@ pub fn load_or_refresh_with_policy(
     read_only: bool,
     needs_cache: bool,
     limits: WalkLimits,
+    jobs: Option<usize>,
 ) -> Result<(CodeGraph, Option<StalenessReport>), GraphError> {
     let resolved_root = validate_root_dir(root)?;
     verify_no_symlink_from_root(&resolved_root, GRAPH_REL_PATH)?;
@@ -1219,6 +1376,7 @@ pub fn load_or_refresh_with_policy(
         force,
         limits,
         owner,
+        jobs,
     };
     let graph = if read_only {
         build_in_memory(&resolved_root, opts)?
@@ -1246,6 +1404,7 @@ pub fn load_or_refresh_with_options(
         read_only,
         true,
         WalkLimits::default(),
+        None,
     )
 }
 
@@ -1306,6 +1465,7 @@ pub fn load_or_build_with_options(
         force,
         limits: WalkLimits::default(),
         owner,
+        jobs: None,
     };
     if read_only {
         build_in_memory(&resolved_root, opts)
@@ -5499,6 +5659,7 @@ mod tests {
                 force: true,
                 limits: WalkLimits::default(),
                 owner: None,
+                jobs: None,
             },
         )
         .expect("force build");

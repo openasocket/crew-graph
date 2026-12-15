@@ -359,7 +359,36 @@ pub fn analyze_file_dataflow(rel_path: &str, language: Language, src: &str) -> F
     }
 }
 
-fn comment_style_for_language(language: Language) -> CommentStyle {
+/// Lightweight on-demand extraction of `(name, start_line, end_line)` function spans for a
+/// pre-stripped source buffer (used by `match` when `graph-cache.json` is not hydrated).
+pub(crate) fn extract_function_line_spans(
+    language: Language,
+    effective_src: &str,
+    stripped: &StrippedSource,
+    line_starts: &[usize],
+) -> Vec<(String, usize, usize)> {
+    let all_tokens = lex_tokens(stripped);
+    let code_tokens: Vec<Token<'_>> = all_tokens
+        .iter()
+        .copied()
+        .filter(|t| t.text != "\n")
+        .collect();
+
+    let raw_funcs = if is_brace_scoped_language(language) {
+        extract_brace_functions(&code_tokens, line_starts, language)
+    } else if language == Language::Python {
+        extract_python_functions(&all_tokens, &code_tokens, effective_src, line_starts)
+    } else {
+        Vec::new()
+    };
+
+    raw_funcs
+        .into_iter()
+        .map(|f| (f.name, f.line, f.end_line))
+        .collect()
+}
+
+pub(crate) fn comment_style_for_language(language: Language) -> CommentStyle {
     match language {
         Language::JavaScript
         | Language::TypeScript
@@ -423,7 +452,7 @@ fn is_js_like(language: Language) -> bool {
 
 /// Preserve exact byte offsets and `\n` positions for Vue/Svelte/Astro while masking template/HTML
 /// bytes outside frontmatter and `<script>` blocks to `' '`.
-fn mask_sfc_to_script_only(src: &str, allow_frontmatter: bool) -> String {
+pub(crate) fn mask_sfc_to_script_only(src: &str, allow_frontmatter: bool) -> String {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut out = vec![b' '; len];

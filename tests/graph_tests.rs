@@ -871,6 +871,7 @@ fn incremental_rebuild_cache_hits_modified_rescan_deleted_prune_and_force() {
             force: true,
             limits: WalkLimits::default(),
             owner: None,
+            jobs: None,
         },
     )
     .expect("force build");
@@ -5395,3 +5396,409 @@ fn split_cache_lean_graph_worktree_ignores_and_walk_limit_flags() {
         );
     }
 }
+
+#[test]
+fn parallel_build_is_deterministic_across_worker_counts() {
+    let ws = TempWorkspace::new("parallel-build-determinism");
+    ws.write(
+        "src/core.ts",
+        "export function baseOp(x: number) { return x + 1; }\n",
+    );
+    for i in 0..32usize {
+        let prev = if i == 0 {
+            "./core".to_string()
+        } else {
+            format!("./mod_{:02}", i - 1)
+        };
+        let prev_fn = if i == 0 {
+            "baseOp".to_string()
+        } else {
+            format!("fn_{:02}", i - 1)
+        };
+        ws.write(
+            &format!("src/mod_{i:02}.ts"),
+            &format!(
+                "import {{ {prev_fn} }} from '{prev}';\n\
+                 export function fn_{i:02}(v: number) {{\n\
+                     const next = {prev_fn}(v);\n\
+                     if (next > {i}) {{\n\
+                         process.env.DEBUG_MODE;\n\
+                     }}\n\
+                     return next;\n\
+                 }}\n"
+            ),
+        );
+    }
+    let root = ws.path().to_str().unwrap();
+
+    // Run a quick build first so `.crew` exists identically for both `--jobs 1` and `-j 8`.
+    let _ = parse_cli_json(&["build", "--json", "--root", root]);
+
+    let (b1, _) = parse_cli_json(&[
+        "build", "--force", "--jobs", "1", "--json", "--root", root,
+    ]);
+    assert_eq!(b1.get("nodeCount").and_then(JsonVal::as_usize), Some(33));
+    assert_eq!(b1.get("edgeCount").and_then(JsonVal::as_usize), Some(32));
+    let mut g1 = parse_json(&fs::read_to_string(ws.path().join(".crew/graph.json")).unwrap()).unwrap();
+    let mut c1 =
+        parse_json(&fs::read_to_string(ws.path().join(".crew/graph-cache.json")).unwrap()).unwrap();
+    if let Some(obj) = g1.as_obj_mut() {
+        obj.remove("builtAt");
+    }
+    if let Some(obj) = c1.as_obj_mut() {
+        obj.remove("builtAt");
+    }
+
+    let (b8, _) = parse_cli_json(&[
+        "build", "--force", "-j", "8", "--json", "--root", root,
+    ]);
+    assert_eq!(b8.get("nodeCount").and_then(JsonVal::as_usize), Some(33));
+    assert_eq!(b8.get("edgeCount").and_then(JsonVal::as_usize), Some(32));
+    let mut g8 = parse_json(&fs::read_to_string(ws.path().join(".crew/graph.json")).unwrap()).unwrap();
+    let mut c8 =
+        parse_json(&fs::read_to_string(ws.path().join(".crew/graph-cache.json")).unwrap()).unwrap();
+    if let Some(obj) = g8.as_obj_mut() {
+        obj.remove("builtAt");
+    }
+    if let Some(obj) = c8.as_obj_mut() {
+        obj.remove("builtAt");
+    }
+
+    assert_eq!(g1.to_compact_string(), g8.to_compact_string());
+    assert_eq!(c1.to_compact_string(), c8.to_compact_string());
+
+    // `--jobs 0` must fail with usage error (exit code 2).
+    let bad = run_cli(&["build", "--jobs", "0", "--root", root]);
+    assert_eq!(bad.status.code(), Some(2));
+}
+
+#[test]
+fn paths_only_and_null_modes_compose_cleanly_for_pipelines() {
+    let ws = TempWorkspace::new("paths-only-and-null");
+    ws.write(
+        "src/auth.ts",
+        "export function verifyToken(tok: string) { return tok.length > 0; }\n",
+    );
+    ws.write(
+        "src/api.ts",
+        "import { verifyToken } from './auth';\nexport function handleApi(t: string) { return verifyToken(t); }\n",
+    );
+    ws.write(
+        "src/routes.ts",
+        "import { handleApi } from './api';\nexport function route(t: string) { return handleApi(t); }\n",
+    );
+    ws.write(
+        "src/unrelated.ts",
+        "export function noop() { return 1; }\n",
+    );
+    let root = ws.path().to_str().unwrap();
+
+    let (build, _) = parse_cli_json(&["build", "--json", "--root", root]);
+    assert_eq!(build.get("nodeCount").and_then(JsonVal::as_usize), Some(4));
+
+    // 1. `--paths-only` on `blast-radius --direction upstream` emits exact newline-separated dependents.
+    let br_paths = run_cli(&[
+        "blast-radius",
+        "src/auth.ts",
+        "--direction",
+        "upstream",
+        "--paths-only",
+        "--root",
+        root,
+    ]);
+    assert!(br_paths.status.success());
+    let br_out = String::from_utf8(br_paths.stdout).unwrap();
+    assert_eq!(br_out, "src/api.ts\nsrc/routes.ts\n");
+
+    // 2. `--null` / `-0` emits exact NUL-terminated bytes with no trailing newline.
+    let br_null = run_cli(&[
+        "blast-radius",
+        "src/auth.ts",
+        "--direction",
+        "upstream",
+        "-0",
+        "--root",
+        root,
+    ]);
+    assert!(br_null.status.success());
+    assert_eq!(br_null.stdout, b"src/api.ts\0src/routes.ts\0");
+
+    // 3. `--paths-only` with `--top 1` caps the output cleanly.
+    let br_top1 = run_cli(&[
+        "blast-radius",
+        "src/auth.ts",
+        "--direction",
+        "upstream",
+        "--paths-only",
+        "--top",
+        "1",
+        "--root",
+        root,
+    ]);
+    assert!(br_top1.status.success());
+    assert_eq!(String::from_utf8(br_top1.stdout).unwrap(), "src/api.ts\n");
+
+    // 4. Zero results emit 0 bytes (no empty line for xargs).
+    let empty_paths = run_cli(&[
+        "rdeps",
+        "src/unrelated.ts",
+        "--paths-only",
+        "--root",
+        root,
+    ]);
+    assert!(empty_paths.status.success());
+    assert!(empty_paths.stdout.is_empty());
+
+    let empty_null = run_cli(&["rdeps", "src/unrelated.ts", "--null", "--root", root]);
+    assert!(empty_null.status.success());
+    assert!(empty_null.stdout.is_empty());
+
+    // 5. `subgraph --paths-only` includes the seed plus its neighborhood.
+    let sub_paths = run_cli(&[
+        "subgraph",
+        "src/auth.ts",
+        "--depth",
+        "2",
+        "--paths-only",
+        "--root",
+        root,
+    ]);
+    assert!(sub_paths.status.success());
+    let sub_lines: Vec<&str> = std::str::from_utf8(&sub_paths.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(sub_lines, vec!["src/api.ts", "src/auth.ts", "src/routes.ts"]);
+
+    // 6. Usage errors: `--paths-only` + `--json`, and unsupported commands (`stats`, `build`).
+    let conflict = run_cli(&[
+        "rdeps",
+        "src/auth.ts",
+        "--paths-only",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(conflict.status.code(), Some(2));
+
+    let unsupported = run_cli(&["stats", "--paths-only", "--root", root]);
+    assert_eq!(unsupported.status.code(), Some(2));
+}
+
+#[test]
+fn match_command_supports_metavariables_blast_radius_scoping_batch_and_budget() {
+    let ws = TempWorkspace::new("structural-match-e2e");
+    ws.write(
+        "src/auth.ts",
+        "export function verifyToken(tok: string) {\n\
+             // verifyToken(ignoredComment)\n\
+             const doc = \"verifyToken(ignoredString)\";\n\
+             return tok.length > 0;\n\
+         }\n",
+    );
+    ws.write(
+        "src/api.ts",
+        "import { verifyToken } from './auth';\n\
+         export function authorizeRequest(req: any) {\n\
+             const ok = verifyToken(\n\
+                 req.headers[\"authorization\"]\n\
+             );\n\
+             return ok && fetch(req.url, { method: \"POST\" });\n\
+         }\n",
+    );
+    ws.write(
+        "src/admin.ts",
+        "import { authorizeRequest } from './api';\n\
+         export function runAdmin(req: any, cb: any) {\n\
+             if (cb && cb()) {\n\
+                 fetch(req.url);\n\
+             }\n\
+             return authorizeRequest(req);\n\
+         }\n",
+    );
+    ws.write(
+        "src/unrelated.ts",
+        "export function fakeCaller(x: string) {\n\
+             return verifyToken(x);\n\
+         }\n",
+    );
+    ws.write(
+        "tests/api.test.ts",
+        "import { authorizeRequest } from '../src/api';\n\
+         export function testAuth() {\n\
+             return verifyToken(\"test-tok\") && authorizeRequest({});\n\
+         }\n",
+    );
+    ws.write(
+        "src/panel.vue",
+        "<template><div>verifyToken(inTemplate)</div></template>\n\
+         <script setup lang=\"ts\">\n\
+         import { verifyToken } from './auth';\n\
+         function onMount(tok: string) {\n\
+             return verifyToken(tok);\n\
+         }\n\
+         </script>\n",
+    );
+    let root = ws.path().to_str().unwrap();
+
+    let (build, _) = parse_cli_json(&["build", "--json", "--root", root]);
+    assert_eq!(build.get("nodeCount").and_then(JsonVal::as_usize), Some(6));
+
+    // 1. Repo-wide match ignores comments, strings, and Vue template markup; attributes enclosing functions.
+    let (all_hits, _) = parse_cli_json(&[
+        "match",
+        "verifyToken($TOK)",
+        "--exclude-tests",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(
+        all_hits.get("totalMatches").and_then(JsonVal::as_usize),
+        Some(4) // definition in auth.ts + calls in api.ts, panel.vue, unrelated.ts
+    );
+
+    // 2. Graph-scoped `--in-blast-radius src/auth.ts --direction upstream` excludes `src/unrelated.ts`!
+    let (scoped, _) = parse_cli_json(&[
+        "match",
+        "verifyToken($TOK)",
+        "--in-blast-radius",
+        "src/auth.ts",
+        "--direction",
+        "upstream",
+        "--depth",
+        "2",
+        "--exclude-tests",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(
+        scoped
+            .get("scope")
+            .and_then(|s| s.get("inBlastRadius"))
+            .and_then(JsonVal::as_str),
+        Some("src/auth.ts")
+    );
+    let scoped_matches = scoped.get("matches").and_then(JsonVal::as_arr).unwrap();
+    let files: Vec<&str> = scoped_matches
+        .iter()
+        .filter_map(|m| m.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert!(!files.contains(&"src/unrelated.ts"));
+    assert!(files.contains(&"src/api.ts"));
+    assert!(files.contains(&"src/panel.vue"));
+
+    let api_hit = scoped_matches
+        .iter()
+        .find(|m| m.get("file").and_then(JsonVal::as_str) == Some("src/api.ts"))
+        .expect("api.ts hit");
+    assert_eq!(
+        api_hit.get("function").and_then(JsonVal::as_str),
+        Some("authorizeRequest")
+    );
+    assert_eq!(api_hit.get("line").and_then(JsonVal::as_usize), Some(3));
+    assert_eq!(api_hit.get("endLine").and_then(JsonVal::as_usize), Some(5));
+    assert_eq!(
+        api_hit
+            .get("captures")
+            .and_then(|c| c.get("TOK"))
+            .and_then(JsonVal::as_str),
+        Some("req.headers[\"authorization\"]")
+    );
+
+    // 3. Variadic `fetch($URL, $$$OPTS)` matches both 1-arg and 2-arg calls + `--paths-only`.
+    let (variadic, _) = parse_cli_json(&[
+        "match",
+        "fetch($URL, $$$OPTS)",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(
+        variadic.get("totalMatches").and_then(JsonVal::as_usize),
+        Some(2)
+    );
+    let match_paths = run_cli(&[
+        "match",
+        "fetch($URL, $$$OPTS)",
+        "--paths-only",
+        "--root",
+        root,
+    ]);
+    assert!(match_paths.status.success());
+    assert_eq!(
+        String::from_utf8(match_paths.stdout).unwrap(),
+        "src/admin.ts\nsrc/api.ts\n"
+    );
+
+    // 4. Repeated metavariable `$A && $A()` matches `cb && cb()`.
+    let (rep, _) = parse_cli_json(&["match", "$A && $A()", "--json", "--root", root]);
+    assert_eq!(rep.get("totalMatches").and_then(JsonVal::as_usize), Some(1));
+    let rep_hit = &rep.get("matches").and_then(JsonVal::as_arr).unwrap()[0];
+    assert_eq!(rep_hit.get("file").and_then(JsonVal::as_str), Some("src/admin.ts"));
+    assert_eq!(
+        rep_hit.get("function").and_then(JsonVal::as_str),
+        Some("runAdmin")
+    );
+
+    // 5. Batch JSONL supports `"cmd": "match"` with `"inBlastRadius"`.
+    let batch_input = "{\"id\":\"m1\",\"cmd\":\"match\",\"pattern\":\"verifyToken($TOK)\",\"inBlastRadius\":\"src/auth.ts\",\"direction\":\"upstream\",\"excludeTests\":true}\n";
+    let batch_out = run_cli_with_stdin(&["batch", "--json", "--root", root], batch_input.as_bytes());
+    assert!(batch_out.status.success());
+    let batch_json = parse_json(String::from_utf8_lossy(&batch_out.stdout).trim()).unwrap();
+    assert_eq!(batch_json.get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(batch_json.get("id").and_then(JsonVal::as_str), Some("m1"));
+    assert_eq!(
+        batch_json.get("command").and_then(JsonVal::as_str),
+        Some("match")
+    );
+    assert_eq!(
+        batch_json.get("totalMatches").and_then(JsonVal::as_usize),
+        Some(3)
+    );
+
+    // 6. Invalid pattern and flag misuse return exit code 2.
+    let bad_pat = run_cli(&["match", "$A", "--json", "--root", root]);
+    assert_eq!(bad_pat.status.code(), Some(2));
+
+    let bad_scope = run_cli(&[
+        "deps",
+        "src/auth.ts",
+        "--in-blast-radius",
+        "src/auth.ts",
+        "--root",
+        root,
+    ]);
+    assert_eq!(bad_scope.status.code(), Some(2));
+}
+
+#[test]
+fn match_json_respects_8192_byte_budget_on_many_hits() {
+    let ws = TempWorkspace::new("match-8kib-budget");
+    let mut big = String::from("export function spam() {\n");
+    for i in 0..250usize {
+        big.push_str(&format!(
+            "  trackEvent(\"event_name_{i:04}_with_extra_payload_padding\", payload_{i:04});\n"
+        ));
+    }
+    big.push_str("}\n");
+    ws.write("src/spam.ts", &big);
+    let root = ws.path().to_str().unwrap();
+
+    let (_, _) = parse_cli_json(&["build", "--json", "--root", root]);
+    let (res, raw_len) = parse_cli_json(&[
+        "match",
+        "trackEvent($NAME, $DATA)",
+        "--json",
+        "--out",
+        "reports/full-match.json",
+        "--root",
+        root,
+    ]);
+    assert!(raw_len <= MAX_OUTPUT_BYTES);
+    assert_eq!(res.get("truncated").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(res.get("totalMatches").and_then(JsonVal::as_usize), Some(250));
+    assert!(ws.path().join("reports/full-match.json").is_file());
+}
+

@@ -32,7 +32,13 @@ fn main() {
         }
         Ok(CliAction::Run(req)) => match execute_request(&req) {
             Ok(output) => {
-                println!("{output}");
+                if req.null_delim {
+                    print!("{output}");
+                } else if req.paths_only && output.is_empty() {
+                    // Emit zero bytes when no files match so `xargs` pipelines receive no empty line.
+                } else {
+                    println!("{output}");
+                }
             }
             Err(err) => {
                 emit_error_and_exit(&err, req.json || json_mode);
