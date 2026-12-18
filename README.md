@@ -4,8 +4,9 @@ Pure-Rust, zero-dependency, 25-language code dependency graph indexer, graph-sco
 
 ## Highlights
 
-- **Zero external crate dependencies** (`[dependencies]` is empty) — fast compiles, **1.05 MiB** stripped binary, zero C/FFI supply-chain surface.
+- **Zero external crate dependencies** (`[dependencies]` is empty) — fast compiles, **1.18 MiB** stripped binary, zero C/FFI supply-chain surface.
 - **25 languages:** TypeScript, JavaScript, Rust, Python, Go, Java, Kotlin, Scala, C, C++, Objective-C, C#, Swift, PHP, Ruby, Elixir, Dart, Lua, Zig, Shell, Vue/Svelte/Astro SFCs, Protobuf, and Terraform.
+- **C/C++/systems security-audit graph:** Cross-TU C/C++/ObjC (and cross-crate Rust) `calls` edges, function-pointer/dispatch-table/vtable `indirect-calls` edges, function-like `#define` macro call expansion, `#ifdef` guard tagging + `compile_commands.json` `-D`/`-I` branch pruning, C security sink taxonomy (`memory-copy`, `allocation` incl. C99 VLAs, `format-string`, `network-read`, `disk-*`, `process-exec`), C entrypoint seeding, and `taint` attacker-source-to-sink lead generation.
 - **Zero-dep multi-core scanning:** Cold builds and `match` scans automatically parallelize across CPU cores via `std::thread::scope` (configurable with `-j` / `--jobs`), producing byte-for-byte deterministic graphs across worker counts.
 - **Read-only graph-scoped structural `match`:** Comment- and string-immune, multiline-aware token pattern search with `$VAR`, `$_`, `$$$VAR`, and `$$$` metavariables, enclosing-function attribution, and native `--in-blast-radius` graph scoping.
 - **Unix & `ast-grep` composability:** `--paths-only` and `-0` / `--null` emit deduplicated relative file lists (0 bytes on empty results) ready to pipe straight into `xargs sg`, `xargs -0 rg`, or custom scripts.
@@ -33,14 +34,15 @@ cargo install --git https://github.com/openasocket/crew-graph.git --locked crew-
 crew-graph build --json
 crew-graph deps src/index.ts --json
 crew-graph rdeps src/index.ts --json
-crew-graph blast-radius src/index.ts --depth 3 --direction both --json
-crew-graph path src/index.ts src/db.ts --json
+crew-graph blast-radius src/index.ts --depth 3 --direction both --list
+crew-graph path src/index.ts src/db.ts --relation calls --json
+crew-graph path sshd-session.c:main sshkey_from_blob --json
 crew-graph outline src/index.ts --json
 crew-graph cycles --json
 crew-graph symbol MySymbol --strict --json
 crew-graph symbols --prefix My --exported-only --json
 crew-graph modules --level 2 --json
-crew-graph orphans --exclude-tests --json
+crew-graph orphans --entrypoints --json
 crew-graph dead-exports --json
 crew-graph overlap src/a.ts --vs src/b.ts --json
 crew-graph subgraph src/index.ts --depth 2 --json
@@ -49,8 +51,9 @@ crew-graph batch < queries.jsonl
 crew-graph export --format mermaid src/index.ts --depth 2
 crew-graph externals --package serde --json
 crew-graph unresolved --json
-crew-graph stores --sink disk-write --json
+crew-graph stores --sink memory-copy --json
 crew-graph dataflow execute_request --direction both --depth 3 --json
+crew-graph taint --sink memory-copy --depth 4 --json
 crew-graph match 'verifyToken($TOK)' --in-blast-radius src/auth.ts --direction upstream --json
 crew-graph stats --refresh --json
 ```
@@ -63,13 +66,13 @@ crew-graph stats --refresh --json
 | `deps <file>...` | List direct outgoing dependencies of one or more files |
 | `rdeps <file>...` | List direct incoming dependents of one or more files |
 | `blast-radius <file>...` | Compute bounded N-hop upstream/downstream impact set |
-| `path <from> <to>` | Find shortest dependency path(s) from `<from>` to `<to>` |
+| `path <from> <to>` | Find shortest file or function call path(s) from `<from>` to `<to>` (`file` or `func` / `file:func`) |
 | `outline <file>` | Show cached exports, definitions, and imports for `<file>` |
 | `cycles` | Detect circular dependencies (Tarjan SCC + self-loops) |
 | `symbol <name>` | Locate definitions, exports, and references for `<name>` |
 | `symbols` | List/search symbols by prefix, file, kind, or export status |
 | `modules` | Aggregate directory/module coupling, edges, and module cycles |
-| `orphans` | Partition zero-fan-in non-test files into entrypoints and orphans |
+| `orphans` | Partition zero-fan-in non-test files into entrypoints (`main`, fuzzers, daemons, public lib APIs) and orphans |
 | `dead-exports` | Find exported symbols with zero confirmed or cross-file references |
 | `stats` | Summarize nodes, edges, languages, cycles, and hotspots |
 | `overlap <files> --vs <files>` | Detect direct/blast-radius collisions between two file sets |
@@ -79,13 +82,18 @@ crew-graph stats --refresh --json
 | `export --format <fmt> [tgt]` | Export bounded Mermaid flowchart or Graphviz DOT diagram |
 | `externals [file]` | List external/stdlib package dependencies and importing files |
 | `unresolved [file]` | List unresolved local/relative import specifiers |
-| `stores` | List detected storage/state/network/process sinks and transitive wrappers |
+| `stores` | List detected storage/memory/allocation/format/network/process sinks and transitive wrappers |
 | `dataflow <symbol>` | Trace forward/backward cross-function dataflow around `<symbol>` |
+| `taint` | Trace attacker-source/entrypoint/dispatch-handler paths to dangerous sinks (`memory-copy`, `allocation`, `format-string`, `process-exec`, `disk-write`) |
 | `match <pattern>` | Read-only token-aware structural search (`$VAR`, `$_`, `$$$`) scoped by graph |
 
 ### Key Flags
 
 - `--refresh` — Incrementally refresh `.crew/graph.json` before running a query.
+- `--relation <rel>` — Filter traversed edges for `deps`/`rdeps`/`blast-radius`/`path`/`subgraph` (`all`\|`imports`\|`calls`\|`indirect-calls`).
+- `--list` — Print full `blast-radius` member file list in text mode.
+- `--entrypoints` — Focus `orphans` output on detected entrypoints (`main`, `LLVMFuzzerTestOneInput`, daemon loops, public library APIs).
+- `--sink <kind>` — Filter `stores` / `taint` by kind (`memory-copy`, `allocation`, `format-string`, `network-read`, `network-write`, `disk-write`, `disk-read`, `db-write`, `db-read`, `memory-store`, `process-exec`, `env-read`).
 - `--direction <dir>` — Direction for `blast-radius` / `match` (`upstream`\|`downstream`\|`both`) or `dataflow` (`in`\|`out`\|`both`).
 - `--in-blast-radius <file>` — Scope `match` strictly to `<file>` and its N-hop blast radius.
 - `-j, --jobs <n>` — Worker thread count for parallel `build` and `match` (default: auto CPU cores).

@@ -8,6 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::c_analysis::{
+    analyze_c_file_metadata, is_c_header_path, mask_inactive_preprocessor_branches, CFileMetadata,
+    CompileDatabase, FnPtrBinding, FnPtrCallArg, FnPtrSetter, IndirectCallSite, MacroCallDef,
+    StructFieldLayout,
+};
 use crate::dataflow::{
     analyze_file_dataflow, CallFlow, FlowConfidence, FlowDirection, FunctionSummary, SinkKind,
     SinkSite,
@@ -44,6 +49,10 @@ pub const GRAPH_SCHEMA: &str = "crew.code-graph.v1";
 
 /// Schema identifier written to `.crew/graph-cache.json`.
 pub const GRAPH_CACHE_SCHEMA: &str = "crew.code-graph-cache.v1";
+
+/// Internal cache payload version so schema enrichments (C sinks, fn-ptr tables, guards) trigger
+/// automatic refresh on `crew-graph build` without requiring `--force`.
+pub const GRAPH_CACHE_FORMAT_VERSION: u64 = 2;
 
 /// Default graph owner identifier when `--owner` is not supplied.
 pub const DEFAULT_OWNER: &str = "crew-graph";
@@ -230,6 +239,48 @@ pub fn resolve_worker_count(jobs: Option<usize>, work_items: usize) -> usize {
     }
 }
 
+/// Filter selecting which directed edge relations to traverse (`all`, `imports`, `calls`, `indirect-calls`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EdgeRelationFilter {
+    #[default]
+    All,
+    Imports,
+    Calls,
+    IndirectCalls,
+}
+
+impl EdgeRelationFilter {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EdgeRelationFilter::All => "all",
+            EdgeRelationFilter::Imports => "imports",
+            EdgeRelationFilter::Calls => "calls",
+            EdgeRelationFilter::IndirectCalls => "indirect-calls",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" => Some(EdgeRelationFilter::All),
+            "imports" | "import" => Some(EdgeRelationFilter::Imports),
+            "calls" | "call" => Some(EdgeRelationFilter::Calls),
+            "indirect-calls" | "indirect_calls" | "indirect" => {
+                Some(EdgeRelationFilter::IndirectCalls)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn matches(self, relation: &str) -> bool {
+        match self {
+            EdgeRelationFilter::All => true,
+            EdgeRelationFilter::Imports => relation == "imports",
+            EdgeRelationFilter::Calls => relation == "calls" || relation == "indirect-calls",
+            EdgeRelationFilter::IndirectCalls => relation == "indirect-calls",
+        }
+    }
+}
+
 /// Incremental per-file cache entry stored under `fileCache` in `graph.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedFileEntry {
@@ -239,6 +290,7 @@ pub struct CachedFileEntry {
     pub scanned: ScannedFile,
     pub functions: Vec<FunctionSummary>,
     pub sinks: Vec<SinkSite>,
+    pub c_meta: CFileMetadata,
 }
 
 /// File node with coupling and Martin instability metrics (`I = Ce / (Ca + Ce)`).
@@ -255,9 +307,13 @@ pub struct NodeRecord {
     pub exports: Vec<String>,
     pub definitions: usize,
     pub is_test: bool,
+    /// Optional top-level C/C++ `#ifdef`/`#ifndef`/`#if` guard wrapping the file (e.g. `!HAVE_STRLCPY`).
+    pub guard: Option<String>,
+    /// Optional build membership from `compile_commands.json` (`Some(true)` = compiled TU, `Some(false)` = not in compile DB).
+    pub compiled: Option<bool>,
 }
 
-/// Directed file dependency edge (`from` imports/depends on `to`).
+/// Directed file dependency edge (`from` imports/calls `to`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeRecord {
     pub from: String,
@@ -266,6 +322,8 @@ pub struct EdgeRecord {
     pub weight: usize,
     pub symbols: Vec<String>,
     pub lines: Vec<usize>,
+    /// Optional `#ifdef` guard condition on this edge or its guarded target file.
+    pub guard: Option<String>,
 }
 
 /// Concrete location of a symbol definition inside a file.
@@ -342,6 +400,7 @@ pub struct PathEdgeStep {
     pub weight: usize,
     pub symbols: Vec<String>,
     pub lines: Vec<usize>,
+    pub guard: Option<String>,
 }
 
 /// A single simple shortest dependency path from `from` to `to`.
@@ -425,6 +484,8 @@ pub struct OrphanFile {
     pub fan_out: usize,
     pub exports: usize,
     pub definitions: usize,
+    /// Optional classification reason when listed under `entrypoints` (e.g. `"main"`, `"fuzzer"`, `"daemon-loop"`, `"library-api"`, `"path"`).
+    pub entrypoint_reason: Option<String>,
 }
 
 /// Partition of `fan_in == 0` non-test files into `entrypoints` and `orphans`.
@@ -633,6 +694,64 @@ pub struct DataflowTrace {
     pub sinks: Vec<DataflowBoundary>,
     pub backward: Vec<DataflowHop>,
     pub sources: Vec<DataflowBoundary>,
+}
+
+/// Single step along a function-level call path (`caller -> callee`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionPathStep {
+    pub from_file: String,
+    pub from_function: String,
+    pub to_file: String,
+    pub to_function: String,
+    pub call_line: usize,
+    pub confidence: FlowConfidence,
+    pub indirect: bool,
+}
+
+/// Result of a function-level shortest call-path query over [`CallGraphIndex`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionPathResult {
+    pub from: String,
+    pub to: String,
+    pub from_found: bool,
+    pub to_found: bool,
+    pub found: bool,
+    pub hop_count: usize,
+    pub path: Vec<String>,
+    pub steps: Vec<FunctionPathStep>,
+}
+
+/// Single attacker-source-to-dangerous-sink lead produced by [`CodeGraph::query_taint`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaintLead {
+    pub source_file: String,
+    pub source_function: String,
+    pub source_line: usize,
+    pub source_kind: String,
+    pub source_api: String,
+    pub sink_file: String,
+    pub sink_function: Option<String>,
+    pub sink_line: usize,
+    pub sink_kind: SinkKind,
+    pub sink_api: String,
+    pub sink_detail: String,
+    pub length_from_param: bool,
+    pub source_tainted: bool,
+    pub hop: usize,
+    pub via: Vec<String>,
+    pub confidence: FlowConfidence,
+    pub guard: Option<String>,
+}
+
+/// Aggregated taint-lite security audit lead report ([`CodeGraph::query_taint`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaintReport {
+    pub filter_kind: Option<SinkKind>,
+    pub prefix: Option<String>,
+    pub max_depth: usize,
+    pub source_count: usize,
+    pub by_kind: BTreeMap<String, usize>,
+    pub leads: Vec<TaintLead>,
 }
 
 /// Complete code dependency and symbol graph persisted to `.crew/graph.json`.
@@ -999,6 +1118,7 @@ fn scan_single_file(
     file: &DiscoveredFile,
     max_file_bytes: u64,
     probe_cap: u64,
+    compile_db: &CompileDatabase,
 ) -> Result<SingleFileScanOutcome, GraphError> {
     let max_read = if file.size_bytes > max_file_bytes {
         probe_cap
@@ -1025,10 +1145,27 @@ fn scan_single_file(
         return Ok(SingleFileScanOutcome::Minified);
     }
     let stripped_embedded = strip.stripped_blobs > 0;
-    let code_src: &str = strip.code.as_ref();
+    let is_c_family = matches!(file.language, Language::C | Language::Cpp | Language::ObjC);
+    let masked_buf;
+    let code_src: &str = if is_c_family {
+        if let Some(defines) = compile_db.tu_defines.get(&file.rel_path) {
+            masked_buf = mask_inactive_preprocessor_branches(strip.code.as_ref(), defines);
+            &masked_buf
+        } else {
+            strip.code.as_ref()
+        }
+    } else {
+        strip.code.as_ref()
+    };
+
     let mut scanned = scan_source(file.language, code_src);
     normalize_scanned_file(&mut scanned);
     let dataflow = analyze_file_dataflow(&file.rel_path, file.language, code_src);
+    let c_meta = if is_c_family {
+        analyze_c_file_metadata(&file.rel_path, code_src, &dataflow.functions)
+    } else {
+        CFileMetadata::default()
+    };
 
     Ok(SingleFileScanOutcome::Indexed {
         entry: CachedFileEntry {
@@ -1038,6 +1175,7 @@ fn scan_single_file(
             scanned,
             functions: dataflow.functions,
             sinks: dataflow.sinks,
+            c_meta,
         },
         stripped_embedded,
     })
@@ -1046,7 +1184,8 @@ fn scan_single_file(
 /// Build the code graph in memory without writing `.crew/graph.json`.
 pub fn build_in_memory(root: &Path, options: BuildOptions) -> Result<CodeGraph, GraphError> {
     let resolved_root = validate_root_dir(root)?;
-    let prev_cache = if options.force {
+    let compile_db = CompileDatabase::load_from_root(&resolved_root);
+    let prev_cache = if options.force || compile_db.present {
         BTreeMap::new()
     } else {
         load_existing_file_cache(&resolved_root).unwrap_or_default()
@@ -1088,6 +1227,7 @@ pub fn build_in_memory(root: &Path, options: BuildOptions) -> Result<CodeGraph, 
                 &walk.files[orig_idx],
                 options.limits.max_file_bytes,
                 probe_cap,
+                &compile_db,
             )?;
             miss_outcomes.push((orig_idx, outcome));
         }
@@ -1097,6 +1237,7 @@ pub fn build_in_memory(root: &Path, options: BuildOptions) -> Result<CodeGraph, 
         let files_ref = &walk.files;
         let miss_ref = &miss_indices;
         let root_ref = &resolved_root;
+        let compile_db_ref = &compile_db;
         let max_file_bytes = options.limits.max_file_bytes;
 
         let worker_results: Vec<
@@ -1122,6 +1263,7 @@ pub fn build_in_memory(root: &Path, options: BuildOptions) -> Result<CodeGraph, 
                             &files_ref[orig_idx],
                             max_file_bytes,
                             probe_cap,
+                            compile_db_ref,
                         ) {
                             Ok(outcome) => local.push((orig_idx, outcome)),
                             Err(err) => {
@@ -1192,10 +1334,11 @@ pub fn build_in_memory(root: &Path, options: BuildOptions) -> Result<CodeGraph, 
     }
 
     let resolver = LocalResolver::try_from_root_and_files(&resolved_root, &retained_files)?;
-    let mut graph = CodeGraph::assemble(
+    let mut graph = CodeGraph::assemble_with_compile_db(
         &retained_files,
         file_cache,
         &resolver,
+        &compile_db,
         walk.stats,
         cache_hits,
         rescanned,
@@ -1621,8 +1764,16 @@ fn load_existing_file_cache(
             if let Ok(text) = std::str::from_utf8(&bytes) {
                 if let Ok(parsed) = parse_json(text) {
                     if parsed.get("schema").and_then(JsonVal::as_str) == Some(GRAPH_CACHE_SCHEMA) {
-                        if let Some(cache_obj) = parsed.get("fileCache").and_then(JsonVal::as_obj) {
-                            return Ok(parse_file_cache_map(cache_obj, true));
+                        let fmt_ver = parsed
+                            .get("cacheFormatVersion")
+                            .and_then(JsonVal::as_u64)
+                            .unwrap_or(1);
+                        if fmt_ver == GRAPH_CACHE_FORMAT_VERSION {
+                            if let Some(cache_obj) =
+                                parsed.get("fileCache").and_then(JsonVal::as_obj)
+                            {
+                                return Ok(parse_file_cache_map(cache_obj, true));
+                            }
                         }
                     }
                 }
@@ -1673,11 +1824,36 @@ impl CodeGraph {
         cache_hits: usize,
         rescanned: usize,
     ) -> Self {
+        Self::assemble_with_compile_db(
+            files,
+            file_cache,
+            resolver,
+            &CompileDatabase::default(),
+            walk_stats,
+            cache_hits,
+            rescanned,
+        )
+    }
+
+    /// Assemble a deterministic [`CodeGraph`] with optional `compile_commands.json` metadata,
+    /// emitting import edges plus cross-TU C/C++/ObjC (and cross-crate Rust) direct/macro/indirect
+    /// call edges and `#ifdef` guard tags.
+    pub fn assemble_with_compile_db(
+        files: &[DiscoveredFile],
+        file_cache: BTreeMap<String, CachedFileEntry>,
+        resolver: &LocalResolver,
+        compile_db: &CompileDatabase,
+        walk_stats: WalkStats,
+        cache_hits: usize,
+        rescanned: usize,
+    ) -> Self {
         #[derive(Default)]
         struct EdgeAccum {
+            relation: &'static str,
             weight: usize,
             symbols: BTreeSet<String>,
             lines: BTreeSet<usize>,
+            guard: Option<String>,
         }
 
         let mut edge_accums: BTreeMap<(String, String), EdgeAccum> = BTreeMap::new();
@@ -1723,6 +1899,7 @@ impl CodeGraph {
                     let accum = edge_accums
                         .entry((file.rel_path.clone(), target.clone()))
                         .or_default();
+                    accum.relation = "imports";
                     accum.weight += 1;
                     for sym in &spec.symbols {
                         if !sym.is_empty() {
@@ -1746,15 +1923,79 @@ impl CodeGraph {
             }
         }
 
+        // Synthesize cross-TU C/C++/ObjC (direct, macro-expanded, and P1-A indirect fn-pointer)
+        // and cross-crate Rust call edges whenever no `"imports"` edge already links `(from, to)`.
+        let synthesized = synthesize_cross_tu_call_edges(
+            files,
+            &file_cache,
+            resolver,
+            compile_db,
+            &outgoing,
+        );
+        for (from, to, is_indirect, syms, lines, guard) in synthesized {
+            if from == to {
+                continue;
+            }
+            if let Some(existing) = edge_accums.get_mut(&(from.clone(), to.clone())) {
+                if existing.relation == "imports" {
+                    // Preserve existing import edge (and exact edgeCount) while enriching symbols on C headers.
+                    for s in syms {
+                        existing.symbols.insert(s);
+                    }
+                    continue;
+                }
+                if !is_indirect {
+                    existing.relation = "calls";
+                }
+                existing.weight += lines.len().max(1);
+                existing.symbols.extend(syms);
+                existing.lines.extend(lines);
+                if existing.guard.is_none() {
+                    existing.guard = guard;
+                }
+            } else {
+                let mut sym_set = BTreeSet::new();
+                sym_set.extend(syms);
+                let mut line_set = BTreeSet::new();
+                let w = lines.len().max(1);
+                line_set.extend(lines);
+                edge_accums.insert(
+                    (from.clone(), to.clone()),
+                    EdgeAccum {
+                        relation: if is_indirect { "indirect-calls" } else { "calls" },
+                        weight: w,
+                        symbols: sym_set,
+                        lines: line_set,
+                        guard,
+                    },
+                );
+                outgoing
+                    .entry(from.clone())
+                    .or_default()
+                    .insert(to.clone());
+                incoming.entry(to).or_default().insert(from);
+            }
+        }
+
         let mut edges = Vec::with_capacity(edge_accums.len());
         for ((from, to), accum) in edge_accums {
+            let guard = accum.guard.or_else(|| {
+                file_cache
+                    .get(&to)
+                    .and_then(|c| c.c_meta.file_guard.clone())
+            });
             edges.push(EdgeRecord {
                 from,
                 to,
-                relation: "imports".to_string(),
+                relation: if accum.relation.is_empty() {
+                    "imports".to_string()
+                } else {
+                    accum.relation.to_string()
+                },
                 weight: accum.weight,
                 symbols: accum.symbols.into_iter().collect(),
                 lines: accum.lines.into_iter().collect(),
+                guard,
             });
         }
 
@@ -1769,9 +2010,19 @@ impl CodeGraph {
                 0.0
             };
 
-            let (exports, definitions) = match file_cache.get(&file.rel_path) {
-                Some(c) => (c.scanned.exports.clone(), c.scanned.definitions.len()),
-                None => (Vec::new(), 0),
+            let (exports, definitions, guard) = match file_cache.get(&file.rel_path) {
+                Some(c) => (
+                    c.scanned.exports.clone(),
+                    c.scanned.definitions.len(),
+                    c.c_meta.file_guard.clone(),
+                ),
+                None => (Vec::new(), 0, None),
+            };
+            let compiled = if matches!(file.language, Language::C | Language::Cpp | Language::ObjC)
+            {
+                compile_db.is_tu_compiled(&file.rel_path)
+            } else {
+                None
             };
 
             nodes.push(NodeRecord {
@@ -1786,6 +2037,8 @@ impl CodeGraph {
                 exports,
                 definitions,
                 is_test: is_test_path(&file.rel_path),
+                guard,
+                compiled,
             });
         }
 
@@ -2124,23 +2377,43 @@ impl CodeGraph {
         }
     }
 
-    /// Partition `fan_in == 0` non-test files into heuristic `entrypoints` vs. unreachable `orphans`.
+    /// Partition `fan_in == 0` non-test files into heuristic `entrypoints` vs. unreachable `orphans`,
+    /// recognizing path heuristics plus C/C++/systems semantic entrypoints (`main()`,
+    /// `LLVMFuzzerTestOneInput()`, daemon accept/read loops, and public library API TUs).
     pub fn find_orphans_and_entrypoints(&self) -> OrphanReport {
         let mut entrypoints = Vec::new();
         let mut orphans = Vec::new();
+
+        // Collect public header-declared symbols under `include/` for C/C++ library API seeding.
+        let mut public_header_idents: BTreeSet<&str> = BTreeSet::new();
+        for (rel, entry) in &self.file_cache {
+            if matches!(entry.language, Language::C | Language::Cpp | Language::ObjC)
+                && is_c_header_path(rel)
+                && (rel.starts_with("include/") || rel.contains("/include/"))
+            {
+                for r in &entry.scanned.references {
+                    public_header_idents.insert(r.as_str());
+                }
+                for e in &entry.scanned.exports {
+                    public_header_idents.insert(e.as_str());
+                }
+            }
+        }
 
         for node in &self.nodes {
             if node.is_test || node.fan_in != 0 {
                 continue;
             }
+            let reason = classify_entrypoint_reason(node, self.file_cache.get(&node.file), &public_header_idents);
             let record = OrphanFile {
                 file: node.file.clone(),
                 language: node.language,
                 fan_out: node.fan_out,
                 exports: node.exports.len(),
                 definitions: node.definitions,
+                entrypoint_reason: reason.map(str::to_string),
             };
-            if is_entrypoint_path(&node.file) {
+            if record.entrypoint_reason.is_some() {
                 entrypoints.push(record);
             } else {
                 orphans.push(record);
@@ -2260,10 +2533,19 @@ impl CodeGraph {
 
     /// Direct outgoing dependencies (`rel_path -> target`).
     pub fn direct_deps(&self, rel_path: &str) -> Vec<&EdgeRecord> {
+        self.direct_deps_with_relation(rel_path, EdgeRelationFilter::All)
+    }
+
+    /// Direct outgoing dependencies filtered by edge relation (`all`, `imports`, `calls`, `indirect-calls`).
+    pub fn direct_deps_with_relation(
+        &self,
+        rel_path: &str,
+        rel_filter: EdgeRelationFilter,
+    ) -> Vec<&EdgeRecord> {
         let mut out: Vec<&EdgeRecord> = self
             .edges
             .iter()
-            .filter(|e| e.from == rel_path && e.to != rel_path)
+            .filter(|e| e.from == rel_path && e.to != rel_path && rel_filter.matches(&e.relation))
             .collect();
         out.sort_by(|a, b| a.to.cmp(&b.to));
         out
@@ -2271,10 +2553,19 @@ impl CodeGraph {
 
     /// Direct incoming dependents (`source -> rel_path`).
     pub fn direct_rdeps(&self, rel_path: &str) -> Vec<&EdgeRecord> {
+        self.direct_rdeps_with_relation(rel_path, EdgeRelationFilter::All)
+    }
+
+    /// Direct incoming dependents filtered by edge relation.
+    pub fn direct_rdeps_with_relation(
+        &self,
+        rel_path: &str,
+        rel_filter: EdgeRelationFilter,
+    ) -> Vec<&EdgeRecord> {
         let mut out: Vec<&EdgeRecord> = self
             .edges
             .iter()
-            .filter(|e| e.to == rel_path && e.from != rel_path)
+            .filter(|e| e.to == rel_path && e.from != rel_path && rel_filter.matches(&e.relation))
             .collect();
         out.sort_by(|a, b| a.from.cmp(&b.from));
         out
@@ -2282,8 +2573,18 @@ impl CodeGraph {
 
     /// Bounded N-hop upstream (`rdeps` callers/importers) and downstream (`deps` callees) blast radius.
     pub fn blast_radius(&self, target_rel: &str, max_depth: usize) -> BlastRadius {
+        self.blast_radius_with_relation(target_rel, max_depth, EdgeRelationFilter::All)
+    }
+
+    /// Bounded N-hop blast radius traversing only edges matching `rel_filter`.
+    pub fn blast_radius_with_relation(
+        &self,
+        target_rel: &str,
+        max_depth: usize,
+        rel_filter: EdgeRelationFilter,
+    ) -> BlastRadius {
         let found = self.node(target_rel).is_some();
-        let (node_map, out_adj, in_adj) = self.build_adjacency_maps();
+        let (node_map, out_adj, in_adj) = self.build_adjacency_maps_filtered(rel_filter);
 
         let upstream = bfs_hops(target_rel, max_depth, &in_adj, &node_map);
         let downstream = bfs_hops(target_rel, max_depth, &out_adj, &node_map);
@@ -2300,6 +2601,16 @@ impl CodeGraph {
     /// Bounded N-hop deduplicated union of upstream and downstream hops across `targets`,
     /// preserving minimum hop distance and lexical tie-breaking on `via`.
     pub fn multi_blast_radius(&self, targets: &[String], max_depth: usize) -> MultiBlastRadius {
+        self.multi_blast_radius_with_relation(targets, max_depth, EdgeRelationFilter::All)
+    }
+
+    /// Bounded N-hop multi-target blast radius traversing only edges matching `rel_filter`.
+    pub fn multi_blast_radius_with_relation(
+        &self,
+        targets: &[String],
+        max_depth: usize,
+        rel_filter: EdgeRelationFilter,
+    ) -> MultiBlastRadius {
         let mut unique_targets: Vec<String> = Vec::with_capacity(targets.len());
         let mut seen_targets: BTreeSet<&str> = BTreeSet::new();
         for t in targets {
@@ -2319,7 +2630,7 @@ impl CodeGraph {
         }
         let found = !found_targets.is_empty();
 
-        let (node_map, out_adj, in_adj) = self.build_adjacency_maps();
+        let (node_map, out_adj, in_adj) = self.build_adjacency_maps_filtered(rel_filter);
         let seed_refs: Vec<&str> = unique_targets.iter().map(String::as_str).collect();
         let upstream = bfs_hops_multi(&seed_refs, max_depth, &in_adj, &node_map);
         let downstream = bfs_hops_multi(&seed_refs, max_depth, &out_adj, &node_map);
@@ -2338,6 +2649,17 @@ impl CodeGraph {
     /// Find up to `max_paths` simple shortest dependency paths from `from` to `to` using BFS over
     /// outgoing dependency edges (`from -> ... -> to`), ordered deterministically in lexical order.
     pub fn shortest_path(&self, from: &str, to: &str, max_paths: usize) -> PathQueryResult {
+        self.shortest_path_with_relation(from, to, max_paths, EdgeRelationFilter::All)
+    }
+
+    /// Find up to `max_paths` simple shortest dependency paths filtered by `rel_filter`.
+    pub fn shortest_path_with_relation(
+        &self,
+        from: &str,
+        to: &str,
+        max_paths: usize,
+        rel_filter: EdgeRelationFilter,
+    ) -> PathQueryResult {
         const MAX_ENUMERATED_PATHS: usize = 128;
         let limit = max_paths.clamp(1, MAX_ENUMERATED_PATHS);
         let from_found = self.node(from).is_some();
@@ -2382,7 +2704,7 @@ impl CodeGraph {
         let mut out_adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         let mut edge_map: BTreeMap<(&str, &str), &EdgeRecord> = BTreeMap::new();
         for edge in &self.edges {
-            if edge.from == edge.to {
+            if edge.from == edge.to || !rel_filter.matches(&edge.relation) {
                 continue;
             }
             out_adj
@@ -2486,6 +2808,7 @@ impl CodeGraph {
                     weight: edge.weight,
                     symbols: edge.symbols.clone(),
                     lines: edge.lines.clone(),
+                    guard: edge.guard.clone(),
                 },
                 None => PathEdgeStep {
                     from: u.to_string(),
@@ -2494,6 +2817,7 @@ impl CodeGraph {
                     weight: 1,
                     symbols: Vec::new(),
                     lines: Vec::new(),
+                    guard: None,
                 },
             }
         };
@@ -2708,6 +3032,16 @@ impl CodeGraph {
     /// Extract the bounded `max_depth`-hop neighborhood around `seed_files`, returning its
     /// `nodes`, `internal_edges`, `boundary_inbound` callers, and `boundary_outbound` dependencies.
     pub fn extract_subgraph(&self, seed_files: &[String], max_depth: usize) -> SubgraphReport {
+        self.extract_subgraph_with_relation(seed_files, max_depth, EdgeRelationFilter::All)
+    }
+
+    /// Extract the bounded `max_depth`-hop neighborhood restricted to edges matching `rel_filter`.
+    pub fn extract_subgraph_with_relation(
+        &self,
+        seed_files: &[String],
+        max_depth: usize,
+        rel_filter: EdgeRelationFilter,
+    ) -> SubgraphReport {
         let unique_seeds = dedup_normalized_paths(seed_files);
         let mut found_seeds = Vec::new();
         let mut missing_seeds = Vec::new();
@@ -2722,7 +3056,7 @@ impl CodeGraph {
 
         let mut slice_set: BTreeSet<String> = found_seeds.iter().cloned().collect();
         if max_depth > 0 && !found_seeds.is_empty() {
-            let br = self.multi_blast_radius(&found_seeds, max_depth);
+            let br = self.multi_blast_radius_with_relation(&found_seeds, max_depth, rel_filter);
             for h in br.upstream {
                 slice_set.insert(h.file);
             }
@@ -2742,6 +3076,9 @@ impl CodeGraph {
         let mut boundary_outbound = Vec::new();
 
         for edge in &self.edges {
+            if !rel_filter.matches(&edge.relation) {
+                continue;
+            }
             let from_in = slice_set.contains(&edge.from);
             let to_in = slice_set.contains(&edge.to);
             match (from_in, to_in) {
@@ -3272,12 +3609,391 @@ impl CodeGraph {
         }
     }
 
+    /// Find shortest call path between two functions (`func` or `file:func`) over [`CallGraphIndex`]
+    /// including cross-TU calls, macro expansions, and indirect fn-pointer/vtable dispatch edges.
+    pub fn shortest_function_path(
+        &self,
+        from_query: &str,
+        to_query: &str,
+    ) -> FunctionPathResult {
+        let cg = self.build_call_graph_index();
+        let match_query = |q: &str| -> Vec<usize> {
+            let (file_opt, fn_name) = match q.rsplit_once(':') {
+                Some((f, n)) if !f.is_empty() && !n.is_empty() => (
+                    Some(normalize_rel_path(f).unwrap_or_else(|_| f.replace('\\', "/"))),
+                    n,
+                ),
+                _ => (None, q.trim()),
+            };
+            cg.funcs
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| {
+                    f.name == fn_name
+                        && file_opt.as_deref().is_none_or(|wf| f.file == wf)
+                })
+                .map(|(idx, _)| idx)
+                .collect()
+        };
+
+        let start_nodes = match_query(from_query);
+        let goal_set: BTreeSet<usize> = match_query(to_query).into_iter().collect();
+        let from_found = !start_nodes.is_empty();
+        let to_found = !goal_set.is_empty();
+
+        if !from_found || !to_found {
+            return FunctionPathResult {
+                from: from_query.to_string(),
+                to: to_query.to_string(),
+                from_found,
+                to_found,
+                found: false,
+                hop_count: 0,
+                path: Vec::new(),
+                steps: Vec::new(),
+            };
+        }
+
+        for &s in &start_nodes {
+            if goal_set.contains(&s) {
+                let f = cg.funcs[s];
+                return FunctionPathResult {
+                    from: from_query.to_string(),
+                    to: to_query.to_string(),
+                    from_found,
+                    to_found,
+                    found: true,
+                    hop_count: 0,
+                    path: vec![format!("{}:{}", f.file, f.name)],
+                    steps: Vec::new(),
+                };
+            }
+        }
+
+        // Deterministic BFS from `start_nodes` to first hit in `goal_set`.
+        let mut parent: BTreeMap<usize, (usize, ResolvedCallEdge)> = BTreeMap::new();
+        let mut visited: BTreeSet<usize> = start_nodes.iter().copied().collect();
+        let mut frontier: Vec<usize> = start_nodes;
+        let mut reached: Option<usize> = None;
+
+        while !frontier.is_empty() && reached.is_none() {
+            let mut next_frontier = Vec::new();
+            for cur in frontier {
+                let Some(edges) = cg.outgoing.get(&cur) else {
+                    continue;
+                };
+                for edge in edges {
+                    if !visited.insert(edge.callee_idx) {
+                        continue;
+                    }
+                    parent.insert(edge.callee_idx, (cur, edge.clone()));
+                    if goal_set.contains(&edge.callee_idx) {
+                        reached = Some(edge.callee_idx);
+                        break;
+                    }
+                    next_frontier.push(edge.callee_idx);
+                }
+                if reached.is_some() {
+                    break;
+                }
+            }
+            frontier = next_frontier;
+        }
+
+        let Some(goal_idx) = reached else {
+            return FunctionPathResult {
+                from: from_query.to_string(),
+                to: to_query.to_string(),
+                from_found,
+                to_found,
+                found: false,
+                hop_count: 0,
+                path: Vec::new(),
+                steps: Vec::new(),
+            };
+        };
+
+        let mut rev_steps = Vec::new();
+        let mut rev_nodes = vec![format!("{}:{}", cg.funcs[goal_idx].file, cg.funcs[goal_idx].name)];
+        let mut cursor = goal_idx;
+        while let Some((prev_idx, edge)) = parent.get(&cursor) {
+            let from_f = cg.funcs[*prev_idx];
+            let to_f = cg.funcs[cursor];
+            rev_nodes.push(format!("{}:{}", from_f.file, from_f.name));
+            rev_steps.push(FunctionPathStep {
+                from_file: from_f.file.clone(),
+                from_function: from_f.name.clone(),
+                to_file: to_f.file.clone(),
+                to_function: to_f.name.clone(),
+                call_line: edge.call_line,
+                confidence: edge.confidence,
+                indirect: edge.indirect,
+            });
+            cursor = *prev_idx;
+        }
+        rev_nodes.reverse();
+        rev_steps.reverse();
+
+        FunctionPathResult {
+            from: from_query.to_string(),
+            to: to_query.to_string(),
+            from_found,
+            to_found,
+            found: true,
+            hop_count: rev_steps.len(),
+            path: rev_nodes,
+            steps: rev_steps,
+        }
+    }
+
+    /// Taint-lite security audit lead generator (P3): seed from `network-read` sites, indirect
+    /// dispatch handlers, and C/systems entrypoints (`main`, `LLVMFuzzerTestOneInput`), then trace
+    /// forward over [`CallGraphIndex`] to security sinks (`memory-copy`, `allocation`, `format-string`,
+    /// `process-exec`, `disk-write`), ranking param/source-tainted lengths first.
+    pub fn query_taint(
+        &self,
+        filter_kind: Option<SinkKind>,
+        prefix: Option<&str>,
+        max_depth: usize,
+    ) -> TaintReport {
+        let clean_prefix = normalize_optional_prefix(prefix);
+        let effective_depth = max_depth.clamp(1, MAX_DATAFLOW_DEPTH);
+        let cg = self.build_call_graph_index();
+
+        // Collect all indirect-call targets so dispatch handlers (e.g. `recv_msg_*`, `input_*`) are seeded.
+        let mut dispatch_targets: BTreeSet<usize> = BTreeSet::new();
+        for edges in cg.outgoing.values() {
+            for e in edges {
+                if e.indirect {
+                    dispatch_targets.insert(e.callee_idx);
+                }
+            }
+        }
+
+        // Seed tuples: `(fn_idx, source_kind, source_api, source_line)`
+        let mut seeds: Vec<(usize, &'static str, String, usize)> = Vec::new();
+        let mut seen_seed_fn: BTreeSet<(usize, &'static str)> = BTreeSet::new();
+
+        for (idx, f) in cg.funcs.iter().enumerate() {
+            if is_test_path(&f.file) {
+                continue;
+            }
+            // 1. Direct network-read source inside the function
+            for s in &f.sinks {
+                if s.kind == SinkKind::NetworkRead && seen_seed_fn.insert((idx, "network-read")) {
+                    seeds.push((idx, "network-read", s.api.clone(), s.line));
+                }
+            }
+            // 2. Indirect dispatch handler (attacker packet/filter handler)
+            if dispatch_targets.contains(&idx) && seen_seed_fn.insert((idx, "dispatch-handler")) {
+                seeds.push((idx, "dispatch-handler", f.name.clone(), f.line));
+            }
+            // 3. Explicit binary/fuzzer entrypoint
+            if matches!(
+                f.name.as_str(),
+                "main" | "wmain" | "dropbear_main" | "LLVMFuzzerTestOneInput"
+            ) && seen_seed_fn.insert((idx, "entrypoint"))
+            {
+                seeds.push((idx, "entrypoint", f.name.clone(), f.line));
+            }
+        }
+
+        let mut leads: Vec<TaintLead> = Vec::new();
+        let mut seen_lead: BTreeSet<(String, usize, SinkKind, String, String)> = BTreeSet::new();
+
+        for &(seed_idx, src_kind, ref src_api, src_line) in &seeds {
+            let src_fn = cg.funcs[seed_idx];
+            if let Some(ref pref) = clean_prefix {
+                // Allow tracing from anywhere if sink matches prefix, or source matches prefix
+                let _ = pref;
+            }
+
+            #[derive(Clone)]
+            struct State {
+                fn_idx: usize,
+                hop: usize,
+                via: Vec<String>,
+                conf: FlowConfidence,
+                tainted_params: Option<BTreeSet<usize>>,
+            }
+
+            let mut visited: BTreeSet<usize> = BTreeSet::new();
+            visited.insert(seed_idx);
+            let mut frontier = vec![State {
+                fn_idx: seed_idx,
+                hop: 0,
+                via: vec![src_fn.name.clone()],
+                conf: FlowConfidence::Direct,
+                tainted_params: if src_fn.params.is_empty() {
+                    None
+                } else {
+                    Some((0..src_fn.params.len()).collect())
+                },
+            }];
+
+            while !frontier.is_empty() {
+                let mut next_frontier = Vec::new();
+                for cur in &frontier {
+                    let cur_fn = cg.funcs[cur.fn_idx];
+                    for sink in &cur_fn.sinks {
+                        let matches_kind = match filter_kind {
+                            Some(want) => sink.kind == want,
+                            None => sink.kind.is_security_sink(),
+                        };
+                        if !matches_kind {
+                            continue;
+                        }
+                        if let Some(ref pref) = clean_prefix {
+                            if !path_matches_prefix(&sink.file, pref)
+                                && !path_matches_prefix(&src_fn.file, pref)
+                            {
+                                continue;
+                            }
+                        }
+                        // At hop 0 for `entrypoint`/`dispatch-handler`, only emit sinks with
+                        // parameter-derived or source-tainted args (or direct `network-read` functions).
+                        let param_overlap = match &cur.tainted_params {
+                            None => sink.length_from_param,
+                            Some(active) => sink
+                                .tainted_args
+                                .iter()
+                                .any(|&(_, p)| active.contains(&p))
+                                || sink.length_from_param,
+                        };
+                        if !sink.source_tainted
+                            && !param_overlap
+                            && src_kind != "network-read"
+                            && cur.hop > 0
+                        {
+                            continue;
+                        }
+                        if cur.hop == 0
+                            && src_kind == "entrypoint"
+                            && !sink.source_tainted
+                            && !sink.length_from_param
+                        {
+                            continue;
+                        }
+
+                        let key = (
+                            sink.file.clone(),
+                            sink.line,
+                            sink.kind,
+                            sink.api.clone(),
+                            src_fn.name.clone(),
+                        );
+                        if !seen_lead.insert(key) {
+                            continue;
+                        }
+                        let lead_conf = cur.conf.compose(sink.confidence);
+                        leads.push(TaintLead {
+                            source_file: src_fn.file.clone(),
+                            source_function: src_fn.name.clone(),
+                            source_line: src_line,
+                            source_kind: src_kind.to_string(),
+                            source_api: src_api.clone(),
+                            sink_file: sink.file.clone(),
+                            sink_function: sink.function.clone(),
+                            sink_line: sink.line,
+                            sink_kind: sink.kind,
+                            sink_api: sink.api.clone(),
+                            sink_detail: sink.detail.clone(),
+                            length_from_param: sink.length_from_param || param_overlap,
+                            source_tainted: sink.source_tainted || src_kind == "network-read",
+                            hop: cur.hop,
+                            via: cur.via.clone(),
+                            confidence: lead_conf,
+                            guard: sink.guard.clone(),
+                        });
+                    }
+
+                    if cur.hop >= effective_depth {
+                        continue;
+                    }
+                    let Some(out_edges) = cg.outgoing.get(&cur.fn_idx) else {
+                        continue;
+                    };
+                    for edge in out_edges {
+                        if !visited.insert(edge.callee_idx) {
+                            continue;
+                        }
+                        let mut next_tainted: BTreeSet<usize> = BTreeSet::new();
+                        for &(arg_i, param_j) in &edge.arg_param_indices {
+                            if cur
+                                .tainted_params
+                                .as_ref()
+                                .is_none_or(|act| act.contains(&param_j))
+                            {
+                                next_tainted.insert(arg_i);
+                            }
+                        }
+                        let callee_fn = cg.funcs[edge.callee_idx];
+                        let mut next_via = cur.via.clone();
+                        next_via.push(callee_fn.name.clone());
+                        next_frontier.push(State {
+                            fn_idx: edge.callee_idx,
+                            hop: cur.hop + 1,
+                            via: next_via,
+                            conf: cur.conf.compose(edge.confidence),
+                            tainted_params: if next_tainted.is_empty() {
+                                None
+                            } else {
+                                Some(next_tainted)
+                            },
+                        });
+                    }
+                }
+                frontier = next_frontier;
+            }
+        }
+
+        // Rank strongest taint leads first: source_tainted + length_from_param -> shortest hop -> deterministic path/line.
+        leads.sort_by(|a, b| {
+            let score = |l: &TaintLead| -> u8 {
+                let mut s = 0u8;
+                if l.source_tainted {
+                    s += 4;
+                }
+                if l.length_from_param {
+                    s += 2;
+                }
+                if l.source_kind == "network-read" {
+                    s += 1;
+                }
+                s
+            };
+            score(b)
+                .cmp(&score(a))
+                .then_with(|| a.hop.cmp(&b.hop))
+                .then_with(|| a.confidence.cmp(&b.confidence))
+                .then_with(|| a.sink_file.cmp(&b.sink_file))
+                .then_with(|| a.sink_line.cmp(&b.sink_line))
+                .then_with(|| a.sink_api.cmp(&b.sink_api))
+                .then_with(|| a.source_function.cmp(&b.source_function))
+        });
+
+        let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
+        for l in &leads {
+            *by_kind.entry(l.sink_kind.as_str().to_string()).or_insert(0) += 1;
+        }
+
+        TaintReport {
+            filter_kind,
+            prefix: clean_prefix,
+            max_depth: effective_depth,
+            source_count: seeds.len(),
+            by_kind,
+            leads,
+        }
+    }
+
     fn build_call_graph_index(&self) -> CallGraphIndex<'_> {
         build_call_graph_index(self)
     }
 
-    fn build_adjacency_maps(
+    fn build_adjacency_maps_filtered(
         &self,
+        rel_filter: EdgeRelationFilter,
     ) -> (
         BTreeMap<&str, &NodeRecord>,
         BTreeMap<&str, Vec<&str>>,
@@ -3289,7 +4005,7 @@ impl CodeGraph {
         let mut out_adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         let mut in_adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for edge in &self.edges {
-            if edge.from == edge.to {
+            if edge.from == edge.to || !rel_filter.matches(&edge.relation) {
                 continue;
             }
             out_adj
@@ -3323,6 +4039,10 @@ impl CodeGraph {
         let mut root_map = BTreeMap::new();
         root_map.insert("schema".to_string(), JsonVal::from(GRAPH_CACHE_SCHEMA));
         root_map.insert("version".to_string(), JsonVal::from(self.version.as_str()));
+        root_map.insert(
+            "cacheFormatVersion".to_string(),
+            JsonVal::from(GRAPH_CACHE_FORMAT_VERSION),
+        );
         root_map.insert("builtAt".to_string(), JsonVal::from(self.built_at));
         root_map.insert("fileCache".to_string(), JsonVal::Obj(cache_map));
         JsonVal::Obj(root_map)
@@ -3350,6 +4070,12 @@ impl CodeGraph {
                 );
                 m.insert("definitions".to_string(), JsonVal::from(n.definitions));
                 m.insert("isTest".to_string(), JsonVal::from(n.is_test));
+                if let Some(ref g) = n.guard {
+                    m.insert("guard".to_string(), JsonVal::from(g.as_str()));
+                }
+                if let Some(c) = n.compiled {
+                    m.insert("compiled".to_string(), JsonVal::from(c));
+                }
                 JsonVal::Obj(m)
             })
             .collect();
@@ -3376,6 +4102,9 @@ impl CodeGraph {
                     "lines".to_string(),
                     JsonVal::Arr(e.lines.iter().map(|&l| JsonVal::from(l)).collect()),
                 );
+                if let Some(ref g) = e.guard {
+                    m.insert("guard".to_string(), JsonVal::from(g.as_str()));
+                }
                 JsonVal::Obj(m)
             })
             .collect();
@@ -3569,6 +4298,12 @@ impl CodeGraph {
                     .and_then(JsonVal::as_usize)
                     .unwrap_or(0),
                 is_test,
+                guard: nobj
+                    .get("guard")
+                    .and_then(JsonVal::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                compiled: nobj.get("compiled").and_then(JsonVal::as_bool),
             });
         }
         nodes.sort_by(|a, b| a.file.cmp(&b.file));
@@ -3630,6 +4365,11 @@ impl CodeGraph {
                 weight: eobj.get("weight").and_then(JsonVal::as_usize).unwrap_or(1),
                 symbols: edge_symbols,
                 lines: edge_lines,
+                guard: eobj
+                    .get("guard")
+                    .and_then(JsonVal::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
             });
         }
         edges.sort_by(|a, b| a.from.cmp(&b.from).then_with(|| a.to.cmp(&b.to)));
@@ -4346,7 +5086,294 @@ fn cached_file_entry_to_json(entry: &CachedFileEntry) -> JsonVal {
     m.insert("references".to_string(), JsonVal::Arr(refs));
     m.insert("functions".to_string(), JsonVal::Arr(functions));
     m.insert("sinks".to_string(), JsonVal::Arr(sinks));
+    if !entry.c_meta.is_empty() {
+        m.insert("c_meta".to_string(), c_meta_to_json(&entry.c_meta));
+    }
     JsonVal::Obj(m)
+}
+
+fn c_meta_to_json(meta: &CFileMetadata) -> JsonVal {
+    let mut m = BTreeMap::new();
+    if let Some(ref g) = meta.file_guard {
+        m.insert("file_guard".to_string(), JsonVal::from(g.as_str()));
+    }
+    if !meta.macros.is_empty() {
+        m.insert(
+            "macros".to_string(),
+            JsonVal::Arr(
+                meta.macros
+                    .iter()
+                    .map(|mc| {
+                        let mut o = BTreeMap::new();
+                        o.insert("name".to_string(), JsonVal::from(mc.name.as_str()));
+                        o.insert("line".to_string(), JsonVal::from(mc.line));
+                        o.insert(
+                            "callees".to_string(),
+                            JsonVal::Arr(
+                                mc.callees.iter().map(|c| JsonVal::from(c.as_str())).collect(),
+                            ),
+                        );
+                        JsonVal::Obj(o)
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    if !meta.struct_layouts.is_empty() {
+        m.insert(
+            "struct_layouts".to_string(),
+            JsonVal::Arr(
+                meta.struct_layouts
+                    .iter()
+                    .map(|sl| {
+                        let mut o = BTreeMap::new();
+                        o.insert("name".to_string(), JsonVal::from(sl.name.as_str()));
+                        o.insert(
+                            "fields".to_string(),
+                            JsonVal::Arr(
+                                sl.fields.iter().map(|f| JsonVal::from(f.as_str())).collect(),
+                            ),
+                        );
+                        JsonVal::Obj(o)
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    if !meta.fn_ptr_bindings.is_empty() {
+        m.insert(
+            "fn_ptr_bindings".to_string(),
+            JsonVal::Arr(
+                meta.fn_ptr_bindings
+                    .iter()
+                    .map(|b| {
+                        let mut o = BTreeMap::new();
+                        o.insert("target_fn".to_string(), JsonVal::from(b.target_fn.as_str()));
+                        if !b.field_or_table.is_empty() {
+                            o.insert(
+                                "field_or_table".to_string(),
+                                JsonVal::from(b.field_or_table.as_str()),
+                            );
+                        }
+                        if let Some(ref st) = b.struct_type {
+                            o.insert("struct_type".to_string(), JsonVal::from(st.as_str()));
+                        }
+                        if let Some(fi) = b.field_index {
+                            o.insert("field_index".to_string(), JsonVal::from(fi));
+                        }
+                        o.insert("line".to_string(), JsonVal::from(b.line));
+                        JsonVal::Obj(o)
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    if !meta.fn_ptr_setters.is_empty() {
+        m.insert(
+            "fn_ptr_setters".to_string(),
+            JsonVal::Arr(
+                meta.fn_ptr_setters
+                    .iter()
+                    .map(|s| {
+                        let mut o = BTreeMap::new();
+                        o.insert("setter_fn".to_string(), JsonVal::from(s.setter_fn.as_str()));
+                        o.insert("param_index".to_string(), JsonVal::from(s.param_index));
+                        o.insert(
+                            "field_or_table".to_string(),
+                            JsonVal::from(s.field_or_table.as_str()),
+                        );
+                        JsonVal::Obj(o)
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    if !meta.fn_ptr_call_args.is_empty() {
+        m.insert(
+            "fn_ptr_call_args".to_string(),
+            JsonVal::Arr(
+                meta.fn_ptr_call_args
+                    .iter()
+                    .map(|ca| {
+                        let mut o = BTreeMap::new();
+                        o.insert("callee".to_string(), JsonVal::from(ca.callee.as_str()));
+                        o.insert("arg_index".to_string(), JsonVal::from(ca.arg_index));
+                        o.insert("fn_arg".to_string(), JsonVal::from(ca.fn_arg.as_str()));
+                        o.insert("line".to_string(), JsonVal::from(ca.line));
+                        JsonVal::Obj(o)
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    if !meta.indirect_calls.is_empty() {
+        m.insert(
+            "indirect_calls".to_string(),
+            JsonVal::Arr(
+                meta.indirect_calls
+                    .iter()
+                    .map(|ic| {
+                        let mut o = BTreeMap::new();
+                        o.insert("caller_fn".to_string(), JsonVal::from(ic.caller_fn.as_str()));
+                        o.insert(
+                            "field_or_table".to_string(),
+                            JsonVal::from(ic.field_or_table.as_str()),
+                        );
+                        o.insert("line".to_string(), JsonVal::from(ic.line));
+                        JsonVal::Obj(o)
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    JsonVal::Obj(m)
+}
+
+fn parse_c_meta(val: &JsonVal) -> CFileMetadata {
+    let Some(obj) = val.as_obj() else {
+        return CFileMetadata::default();
+    };
+    let file_guard = obj
+        .get("file_guard")
+        .and_then(JsonVal::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let macros = obj
+        .get("macros")
+        .and_then(JsonVal::as_arr)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    let o = v.as_obj()?;
+                    let name = o.get("name")?.as_str()?.to_string();
+                    let line = o.get("line").and_then(JsonVal::as_usize).unwrap_or(1);
+                    let callees = o
+                        .get("callees")
+                        .and_then(JsonVal::as_arr)
+                        .map(|ca| {
+                            ca.iter()
+                                .filter_map(JsonVal::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(MacroCallDef { name, line, callees })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let struct_layouts = obj
+        .get("struct_layouts")
+        .and_then(JsonVal::as_arr)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    let o = v.as_obj()?;
+                    let name = o.get("name")?.as_str()?.to_string();
+                    let fields = o
+                        .get("fields")
+                        .and_then(JsonVal::as_arr)
+                        .map(|fa| {
+                            fa.iter()
+                                .filter_map(JsonVal::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(StructFieldLayout { name, fields })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let fn_ptr_bindings = obj
+        .get("fn_ptr_bindings")
+        .and_then(JsonVal::as_arr)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    let o = v.as_obj()?;
+                    let target_fn = o.get("target_fn")?.as_str()?.to_string();
+                    let field_or_table = o
+                        .get("field_or_table")
+                        .and_then(JsonVal::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let struct_type = o
+                        .get("struct_type")
+                        .and_then(JsonVal::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let field_index = o.get("field_index").and_then(JsonVal::as_usize);
+                    let line = o.get("line").and_then(JsonVal::as_usize).unwrap_or(1);
+                    Some(FnPtrBinding {
+                        target_fn,
+                        field_or_table,
+                        struct_type,
+                        field_index,
+                        line,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let fn_ptr_setters = obj
+        .get("fn_ptr_setters")
+        .and_then(JsonVal::as_arr)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    let o = v.as_obj()?;
+                    Some(FnPtrSetter {
+                        setter_fn: o.get("setter_fn")?.as_str()?.to_string(),
+                        param_index: o.get("param_index")?.as_usize()?,
+                        field_or_table: o.get("field_or_table")?.as_str()?.to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let fn_ptr_call_args = obj
+        .get("fn_ptr_call_args")
+        .and_then(JsonVal::as_arr)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    let o = v.as_obj()?;
+                    Some(FnPtrCallArg {
+                        callee: o.get("callee")?.as_str()?.to_string(),
+                        arg_index: o.get("arg_index")?.as_usize()?,
+                        fn_arg: o.get("fn_arg")?.as_str()?.to_string(),
+                        line: o.get("line").and_then(JsonVal::as_usize).unwrap_or(1),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let indirect_calls = obj
+        .get("indirect_calls")
+        .and_then(JsonVal::as_arr)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    let o = v.as_obj()?;
+                    Some(IndirectCallSite {
+                        caller_fn: o.get("caller_fn")?.as_str()?.to_string(),
+                        field_or_table: o.get("field_or_table")?.as_str()?.to_string(),
+                        line: o.get("line").and_then(JsonVal::as_usize).unwrap_or(1),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    CFileMetadata {
+        file_guard,
+        macros,
+        struct_layouts,
+        fn_ptr_bindings,
+        fn_ptr_setters,
+        fn_ptr_call_args,
+        indirect_calls,
+    }
 }
 
 fn sink_site_to_json(site: &SinkSite) -> JsonVal {
@@ -4362,6 +5389,26 @@ fn sink_site_to_json(site: &SinkSite) -> JsonVal {
         JsonVal::from(site.confidence.as_str()),
     );
     m.insert("detail".to_string(), JsonVal::from(site.detail.as_str()));
+    if let Some(ref g) = site.guard {
+        m.insert("guard".to_string(), JsonVal::from(g.as_str()));
+    }
+    if site.length_from_param {
+        m.insert("length_from_param".to_string(), JsonVal::from(true));
+    }
+    if site.source_tainted {
+        m.insert("source_tainted".to_string(), JsonVal::from(true));
+    }
+    if !site.tainted_args.is_empty() {
+        m.insert(
+            "tainted_args".to_string(),
+            JsonVal::Arr(
+                site.tainted_args
+                    .iter()
+                    .map(|&(a, p)| JsonVal::Arr(vec![JsonVal::from(a), JsonVal::from(p)]))
+                    .collect(),
+            ),
+        );
+    }
     JsonVal::Obj(m)
 }
 
@@ -4390,6 +5437,37 @@ fn parse_sink_site(rel_path: &str, val: &JsonVal) -> Option<SinkSite> {
         .and_then(JsonVal::as_str)
         .unwrap_or("")
         .to_string();
+    let guard = obj
+        .get("guard")
+        .and_then(JsonVal::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let length_from_param = obj
+        .get("length_from_param")
+        .or_else(|| obj.get("lengthFromParam"))
+        .and_then(JsonVal::as_bool)
+        .unwrap_or(false);
+    let source_tainted = obj
+        .get("source_tainted")
+        .or_else(|| obj.get("sourceTainted"))
+        .and_then(JsonVal::as_bool)
+        .unwrap_or(false);
+    let mut tainted_args = Vec::new();
+    if let Some(tarr) = obj
+        .get("tainted_args")
+        .or_else(|| obj.get("taintedArgs"))
+        .and_then(JsonVal::as_arr)
+    {
+        for pair in tarr {
+            if let Some(items) = pair.as_arr() {
+                if items.len() == 2 {
+                    if let (Some(a), Some(p)) = (items[0].as_usize(), items[1].as_usize()) {
+                        tainted_args.push((a, p));
+                    }
+                }
+            }
+        }
+    }
 
     Some(SinkSite {
         file,
@@ -4399,6 +5477,10 @@ fn parse_sink_site(rel_path: &str, val: &JsonVal) -> Option<SinkSite> {
         api,
         confidence,
         detail,
+        guard,
+        length_from_param,
+        source_tainted,
+        tainted_args,
     })
 }
 
@@ -4468,6 +5550,12 @@ fn function_summary_to_json(summary: &FunctionSummary) -> JsonVal {
                     .collect(),
             ),
         );
+    }
+    if !summary.exported {
+        m.insert("exported".to_string(), JsonVal::from(false));
+    }
+    if let Some(ref g) = summary.guard {
+        m.insert("guard".to_string(), JsonVal::from(g.as_str()));
     }
     JsonVal::Obj(m)
 }
@@ -4565,6 +5653,16 @@ fn parse_function_summary(rel_path: &str, val: &JsonVal) -> Option<FunctionSumma
         })
         .unwrap_or_default();
 
+    let exported = obj
+        .get("exported")
+        .and_then(JsonVal::as_bool)
+        .unwrap_or(true);
+    let guard = obj
+        .get("guard")
+        .and_then(JsonVal::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     Some(FunctionSummary {
         file,
         name,
@@ -4575,6 +5673,8 @@ fn parse_function_summary(rel_path: &str, val: &JsonVal) -> Option<FunctionSumma
         sinks,
         returns_params,
         mutates_state,
+        exported,
+        guard,
     })
 }
 
@@ -4688,6 +5788,11 @@ fn parse_cached_file_entry(rel_path: &str, val: &JsonVal) -> Option<CachedFileEn
         })
         .unwrap_or_default();
 
+    let c_meta = obj
+        .get("c_meta")
+        .map(parse_c_meta)
+        .unwrap_or_default();
+
     Some(CachedFileEntry {
         mtime_secs,
         size_bytes,
@@ -4700,6 +5805,7 @@ fn parse_cached_file_entry(rel_path: &str, val: &JsonVal) -> Option<CachedFileEn
         },
         functions,
         sinks,
+        c_meta,
     })
 }
 
@@ -4710,6 +5816,7 @@ struct ResolvedCallEdge {
     call_line: usize,
     arg_param_indices: Vec<(usize, usize)>,
     confidence: FlowConfidence,
+    indirect: bool,
 }
 
 struct CallGraphIndex<'a> {
@@ -4975,16 +6082,710 @@ fn build_call_graph_index(graph: &CodeGraph) -> CallGraphIndex<'_> {
                 call_line,
                 arg_param_indices,
                 confidence,
+                indirect: false,
             };
             outgoing.entry(caller_idx).or_default().push(edge.clone());
             incoming.entry(callee_idx).or_default().push(edge);
         }
     }
 
+    // Wire C/C++/ObjC function-like macro expansions and P1-A indirect fn-pointer/vtable edges into CallGraphIndex.
+    augment_call_graph_with_c_macros_and_indirect_calls(
+        graph,
+        &funcs,
+        &by_file_name,
+        &by_name,
+        &mut outgoing,
+        &mut incoming,
+    );
+
     CallGraphIndex {
         funcs,
         outgoing,
         incoming,
+    }
+}
+
+fn is_c_family_lang(lang: Language) -> bool {
+    matches!(lang, Language::C | Language::Cpp | Language::ObjC)
+}
+
+fn is_compat_or_vendor_path(rel_path: &str) -> bool {
+    rel_path.starts_with("openbsd-compat/")
+        || rel_path.contains("/openbsd-compat/")
+        || rel_path.starts_with("compat/")
+        || rel_path.contains("/compat/")
+}
+
+fn file_stem_lower(rel_path: &str) -> String {
+    let base = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let stem = base.rsplit_once('.').map_or(base, |(s, _)| s);
+    stem.to_ascii_lowercase()
+}
+
+/// Classify why a `fan_in == 0` non-test file should be treated as an entrypoint (P2).
+fn classify_entrypoint_reason(
+    node: &NodeRecord,
+    cached: Option<&CachedFileEntry>,
+    public_header_idents: &BTreeSet<&str>,
+) -> Option<&'static str> {
+    if is_entrypoint_path(&node.file) {
+        return Some("path");
+    }
+    let Some(entry) = cached else {
+        return None;
+    };
+    let is_c = is_c_family_lang(node.language);
+
+    // Explicit program / fuzzer entrypoints across languages (safe on non-C repos too).
+    for f in &entry.functions {
+        match f.name.as_str() {
+            "LLVMFuzzerTestOneInput" | "FuzzTest" => return Some("fuzzer"),
+            "main" | "wmain" | "WinMain" | "DllMain" | "dropbear_main" if is_c => {
+                return Some("main")
+            }
+            _ => {}
+        }
+    }
+    if is_c {
+        for d in &entry.scanned.definitions {
+            match d.name.as_str() {
+                "LLVMFuzzerTestOneInput" | "FuzzTest" => return Some("fuzzer"),
+                "main" | "wmain" | "WinMain" | "DllMain" | "dropbear_main" => return Some("main"),
+                _ => {}
+            }
+        }
+    }
+
+    if !is_c || is_c_header_path(&node.file) {
+        return None;
+    }
+
+    // Daemon accept/listen/event loop with network reads.
+    let has_accept_or_listen = entry.functions.iter().any(|f| {
+        f.calls.iter().any(|c| {
+            matches!(
+                c.callee.as_str(),
+                "accept" | "accept4" | "listen" | "select" | "poll" | "epoll_wait" | "kqueue"
+            )
+        })
+    });
+    let has_net_read = entry
+        .sinks
+        .iter()
+        .any(|s| s.kind == SinkKind::NetworkRead);
+    if has_accept_or_listen && has_net_read {
+        return Some("daemon-loop");
+    }
+
+    // Public library API implementation file (exports a function declared in an `include/` public header).
+    if !public_header_idents.is_empty() {
+        let defines_public_api = entry
+            .functions
+            .iter()
+            .any(|f| f.exported && public_header_idents.contains(f.name.as_str()));
+        if defines_public_api {
+            return Some("library-api");
+        }
+    }
+
+    None
+}
+
+/// Build resolved indirect fn-pointer target table across all C/C++/ObjC files in `file_cache`:
+/// `field_or_table -> Vec<(target_file, target_fn_name)>`
+fn resolve_c_indirect_bindings<'a>(
+    file_cache: &'a BTreeMap<String, CachedFileEntry>,
+    compile_db: Option<&CompileDatabase>,
+) -> BTreeMap<String, Vec<(String, String)>> {
+    // 1. Aggregate struct field layouts across all C/C++ headers & sources.
+    let mut struct_layouts: BTreeMap<&str, &[String]> = BTreeMap::new();
+    // 2. Index all C/C++ functions by `(file, fn_name)` and exported functions by `fn_name`.
+    let mut fn_in_file: BTreeMap<(&str, &str), ()> = BTreeMap::new();
+    let mut exported_fn_files: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    // 3. Collect all `FnPtrSetter`s (`(setter_fn, param_index) -> Vec<field_or_table>`).
+    let mut setters: BTreeMap<(&str, usize), Vec<&str>> = BTreeMap::new();
+
+    for (rel, entry) in file_cache {
+        if !is_c_family_lang(entry.language) {
+            continue;
+        }
+        if compile_db.is_some_and(|db| db.is_tu_compiled(rel) == Some(false)) {
+            continue;
+        }
+        for sl in &entry.c_meta.struct_layouts {
+            struct_layouts
+                .entry(sl.name.as_str())
+                .or_insert(sl.fields.as_slice());
+        }
+        for f in &entry.functions {
+            fn_in_file.insert((rel.as_str(), f.name.as_str()), ());
+            if f.exported && !is_test_path(rel) {
+                exported_fn_files
+                    .entry(f.name.as_str())
+                    .or_default()
+                    .push(rel.as_str());
+            }
+        }
+        for s in &entry.c_meta.fn_ptr_setters {
+            setters
+                .entry((s.setter_fn.as_str(), s.param_index))
+                .or_default()
+                .push(s.field_or_table.as_str());
+        }
+    }
+
+    let resolve_fn_target = |origin_file: &str, fn_name: &str| -> Vec<(String, String)> {
+        // Prefer intra-file definition (handles `static` vtable callbacks like `cf_socket_recv` in `cf-socket.c`!).
+        if fn_in_file.contains_key(&(origin_file, fn_name)) {
+            return vec![(origin_file.to_string(), fn_name.to_string())];
+        }
+        if let Some(files) = exported_fn_files.get(fn_name) {
+            let mut non_compat: Vec<&str> = files
+                .iter()
+                .copied()
+                .filter(|f| !is_compat_or_vendor_path(f))
+                .collect();
+            let chosen = if !non_compat.is_empty() {
+                non_compat.sort();
+                non_compat.dedup();
+                non_compat
+            } else {
+                let mut all = files.clone();
+                all.sort();
+                all.dedup();
+                all
+            };
+            return chosen
+                .into_iter()
+                .take(8)
+                .map(|f| (f.to_string(), fn_name.to_string()))
+                .collect();
+        }
+        Vec::new()
+    };
+
+    let mut field_targets: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
+
+    for (rel, entry) in file_cache {
+        if !is_c_family_lang(entry.language) || is_test_path(rel) {
+            continue;
+        }
+        if compile_db.is_some_and(|db| db.is_tu_compiled(rel) == Some(false)) {
+            continue;
+        }
+
+        // Direct / struct / array-of-struct bindings
+        for b in &entry.c_meta.fn_ptr_bindings {
+            let field_name: Option<&str> = if !b.field_or_table.is_empty() {
+                Some(b.field_or_table.as_str())
+            } else if let (Some(st), Some(idx)) = (b.struct_type.as_deref(), b.field_index) {
+                struct_layouts
+                    .get(st)
+                    .and_then(|fields| fields.get(idx))
+                    .map(String::as_str)
+            } else {
+                None
+            };
+            let Some(field) = field_name else {
+                continue;
+            };
+            for target in resolve_fn_target(rel, &b.target_fn) {
+                field_targets
+                    .entry(field.to_string())
+                    .or_default()
+                    .insert(target);
+            }
+        }
+
+        // Setter-propagated bindings (e.g. `ssh_dispatch_set(ssh, MSG, &input_userauth_request)`)
+        for ca in &entry.c_meta.fn_ptr_call_args {
+            if let Some(fields) = setters.get(&(ca.callee.as_str(), ca.arg_index)) {
+                let targets = resolve_fn_target(rel, &ca.fn_arg);
+                if targets.is_empty() {
+                    continue;
+                }
+                for &field in fields {
+                    for target in &targets {
+                        field_targets
+                            .entry(field.to_string())
+                            .or_default()
+                            .insert(target.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    field_targets
+        .into_iter()
+        .map(|(k, set)| (k, set.into_iter().take(64).collect()))
+        .collect()
+}
+
+/// Expand C function-like macro calls up to 2 levels deep.
+fn expand_c_macro_callees<'a>(
+    callee: &'a str,
+    macro_map: &'a BTreeMap<&'a str, Vec<&'a str>>,
+) -> Vec<&'a str> {
+    let mut out: Vec<&'a str> = Vec::new();
+    let mut seen: BTreeSet<&'a str> = BTreeSet::new();
+    seen.insert(callee);
+    let mut frontier: Vec<&'a str> = vec![callee];
+    for _ in 0..2 {
+        let mut next = Vec::new();
+        for cur in frontier {
+            if let Some(targets) = macro_map.get(cur) {
+                for &t in targets {
+                    if seen.insert(t) {
+                        out.push(t);
+                        next.push(t);
+                    }
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    out
+}
+
+/// Synthesize cross-TU C/C++/ObjC call edges (direct, macro-expanded, and P1-A indirect fn-pointer)
+/// and cross-crate Rust call edges for [`CodeGraph::assemble_with_compile_db`].
+///
+/// Returns `(from_file, to_file, is_indirect, symbols, lines, optional_guard)`.
+fn synthesize_cross_tu_call_edges(
+    files: &[DiscoveredFile],
+    file_cache: &BTreeMap<String, CachedFileEntry>,
+    resolver: &LocalResolver,
+    compile_db: &CompileDatabase,
+    import_outgoing: &BTreeMap<String, BTreeSet<String>>,
+) -> Vec<(String, String, bool, Vec<String>, Vec<usize>, Option<String>)> {
+    const MAX_AMBIGUOUS_CALL_TARGETS: usize = 16;
+
+    // 1. Collect C/C++/ObjC exported function definitions and function-like macros.
+    struct CDefInfo<'a> {
+        file: &'a str,
+        stem: String,
+        is_test: bool,
+        is_compat: bool,
+        guard: Option<&'a str>,
+    }
+
+    let mut c_defs: BTreeMap<&str, Vec<CDefInfo<'_>>> = BTreeMap::new();
+    let mut c_file_defined_fns: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut c_macros: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+
+    // Rust exported functions indexed by `(file, name)` for cross-crate call resolution.
+    let mut rust_exported_by_name: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+
+    for (rel, entry) in file_cache {
+        if is_c_family_lang(entry.language) {
+            if compile_db.is_tu_compiled(rel) == Some(false) {
+                continue;
+            }
+            let file_is_test = is_test_path(rel);
+            let file_is_compat = is_compat_or_vendor_path(rel);
+            let stem = file_stem_lower(rel);
+            let def_set = c_file_defined_fns.entry(rel.as_str()).or_default();
+            for f in &entry.functions {
+                def_set.insert(f.name.as_str());
+                if f.exported {
+                    c_defs.entry(f.name.as_str()).or_default().push(CDefInfo {
+                        file: rel.as_str(),
+                        stem: stem.clone(),
+                        is_test: file_is_test,
+                        is_compat: file_is_compat,
+                        guard: f.guard.as_deref().or(entry.c_meta.file_guard.as_deref()),
+                    });
+                }
+            }
+            for mc in &entry.c_meta.macros {
+                let slot = c_macros.entry(mc.name.as_str()).or_default();
+                for c in &mc.callees {
+                    if !slot.contains(&c.as_str()) {
+                        slot.push(c.as_str());
+                    }
+                }
+            }
+        } else if entry.language == Language::Rust && !is_test_path(rel) {
+            for f in &entry.functions {
+                rust_exported_by_name
+                    .entry(f.name.as_str())
+                    .or_default()
+                    .push(rel.as_str());
+            }
+        }
+    }
+
+    let indirect_bindings = resolve_c_indirect_bindings(file_cache, Some(compile_db));
+
+    // Helper: compute bounded transitive `#include` header stems for a C file (depth 3).
+    let included_header_stems = |start_file: &str| -> BTreeSet<String> {
+        let mut stems = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        visited.insert(start_file);
+        let mut frontier = vec![start_file];
+        for _ in 0..3 {
+            let mut next = Vec::new();
+            for u in frontier {
+                if let Some(deps) = import_outgoing.get(u) {
+                    for dep in deps {
+                        if visited.insert(dep.as_str()) {
+                            stems.insert(file_stem_lower(dep));
+                            next.push(dep.as_str());
+                        }
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+        stems
+    };
+
+    // Edge accumulator: `(from, to) -> (has_direct, symbols, lines, guard)`
+    let mut synthesized: BTreeMap<
+        (String, String),
+        (bool, BTreeSet<String>, BTreeSet<usize>, Option<String>),
+    > = BTreeMap::new();
+
+    for file in files {
+        let Some(entry) = file_cache.get(&file.rel_path) else {
+            continue;
+        };
+
+        if is_c_family_lang(file.language) {
+            if compile_db.is_tu_compiled(&file.rel_path) == Some(false) {
+                continue;
+            }
+            let caller_is_test = is_test_path(&file.rel_path);
+            let local_defs = c_file_defined_fns.get(file.rel_path.as_str());
+            let inc_stems = included_header_stems(&file.rel_path);
+
+            for func in &entry.functions {
+                for call in &func.calls {
+                    let (_, leaf) = split_callee_qualifier(&call.callee);
+                    if leaf.is_empty() {
+                        continue;
+                    }
+                    // Expand macro calls (P2) alongside the direct callee name.
+                    let mut candidate_names: Vec<&str> = vec![leaf];
+                    if c_macros.contains_key(leaf) {
+                        candidate_names.extend(expand_c_macro_callees(leaf, &c_macros));
+                    }
+
+                    for cand in candidate_names {
+                        if local_defs.is_some_and(|s| s.contains(cand)) {
+                            continue;
+                        }
+                        let Some(defs) = c_defs.get(cand) else {
+                            continue;
+                        };
+
+                        // Rank & select target TU(s):
+                        // 1. Non-test definitions whose file stem matches a transitively `#include`d header (e.g. `sshkey.h` -> `sshkey.c`).
+                        // 2. Non-test, non-compat definitions.
+                        // 3. Non-test definitions (including compat shims if no primary definition exists).
+                        // 4. Test definitions only if caller is also a test file.
+                        let eligible: Vec<&CDefInfo<'_>> = defs
+                            .iter()
+                            .filter(|d| d.file != file.rel_path && (caller_is_test || !d.is_test))
+                            .collect();
+                        if eligible.is_empty() {
+                            continue;
+                        }
+                        let stem_hits: Vec<&CDefInfo<'_>> = eligible
+                            .iter()
+                            .copied()
+                            .filter(|d| !d.is_compat && inc_stems.contains(&d.stem))
+                            .collect();
+                        let non_compat_hits: Vec<&CDefInfo<'_>> = if stem_hits.is_empty() {
+                            eligible
+                                .iter()
+                                .copied()
+                                .filter(|d| !d.is_compat)
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let chosen: &[&CDefInfo<'_>] = if !stem_hits.is_empty() {
+                            &stem_hits
+                        } else if !non_compat_hits.is_empty() {
+                            &non_compat_hits
+                        } else {
+                            &eligible
+                        };
+                        if chosen.len() > MAX_AMBIGUOUS_CALL_TARGETS {
+                            continue;
+                        }
+
+                        for target in chosen {
+                            let slot = synthesized
+                                .entry((file.rel_path.clone(), target.file.to_string()))
+                                .or_insert_with(|| {
+                                    (false, BTreeSet::new(), BTreeSet::new(), None)
+                                });
+                            slot.0 = true; // direct call
+                            slot.1.insert(cand.to_string());
+                            if call.line > 0 {
+                                slot.2.insert(call.line);
+                            }
+                            if slot.3.is_none() {
+                                slot.3 = func
+                                    .guard
+                                    .clone()
+                                    .or_else(|| target.guard.map(str::to_string));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // P1-A indirect fn-pointer / dispatch-table / vtable calls
+            for ic in &entry.c_meta.indirect_calls {
+                let Some(targets) = indirect_bindings.get(&ic.field_or_table) else {
+                    continue;
+                };
+                for (target_file, target_fn) in targets {
+                    if target_file == &file.rel_path {
+                        continue;
+                    }
+                    let slot = synthesized
+                        .entry((file.rel_path.clone(), target_file.clone()))
+                        .or_insert_with(|| (false, BTreeSet::new(), BTreeSet::new(), None));
+                    slot.1.insert(target_fn.clone());
+                    if ic.line > 0 {
+                        slot.2.insert(ic.line);
+                    }
+                }
+            }
+        } else if file.language == Language::Rust {
+            // Cross-crate Rust inline qualified calls (`other_crate::func(...)` without explicit `use`).
+            for func in &entry.functions {
+                for call in &func.calls {
+                    let (Some(crate_q), leaf) = split_callee_qualifier(&call.callee) else {
+                        continue;
+                    };
+                    let crate_root = crate_q.split("::").next().unwrap_or(crate_q);
+                    let Some((mod_root_dir, crate_entry)) =
+                        resolver.rust_workspace_crate(crate_root)
+                    else {
+                        continue;
+                    };
+                    let mut matched_any = false;
+                    if let Some(def_files) = rust_exported_by_name.get(leaf) {
+                        for &df in def_files {
+                            if df == file.rel_path {
+                                continue;
+                            }
+                            let in_crate = mod_root_dir.is_empty()
+                                || df == crate_entry
+                                || path_matches_prefix(df, mod_root_dir);
+                            if in_crate {
+                                matched_any = true;
+                                let slot = synthesized
+                                    .entry((file.rel_path.clone(), df.to_string()))
+                                    .or_insert_with(|| {
+                                        (false, BTreeSet::new(), BTreeSet::new(), None)
+                                    });
+                                slot.0 = true;
+                                slot.1.insert(leaf.to_string());
+                                if call.line > 0 {
+                                    slot.2.insert(call.line);
+                                }
+                            }
+                        }
+                    }
+                    if !matched_any && crate_entry != file.rel_path {
+                        let slot = synthesized
+                            .entry((file.rel_path.clone(), crate_entry.to_string()))
+                            .or_insert_with(|| (false, BTreeSet::new(), BTreeSet::new(), None));
+                        slot.0 = true;
+                        slot.1.insert(leaf.to_string());
+                        if call.line > 0 {
+                            slot.2.insert(call.line);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    synthesized
+        .into_iter()
+        .map(|((from, to), (has_direct, syms, lines, guard))| {
+            (
+                from,
+                to,
+                !has_direct,
+                syms.into_iter().collect(),
+                lines.into_iter().collect(),
+                guard,
+            )
+        })
+        .collect()
+}
+
+/// Augment [`CallGraphIndex`] with C function-like macro call expansions and P1-A indirect
+/// function-pointer / dispatch-table / vtable call edges.
+fn augment_call_graph_with_c_macros_and_indirect_calls<'a>(
+    graph: &'a CodeGraph,
+    funcs: &[&'a FunctionSummary],
+    by_file_name: &BTreeMap<(&'a str, &'a str), Vec<usize>>,
+    by_name: &BTreeMap<&'a str, Vec<usize>>,
+    outgoing: &mut BTreeMap<usize, Vec<ResolvedCallEdge>>,
+    incoming: &mut BTreeMap<usize, Vec<ResolvedCallEdge>>,
+) {
+    let mut c_macros: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut any_c = false;
+    for entry in graph.file_cache.values() {
+        if is_c_family_lang(entry.language) {
+            any_c = true;
+            for mc in &entry.c_meta.macros {
+                let slot = c_macros.entry(mc.name.as_str()).or_default();
+                for c in &mc.callees {
+                    if !slot.contains(&c.as_str()) {
+                        slot.push(c.as_str());
+                    }
+                }
+            }
+        }
+    }
+    if !any_c {
+        return;
+    }
+
+    let indirect_bindings = resolve_c_indirect_bindings(&graph.file_cache, None);
+
+    let add_edge = |outgoing: &mut BTreeMap<usize, Vec<ResolvedCallEdge>>,
+                    incoming: &mut BTreeMap<usize, Vec<ResolvedCallEdge>>,
+                    caller_idx: usize,
+                    callee_idx: usize,
+                    call_line: usize,
+                    arg_param_indices: Vec<(usize, usize)>,
+                    confidence: FlowConfidence,
+                    indirect: bool| {
+        if caller_idx == callee_idx {
+            return;
+        }
+        let already = outgoing
+            .get(&caller_idx)
+            .is_some_and(|list| list.iter().any(|e| e.callee_idx == callee_idx));
+        if already {
+            return;
+        }
+        let edge = ResolvedCallEdge {
+            caller_idx,
+            callee_idx,
+            call_line,
+            arg_param_indices,
+            confidence,
+            indirect,
+        };
+        outgoing.entry(caller_idx).or_default().push(edge.clone());
+        incoming.entry(callee_idx).or_default().push(edge);
+    };
+
+    // 1. Macro-expanded calls for C/C++ functions
+    if !c_macros.is_empty() {
+        for (caller_idx, caller) in funcs.iter().enumerate() {
+            let Some(entry) = graph.file_cache.get(&caller.file) else {
+                continue;
+            };
+            if !is_c_family_lang(entry.language) {
+                continue;
+            }
+            for call in &caller.calls {
+                let (_, leaf) = split_callee_qualifier(&call.callee);
+                if !c_macros.contains_key(leaf) {
+                    continue;
+                }
+                for expanded in expand_c_macro_callees(leaf, &c_macros) {
+                    if let Some(intra) = by_file_name.get(&(caller.file.as_str(), expanded)) {
+                        for &callee_idx in intra {
+                            add_edge(
+                                outgoing,
+                                incoming,
+                                caller_idx,
+                                callee_idx,
+                                call.line,
+                                call.arg_param_indices.clone(),
+                                FlowConfidence::Summary,
+                                false,
+                            );
+                        }
+                    } else if let Some(cands) = by_name.get(expanded) {
+                        let exported_cands: Vec<usize> = cands
+                            .iter()
+                            .copied()
+                            .filter(|&idx| {
+                                funcs[idx].exported
+                                    && !is_test_path(&funcs[idx].file)
+                                    && !is_compat_or_vendor_path(&funcs[idx].file)
+                            })
+                            .collect();
+                        if !exported_cands.is_empty() && exported_cands.len() <= 8 {
+                            for callee_idx in exported_cands {
+                                add_edge(
+                                    outgoing,
+                                    incoming,
+                                    caller_idx,
+                                    callee_idx,
+                                    call.line,
+                                    call.arg_param_indices.clone(),
+                                    FlowConfidence::Summary,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. P1-A indirect fn-pointer / dispatch-table / vtable call edges
+    if !indirect_bindings.is_empty() {
+        for (rel, entry) in &graph.file_cache {
+            if !is_c_family_lang(entry.language) || entry.c_meta.indirect_calls.is_empty() {
+                continue;
+            }
+            for ic in &entry.c_meta.indirect_calls {
+                let Some(caller_indices) =
+                    by_file_name.get(&(rel.as_str(), ic.caller_fn.as_str()))
+                else {
+                    continue;
+                };
+                let Some(targets) = indirect_bindings.get(&ic.field_or_table) else {
+                    continue;
+                };
+                for &caller_idx in caller_indices {
+                    for (t_file, t_fn) in targets {
+                        if let Some(callee_indices) =
+                            by_file_name.get(&(t_file.as_str(), t_fn.as_str()))
+                        {
+                            for &callee_idx in callee_indices {
+                                add_edge(
+                                    outgoing,
+                                    incoming,
+                                    caller_idx,
+                                    callee_idx,
+                                    ic.line,
+                                    Vec::new(),
+                                    FlowConfidence::Heuristic,
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -5144,6 +6945,7 @@ fn resolve_callee_targets(
                     .filter(|&idx| {
                         let f = funcs[idx];
                         f.file != caller_file
+                            && (!is_c_family_lang(lang) || f.exported)
                             && parent_dir_of(&f.file) == caller_dir
                             && lang_by_file.get(f.file.as_str()) == Some(&lang)
                     })
@@ -5156,11 +6958,49 @@ fn resolve_callee_targets(
         }
     }
 
+    // Priority 3.75: Cross-TU C/C++/ObjC exported function definitions across the repository
+    // (preferring non-test, non-compat definitions and strictly skipping `static` functions in other TUs).
+    if caller_lang.is_some_and(is_c_family_lang) {
+        if let Some(candidates) = by_name.get(leaf_name) {
+            let caller_is_test = is_test_path(caller_file);
+            let eligible: Vec<usize> = candidates
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    let f = funcs[idx];
+                    f.file != caller_file
+                        && f.exported
+                        && lang_by_file.get(f.file.as_str()).copied().is_some_and(is_c_family_lang)
+                        && (caller_is_test || !is_test_path(&f.file))
+                })
+                .collect();
+            let non_compat: Vec<usize> = eligible
+                .iter()
+                .copied()
+                .filter(|&idx| !is_compat_or_vendor_path(&funcs[idx].file))
+                .collect();
+            let chosen = if !non_compat.is_empty() {
+                non_compat
+            } else {
+                eligible
+            };
+            if !chosen.is_empty() && chosen.len() <= 8 {
+                return chosen
+                    .into_iter()
+                    .map(|idx| (idx, FlowConfidence::Summary))
+                    .collect();
+            }
+        }
+    }
+
     // Priority 4: Unique global exported function fallback (`FlowConfidence::Heuristic`).
     if let Some(candidates) = by_name.get(leaf_name) {
         if candidates.len() == 1 {
             let only_idx = candidates[0];
             let target_fn = funcs[only_idx];
+            if !target_fn.exported {
+                return Vec::new();
+            }
             let is_exported = graph.symbols.get(leaf_name).is_some_and(|entry| {
                 entry
                     .definitions
@@ -5489,6 +7329,8 @@ mod tests {
                 exports: vec![],
                 definitions: 0,
                 is_test: is_test_path(f),
+                guard: None,
+                compiled: None,
             })
             .collect();
 
@@ -5511,6 +7353,7 @@ mod tests {
                 weight: 1,
                 symbols: Vec::new(),
                 lines: Vec::new(),
+                guard: None,
             })
             .collect();
 

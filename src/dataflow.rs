@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::c_analysis::{compute_preprocessor_guards, PreprocessorGuards};
 use crate::lang::strip::{
     build_line_starts, is_ident_continue_byte, is_ident_start_byte, is_plain_ident, is_string_tok,
     lex_tokens, line_for_offset, strip_comments_and_strings, CommentStyle, StrippedSource, Token,
@@ -11,7 +12,7 @@ use crate::walk::Language;
 /// Maximum characters stored in [`SinkSite::detail`] so cached graphs and JSON responses stay compact.
 const MAX_DETAIL_CHARS: usize = 96;
 
-/// Classification of a concrete storage, state, network, process, or environment boundary.
+/// Classification of a concrete storage, state, network, process, memory, allocation, format, or environment boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SinkKind {
     DiskWrite,
@@ -19,6 +20,9 @@ pub enum SinkKind {
     DbWrite,
     DbRead,
     MemoryStore,
+    MemoryCopy,
+    Allocation,
+    FormatString,
     NetworkWrite,
     NetworkRead,
     ProcessExec,
@@ -33,6 +37,9 @@ impl SinkKind {
         SinkKind::DbWrite,
         SinkKind::DbRead,
         SinkKind::MemoryStore,
+        SinkKind::MemoryCopy,
+        SinkKind::Allocation,
+        SinkKind::FormatString,
         SinkKind::NetworkWrite,
         SinkKind::NetworkRead,
         SinkKind::ProcessExec,
@@ -47,6 +54,9 @@ impl SinkKind {
             SinkKind::DbWrite => "db-write",
             SinkKind::DbRead => "db-read",
             SinkKind::MemoryStore => "memory-store",
+            SinkKind::MemoryCopy => "memory-copy",
+            SinkKind::Allocation => "allocation",
+            SinkKind::FormatString => "format-string",
             SinkKind::NetworkWrite => "network-write",
             SinkKind::NetworkRead => "network-read",
             SinkKind::ProcessExec => "process-exec",
@@ -62,6 +72,14 @@ impl SinkKind {
             "db-write" | "db_write" | "dbwrite" => Some(SinkKind::DbWrite),
             "db-read" | "db_read" | "dbread" => Some(SinkKind::DbRead),
             "memory-store" | "memory_store" | "memorystore" => Some(SinkKind::MemoryStore),
+            "memory-copy" | "memory_copy" | "memorycopy" | "memory-write" | "memory_write"
+            | "memcopy" | "memcpy" => Some(SinkKind::MemoryCopy),
+            "allocation" | "alloc" | "memory-alloc" | "memory_alloc" | "heap-alloc" => {
+                Some(SinkKind::Allocation)
+            }
+            "format-string" | "format_string" | "formatstring" | "format" | "fmt" => {
+                Some(SinkKind::FormatString)
+            }
             "network-write" | "network_write" | "networkwrite" => Some(SinkKind::NetworkWrite),
             "network-read" | "network_read" | "networkread" => Some(SinkKind::NetworkRead),
             "process-exec" | "process_exec" | "processexec" => Some(SinkKind::ProcessExec),
@@ -83,15 +101,30 @@ impl SinkKind {
         )
     }
 
-    /// Returns `true` when this boundary mutates state, storage, network, or spawns a process.
+    /// Returns `true` when this boundary mutates state, storage, memory, allocations, format strings, network, or spawns a process.
     pub fn is_effect_sink(self) -> bool {
         matches!(
             self,
             SinkKind::DiskWrite
                 | SinkKind::DbWrite
                 | SinkKind::MemoryStore
+                | SinkKind::MemoryCopy
+                | SinkKind::Allocation
+                | SinkKind::FormatString
                 | SinkKind::NetworkWrite
                 | SinkKind::ProcessExec
+        )
+    }
+
+    /// Returns `true` for high-priority C/systems security audit sinks.
+    pub fn is_security_sink(self) -> bool {
+        matches!(
+            self,
+            SinkKind::MemoryCopy
+                | SinkKind::Allocation
+                | SinkKind::FormatString
+                | SinkKind::ProcessExec
+                | SinkKind::DiskWrite
         )
     }
 }
@@ -172,7 +205,7 @@ impl FlowDirection {
     }
 }
 
-/// Concrete storage, in-memory state, network, process, or environment site in a source file.
+/// Concrete storage, in-memory state, memory-copy, allocation, format-string, network, process, or environment site in a source file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SinkSite {
     pub file: String,
@@ -182,6 +215,14 @@ pub struct SinkSite {
     pub api: String,
     pub confidence: FlowConfidence,
     pub detail: String,
+    /// Active C/C++ `#ifdef`/`#ifndef`/`#if` guard condition at this sink line, if any.
+    pub guard: Option<String>,
+    /// True when a length/size/dest/format argument of this sink derives from an enclosing function parameter.
+    pub length_from_param: bool,
+    /// True when a dangerous argument of this sink derives from a local `network-read` source in the same function.
+    pub source_tainted: bool,
+    /// `(sink_arg_index, caller_param_index)` pairs showing which caller parameters flow into sink arguments.
+    pub tainted_args: Vec<(usize, usize)>,
 }
 
 /// Outgoing call inside a [`FunctionSummary`] body with parameter-to-argument flow mapping.
@@ -206,6 +247,10 @@ pub struct FunctionSummary {
     pub sinks: Vec<SinkSite>,
     pub returns_params: Vec<usize>,
     pub mutates_state: Vec<String>,
+    /// False for file-local / `static` C/C++ functions (cannot be called directly across TUs).
+    pub exported: bool,
+    /// Active C/C++ `#ifdef`/`#ifndef`/`#if` guard condition wrapping this function, if any.
+    pub guard: Option<String>,
 }
 
 /// Extracted per-file function summaries and concrete sink/source sites.
@@ -226,6 +271,7 @@ struct RawFuncSpan {
     body_tok_start: usize,
     body_tok_end: usize,
     is_expr_body: bool,
+    exported: bool,
 }
 
 #[derive(Debug, Default)]
@@ -264,6 +310,13 @@ pub fn analyze_file_dataflow(rel_path: &str, language: Language, src: &str) -> F
         .filter(|t| t.text != "\n")
         .collect();
 
+    let is_c_family = matches!(language, Language::C | Language::Cpp | Language::ObjC);
+    let pp_guards = if is_c_family {
+        Some(compute_preprocessor_guards(rel_path, effective_src))
+    } else {
+        None
+    };
+
     let raw_funcs = if is_brace_scoped_language(language) {
         extract_brace_functions(&code_tokens, &line_starts, language)
     } else if language == Language::Python {
@@ -301,6 +354,15 @@ pub fn analyze_file_dataflow(rel_path: &str, language: Language, src: &str) -> F
     let sql_sinks = detect_sql_literal_sinks(rel_path, &stripped, &func_index, &all_sinks);
     all_sinks.extend(sql_sinks);
 
+    // Attach C/C++ `#ifdef` guards to all top-level/API/SQL sinks.
+    if let Some(ref guards) = pp_guards {
+        for sink in &mut all_sinks {
+            if sink.guard.is_none() {
+                sink.guard = guards.for_line(sink.line).map(str::to_string);
+            }
+        }
+    }
+
     // Pre-bucket module/API/SQL sinks by their innermost enclosing function index (`O(S log F)`).
     let mut sinks_by_fn: BTreeMap<usize, Vec<SinkSite>> = BTreeMap::new();
     for sink in &all_sinks {
@@ -314,9 +376,12 @@ pub fn analyze_file_dataflow(rel_path: &str, language: Language, src: &str) -> F
         }
     }
 
-    // 3. Build per-function summaries (intra-function taint, CallFlow, returns_params, mutates_state).
+    // 3. Build per-function summaries (intra-function taint, CallFlow, returns_params, mutates_state,
+    //    VLA sinks, and taint annotation of C security sinks).
     let mut functions: Vec<FunctionSummary> = Vec::with_capacity(raw_funcs.len());
+    let mut annotated_sinks_by_fn: Vec<SinkSite> = Vec::new();
     for (fn_idx, rf) in raw_funcs.iter().enumerate() {
+        let mut fn_api_sinks = sinks_by_fn.remove(&fn_idx).unwrap_or_default();
         let mut summary = build_function_summary(
             rel_path,
             language,
@@ -327,22 +392,50 @@ pub fn analyze_file_dataflow(rel_path: &str, language: Language, src: &str) -> F
             &line_starts,
             &mod_state.globals,
             &mod_state.candidate_collections,
+            &mut fn_api_sinks,
+            pp_guards.as_ref(),
         );
         for sink in &summary.sinks {
             all_sinks.push(sink.clone());
         }
-        // Attach API/SQL sinks whose innermost enclosing function is `rf`.
-        if let Some(fn_sinks) = sinks_by_fn.get(&fn_idx) {
-            for sink in fn_sinks {
-                if !summary.sinks.iter().any(|s| {
-                    s.line == sink.line && s.kind == sink.kind && s.api == sink.api
-                }) {
-                    summary.sinks.push(sink.clone());
-                }
+        for sink in fn_api_sinks {
+            annotated_sinks_by_fn.push(sink.clone());
+            if !summary.sinks.iter().any(|s| {
+                s.line == sink.line && s.kind == sink.kind && s.api == sink.api
+            }) {
+                summary.sinks.push(sink);
             }
         }
         normalize_sinks(&mut summary.sinks);
         functions.push(summary);
+    }
+
+    // Propagate taint annotations from `annotated_sinks_by_fn` back into `all_sinks`.
+    if !annotated_sinks_by_fn.is_empty() {
+        let mut ann_map: BTreeMap<(usize, SinkKind, String), (bool, bool, Vec<(usize, usize)>)> =
+            BTreeMap::new();
+        for s in annotated_sinks_by_fn {
+            if s.length_from_param || s.source_tainted || !s.tainted_args.is_empty() {
+                ann_map.insert(
+                    (s.line, s.kind, s.api),
+                    (s.length_from_param, s.source_tainted, s.tainted_args),
+                );
+            }
+        }
+        if !ann_map.is_empty() {
+            for s in &mut all_sinks {
+                if let Some((lfp, st, ta)) = ann_map.get(&(s.line, s.kind, s.api.clone())) {
+                    s.length_from_param |= *lfp;
+                    s.source_tainted |= *st;
+                    for pair in ta {
+                        if !s.tainted_args.contains(pair) {
+                            s.tainted_args.push(*pair);
+                        }
+                    }
+                    s.tainted_args.sort();
+                }
+            }
+        }
     }
 
     functions.sort_by(|a, b| {
@@ -612,7 +705,17 @@ fn is_control_or_non_fn_keyword(s: &str) -> bool {
             | "instanceof"
             | "sizeof"
             | "alignof"
+            | "_Alignof"
             | "decltype"
+            | "defined"
+            | "offsetof"
+            | "_Static_assert"
+            | "__attribute__"
+            | "__typeof__"
+            | "__has_builtin"
+            | "__has_attribute"
+            | "__has_feature"
+            | "__has_include"
             | "nameof"
             | "delete"
             | "void"
@@ -1076,6 +1179,7 @@ fn extract_brace_functions(
                             body_tok_start: body_start,
                             body_tok_end: body_end,
                             is_expr_body: is_expr,
+                            exported: true,
                         });
                         active_fn_ends.push(body_end);
                         i = next_cursor;
@@ -1140,6 +1244,11 @@ fn extract_brace_functions(
             && !is_control_or_non_fn_keyword(t)
             && i > 0
         {
+            let is_c_like = matches!(language, Language::C | Language::Cpp | Language::ObjC);
+            if is_c_like && is_on_preprocessor_directive_line(toks, line_starts, i) {
+                i += 1;
+                continue;
+            }
             let prev = toks[i - 1].text;
             let looks_like_decl_prefix = is_plain_ident(prev)
                 || matches!(prev, ">" | "]" | "*" | "&" | "?" | ":");
@@ -1153,6 +1262,12 @@ fn extract_brace_functions(
                                 if let Some(close_b) = delims.close_brace[open_b] {
                                     let params =
                                         extract_param_names(&toks[p_idx + 1..close_p], language);
+                                    let exported = if is_c_like {
+                                        !decl_has_static_before(toks, i)
+                                    } else {
+                                        true
+                                    };
+                                    let pushed_idx = out.len();
                                     push_brace_func(
                                         &mut out,
                                         &mut active_fn_ends,
@@ -1164,6 +1279,61 @@ fn extract_brace_functions(
                                         open_b,
                                         close_b,
                                     );
+                                    out[pushed_idx].exported = exported;
+
+                                    // Handle `#if ... int alt_main(...) #else int main(...) #endif {`
+                                    if is_c_like && open_b > close_p + 2 {
+                                        let between = &toks[close_p + 1..open_b];
+                                        if between.iter().any(|bt| bt.text == "#") {
+                                            let mut alt = close_p + 1;
+                                            while alt + 2 < open_b {
+                                                let at = toks[alt].text;
+                                                if is_plain_ident(at)
+                                                    && !is_control_or_non_fn_keyword(at)
+                                                    && !matches!(
+                                                        at,
+                                                        "if" | "ifdef"
+                                                            | "ifndef"
+                                                            | "elif"
+                                                            | "else"
+                                                            | "endif"
+                                                            | "defined"
+                                                            | "__attribute__"
+                                                    )
+                                                    && toks[alt + 1].text == "("
+                                                {
+                                                    if let Some(alt_close_p) =
+                                                        delims.close_paren[alt + 1]
+                                                    {
+                                                        if alt_close_p < open_b && at != t {
+                                                            let alt_params = extract_param_names(
+                                                                &toks[alt + 2..alt_close_p],
+                                                                language,
+                                                            );
+                                                            let alt_exp =
+                                                                !decl_has_static_before(toks, alt);
+                                                            let alt_idx = out.len();
+                                                            push_brace_func(
+                                                                &mut out,
+                                                                &mut active_fn_ends,
+                                                                toks,
+                                                                line_starts,
+                                                                at.to_string(),
+                                                                alt,
+                                                                alt_params,
+                                                                open_b,
+                                                                close_b,
+                                                            );
+                                                            out[alt_idx].exported = alt_exp;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                alt += 1;
+                                            }
+                                        }
+                                    }
+
                                     i = open_b + 1;
                                     continue;
                                 }
@@ -1207,8 +1377,41 @@ fn push_brace_func(
         body_tok_start: open_b + 1,
         body_tok_end: close_b,
         is_expr_body: false,
+        exported: true,
     });
     active_fn_ends.push(close_b);
+}
+
+fn is_on_preprocessor_directive_line(toks: &[Token<'_>], line_starts: &[usize], idx: usize) -> bool {
+    let cur_line = line_for_offset(line_starts, toks[idx].start);
+    let mut k = idx;
+    while k > 0 {
+        k -= 1;
+        let ln = line_for_offset(line_starts, toks[k].start);
+        if ln < cur_line {
+            break;
+        }
+        if toks[k].text == "#" {
+            return true;
+        }
+    }
+    false
+}
+
+fn decl_has_static_before(toks: &[Token<'_>], ident_idx: usize) -> bool {
+    let mut k = ident_idx;
+    let floor = ident_idx.saturating_sub(12);
+    while k > floor {
+        k -= 1;
+        let t = toks[k].text;
+        if matches!(t, ";" | "{" | "}" | "#") {
+            break;
+        }
+        if t == "static" {
+            return true;
+        }
+    }
+    false
 }
 
 fn match_js_assigned_fn_lhs(
@@ -1513,6 +1716,18 @@ fn extract_single_param_name(seg: &[Token<'_>], language: Language) -> Option<St
             None
         }
         _ => {
+            // C/C++ function-pointer parameter: `ret_type (*fn_name)(args...)`
+            if matches!(language, Language::C | Language::Cpp | Language::ObjC) {
+                for idx in 0..seg.len() {
+                    if seg[idx].text == "("
+                        && idx + 2 < seg.len()
+                        && seg[idx + 1].text == "*"
+                        && is_plain_ident(seg[idx + 2].text)
+                    {
+                        return Some(seg[idx + 2].text.to_string());
+                    }
+                }
+            }
             // C, C++, ObjC, Java, C#, Dart: `<Modifiers/Type> [*|&]* <name> [ [] ] [= default]`
             let end = find_top_level_token(seg, "=").unwrap_or(seg.len());
             let mut depth = 0usize;
@@ -1770,6 +1985,7 @@ fn extract_python_functions(
                 body_tok_start,
                 body_tok_end,
                 is_expr_body: false,
+                exported: true,
             });
             continue;
         }
@@ -1806,6 +2022,7 @@ fn extract_python_functions(
             body_tok_start,
             body_tok_end,
             is_expr_body: false,
+            exported: true,
         });
     }
 
@@ -1947,7 +2164,11 @@ impl<'a> FuncSpanIndex<'a> {
             if other.body_start_byte > rf.body_end_byte {
                 break;
             }
-            if other_idx != fn_idx && other.body_end_byte <= rf.body_end_byte {
+            if other_idx != fn_idx
+                && other.body_end_byte <= rf.body_end_byte
+                && (other.body_start_byte, other.body_end_byte)
+                    != (rf.body_start_byte, rf.body_end_byte)
+            {
                 nested.push((other.body_start_byte, other.body_end_byte));
             }
         }
@@ -2032,6 +2253,10 @@ fn detect_module_state(
                                 api: api.to_string(),
                                 confidence: FlowConfidence::Direct,
                                 detail: clamp_detail(&format!("static {name} ({api})")),
+                                guard: None,
+                                length_from_param: false,
+                                source_tainted: false,
+                                tainted_args: Vec::new(),
                             });
                         }
                         i = end + 1;
@@ -2089,6 +2314,10 @@ fn detect_module_state(
                                 api: format!("new {ctor}"),
                                 confidence: FlowConfidence::Direct,
                                 detail: clamp_detail(&format!("{kw} {name} = new {ctor}()")),
+                                guard: None,
+                                length_from_param: false,
+                                source_tainted: false,
+                                tainted_args: Vec::new(),
                             });
                         } else if matches!(kw, "let" | "var") {
                             info.globals.insert(name.clone());
@@ -2100,6 +2329,10 @@ fn detect_module_state(
                                 api: format!("module {kw}"),
                                 confidence: FlowConfidence::Heuristic,
                                 detail: clamp_detail(&format!("module-level mutable {kw} {name}")),
+                                guard: None,
+                                length_from_param: false,
+                                source_tainted: false,
+                                tainted_args: Vec::new(),
                             });
                         } else if eq + 1 < code_tokens.len()
                             && matches!(code_tokens[eq + 1].text, "{" | "[")
@@ -2116,6 +2349,10 @@ fn detect_module_state(
                             api: format!("module {kw}"),
                             confidence: FlowConfidence::Heuristic,
                             detail: clamp_detail(&format!("module-level mutable {kw} {name}")),
+                            guard: None,
+                            length_from_param: false,
+                            source_tainted: false,
+                            tainted_args: Vec::new(),
                         });
                     }
                 }
@@ -2164,6 +2401,10 @@ fn detect_module_state(
                         api: api.to_string(),
                         confidence: FlowConfidence::Direct,
                         detail: clamp_detail(&format!("module-level {first} ({api})")),
+                        guard: None,
+                        length_from_param: false,
+                        source_tainted: false,
+                        tainted_args: Vec::new(),
                     });
                 }
             }
@@ -2193,6 +2434,96 @@ fn detect_module_state(
                     }
                 }
                 i += 1;
+            }
+        }
+        Language::C | Language::Cpp | Language::ObjC => {
+            let mut stmt_start = 0usize;
+            for i in 0..code_tokens.len() {
+                if delims.brace_depth[i] != 0 {
+                    continue;
+                }
+                if code_tokens[i].text == "}" {
+                    stmt_start = i + 1;
+                    continue;
+                }
+                if code_tokens[i].text == ";" {
+                    let slice = &code_tokens[stmt_start..i];
+                    stmt_start = i + 1;
+                    if slice.len() < 2 || slice[0].text == "#" {
+                        continue;
+                    }
+                    if funcs.innermost_for_offset(slice[0].start).is_some() {
+                        continue;
+                    }
+                    if slice
+                        .iter()
+                        .any(|t| matches!(t.text, "typedef" | "const" | "constexpr"))
+                    {
+                        continue;
+                    }
+                    let is_extern = slice.first().map(|t| t.text) == Some("extern");
+                    let mut decl_end = slice.len();
+                    let mut p_depth = 0usize;
+                    let mut saw_fn_paren = false;
+                    for (k, tok) in slice.iter().enumerate() {
+                        match tok.text {
+                            "(" => {
+                                if p_depth == 0 {
+                                    saw_fn_paren = true;
+                                }
+                                p_depth += 1;
+                            }
+                            ")" => p_depth = p_depth.saturating_sub(1),
+                            "=" | "[" if p_depth == 0 => {
+                                decl_end = k;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if saw_fn_paren || decl_end < 2 {
+                        continue;
+                    }
+                    if let Some(name_tok) = slice[..decl_end].last() {
+                        let name = name_tok.text;
+                        if is_plain_ident(name)
+                            && !is_control_or_non_fn_keyword(name)
+                            && !matches!(
+                                name,
+                                "int"
+                                    | "char"
+                                    | "void"
+                                    | "long"
+                                    | "short"
+                                    | "unsigned"
+                                    | "signed"
+                                    | "struct"
+                                    | "union"
+                                    | "enum"
+                                    | "static"
+                                    | "extern"
+                            )
+                        {
+                            info.globals.insert(name.to_string());
+                            if !is_extern {
+                                let line = line_for_offset(line_starts, name_tok.start);
+                                info.decl_sinks.push(SinkSite {
+                                    file: rel_path.to_string(),
+                                    function: None,
+                                    line,
+                                    kind: SinkKind::MemoryStore,
+                                    api: "global".to_string(),
+                                    confidence: FlowConfidence::Heuristic,
+                                    detail: clamp_detail(&format!("global {name}")),
+                                    guard: None,
+                                    length_from_param: false,
+                                    source_tainted: false,
+                                    tainted_args: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
         _ => {}
@@ -2246,6 +2577,10 @@ fn scan_go_var_spec(
                     api: api.to_string(),
                     confidence: FlowConfidence::Direct,
                     detail: clamp_detail(&format!("var {name} ({api})")),
+                    guard: None,
+                    length_from_param: false,
+                    source_tainted: false,
+                    tainted_args: Vec::new(),
                 });
                 j = k + 1;
                 continue;
@@ -2273,6 +2608,16 @@ fn detect_api_sinks(
             .any(|l| l.value == "child_process" || l.value == "node:child_process");
     let file_mentions_reqwest =
         language == Language::Rust && toks.iter().any(|t| t.text == "reqwest");
+    let file_has_c_sockets = matches!(language, Language::C | Language::Cpp | Language::ObjC)
+        && (toks.iter().any(|t| {
+            matches!(
+                t.text,
+                "socket" | "accept" | "accept4" | "connect" | "recv" | "recvfrom" | "recvmsg"
+                    | "send" | "sendto" | "SSL_read" | "BIO_read" | "sockaddr" | "sock_in"
+            )
+        }) || stripped.literals.iter().any(|l| {
+            l.value.contains("socket") || l.value.contains("netdb") || l.value.contains("inet")
+        }));
 
     for i in 0..toks.len() {
         let t = toks[i].text;
@@ -2436,6 +2781,7 @@ fn detect_api_sinks(
             close_p,
             file_mentions_child_process,
             file_mentions_reqwest,
+            file_has_c_sockets,
         ) {
             let detail = format_call_detail(&api, arg_toks, stripped);
             push_sink_at(
@@ -2449,6 +2795,24 @@ fn detect_api_sinks(
                 conf,
                 &detail,
             );
+            // For C/C++ formatting memory-copy APIs (`sprintf`, `vsprintf`, `snprintf`, `vsnprintf`),
+            // ALSO emit a `FormatString` sink if the format argument is NOT a string literal!
+            if matches!(language, Language::C | Language::Cpp | Language::ObjC)
+                && kind == SinkKind::MemoryCopy
+                && is_c_non_literal_format_call(t, arg_toks)
+            {
+                push_sink_at(
+                    &mut sinks,
+                    rel_path,
+                    funcs,
+                    line_starts,
+                    toks[i].start,
+                    SinkKind::FormatString,
+                    &api,
+                    FlowConfidence::Direct,
+                    &detail,
+                );
+            }
         }
     }
 
@@ -2557,6 +2921,7 @@ fn classify_call_sink(
     close_p: usize,
     file_mentions_child_process: bool,
     file_mentions_reqwest: bool,
+    file_has_c_sockets: bool,
 ) -> Option<(SinkKind, String, FlowConfidence)> {
     let q_leaf = qual
         .and_then(|q| q.rsplit(['.', ':']).next())
@@ -3201,23 +3566,217 @@ fn classify_call_sink(
             }
         }
         Language::C | Language::Cpp | Language::ObjC => {
-            if func == "fopen" {
-                let kind = classify_open_mode(arg_toks, stripped);
-                return Some((kind, "fopen".to_string(), FlowConfidence::Direct));
-            }
-            if func == "getenv" {
-                return Some((
-                    SinkKind::EnvRead,
-                    "getenv".to_string(),
-                    FlowConfidence::Direct,
-                ));
-            }
-            if matches!(func, "system" | "popen" | "execve" | "execvp") {
-                return Some((
-                    SinkKind::ProcessExec,
-                    func.to_string(),
-                    FlowConfidence::Direct,
-                ));
+            if qual.is_none() || matches!(q_leaf, "std") {
+                // 1. Memory-copy / buffer write sinks
+                if matches!(
+                    func,
+                    "memcpy"
+                        | "memmove"
+                        | "memset"
+                        | "bcopy"
+                        | "bzero"
+                        | "explicit_bzero"
+                        | "strcpy"
+                        | "strncpy"
+                        | "strcat"
+                        | "strncat"
+                        | "stpcpy"
+                        | "stpncpy"
+                        | "strlcpy"
+                        | "strlcat"
+                        | "sprintf"
+                        | "vsprintf"
+                        | "snprintf"
+                        | "vsnprintf"
+                        | "wcscpy"
+                        | "wcsncpy"
+                        | "wcscat"
+                        | "wcsncat"
+                        | "swprintf"
+                        | "gets"
+                ) {
+                    return Some((
+                        SinkKind::MemoryCopy,
+                        func.to_string(),
+                        FlowConfidence::Direct,
+                    ));
+                }
+
+                // 2. Allocation (length-driven) sinks
+                if matches!(
+                    func,
+                    "malloc"
+                        | "calloc"
+                        | "realloc"
+                        | "reallocarray"
+                        | "alloca"
+                        | "__builtin_alloca"
+                        | "aligned_alloc"
+                        | "posix_memalign"
+                        | "valloc"
+                        | "pvalloc"
+                        | "strdup"
+                        | "strndup"
+                        | "asprintf"
+                        | "vasprintf"
+                ) {
+                    return Some((
+                        SinkKind::Allocation,
+                        func.to_string(),
+                        FlowConfidence::Direct,
+                    ));
+                }
+
+                // 3. Network-read (attacker data sources)
+                if matches!(
+                    func,
+                    "recv"
+                        | "recvfrom"
+                        | "recvmsg"
+                        | "recvmmsg"
+                        | "SSL_read"
+                        | "SSL_read_ex"
+                        | "BIO_read"
+                        | "BIO_read_ex"
+                        | "gnutls_record_recv"
+                        | "wolfSSL_read"
+                        | "mbedtls_ssl_read"
+                ) {
+                    return Some((
+                        SinkKind::NetworkRead,
+                        func.to_string(),
+                        FlowConfidence::Direct,
+                    ));
+                }
+
+                // 4. Network-write
+                if matches!(
+                    func,
+                    "send"
+                        | "sendto"
+                        | "sendmsg"
+                        | "sendmmsg"
+                        | "SSL_write"
+                        | "SSL_write_ex"
+                        | "BIO_write"
+                        | "BIO_write_ex"
+                        | "gnutls_record_send"
+                        | "wolfSSL_write"
+                        | "mbedtls_ssl_write"
+                ) {
+                    return Some((
+                        SinkKind::NetworkWrite,
+                        func.to_string(),
+                        FlowConfidence::Direct,
+                    ));
+                }
+
+                // 5. Format-string sinks (non-literal format argument)
+                if is_c_non_literal_format_call(func, arg_toks) {
+                    return Some((
+                        SinkKind::FormatString,
+                        func.to_string(),
+                        FlowConfidence::Direct,
+                    ));
+                }
+
+                // 6. Process execution sinks
+                if matches!(
+                    func,
+                    "system"
+                        | "popen"
+                        | "execl"
+                        | "execle"
+                        | "execlp"
+                        | "execv"
+                        | "execve"
+                        | "execvp"
+                        | "execvpe"
+                        | "fexecve"
+                        | "posix_spawn"
+                        | "posix_spawnp"
+                ) {
+                    return Some((
+                        SinkKind::ProcessExec,
+                        func.to_string(),
+                        FlowConfidence::Direct,
+                    ));
+                }
+
+                // 7. Disk & FD I/O (including socket-fd `read()` detection)
+                if matches!(func, "fopen" | "freopen" | "fdopen") {
+                    let kind = classify_open_mode(arg_toks, stripped);
+                    return Some((kind, func.to_string(), FlowConfidence::Direct));
+                }
+                if matches!(func, "open" | "openat") {
+                    let kind = classify_posix_open_flags(arg_toks);
+                    return Some((kind, func.to_string(), FlowConfidence::Direct));
+                }
+                if matches!(func, "read" | "pread" | "readv") {
+                    if c_fd_arg_looks_like_socket(arg_toks) {
+                        return Some((
+                            SinkKind::NetworkRead,
+                            func.to_string(),
+                            FlowConfidence::Direct,
+                        ));
+                    } else if file_has_c_sockets {
+                        return Some((
+                            SinkKind::NetworkRead,
+                            func.to_string(),
+                            FlowConfidence::Heuristic,
+                        ));
+                    } else {
+                        return Some((
+                            SinkKind::DiskRead,
+                            func.to_string(),
+                            FlowConfidence::Direct,
+                        ));
+                    }
+                }
+                if matches!(
+                    func,
+                    "creat"
+                        | "fwrite"
+                        | "fputs"
+                        | "fputc"
+                        | "write"
+                        | "pwrite"
+                        | "writev"
+                        | "unlink"
+                        | "unlinkat"
+                        | "rename"
+                        | "renameat"
+                        | "mkstemp"
+                        | "mkostemp"
+                        | "tmpfile"
+                        | "remove"
+                        | "chmod"
+                        | "chown"
+                        | "mkdir"
+                        | "rmdir"
+                ) {
+                    return Some((
+                        SinkKind::DiskWrite,
+                        func.to_string(),
+                        FlowConfidence::Direct,
+                    ));
+                }
+                if matches!(func, "fread" | "fgets" | "fgetc" | "fscanf") {
+                    return Some((
+                        SinkKind::DiskRead,
+                        func.to_string(),
+                        FlowConfidence::Direct,
+                    ));
+                }
+
+                // 8. Environment reads
+                if matches!(func, "getenv" | "secure_getenv") {
+                    return Some((
+                        SinkKind::EnvRead,
+                        func.to_string(),
+                        FlowConfidence::Direct,
+                    ));
+                }
             }
         }
         _ => {}
@@ -3397,6 +3956,10 @@ fn detect_sql_literal_sinks(
             api: sql_api.to_string(),
             confidence: FlowConfidence::Heuristic,
             detail: clamp_detail(lit.value.trim()),
+            guard: None,
+            length_from_param: false,
+            source_tainted: false,
+            tainted_args: Vec::new(),
         });
     }
     out
@@ -3535,7 +4098,119 @@ fn push_sink_at(
         api: api.to_string(),
         confidence,
         detail: clamp_detail(detail),
+        guard: None,
+        length_from_param: false,
+        source_tainted: false,
+        tainted_args: Vec::new(),
     });
+}
+
+fn classify_posix_open_flags(arg_toks: &[Token<'_>]) -> SinkKind {
+    let has_write = arg_toks.iter().any(|t| {
+        matches!(
+            t.text,
+            "O_WRONLY" | "O_RDWR" | "O_CREAT" | "O_TRUNC" | "O_APPEND" | "O_TMPFILE"
+        )
+    });
+    if has_write {
+        SinkKind::DiskWrite
+    } else {
+        SinkKind::DiskRead
+    }
+}
+
+fn c_fd_arg_looks_like_socket(arg_toks: &[Token<'_>]) -> bool {
+    let args = split_top_level_commas(arg_toks);
+    let Some(first) = args.first() else {
+        return false;
+    };
+    first.iter().any(|tok| {
+        let lower = tok.text.to_ascii_lowercase();
+        lower.contains("sock")
+            || lower.contains("conn")
+            || lower.contains("peer")
+            || lower.contains("client")
+            || lower.contains("net")
+            || lower.contains("ssl")
+            || lower.contains("tls")
+            || lower.contains("chan")
+    })
+}
+
+/// Format-string parameter index for C printf-family functions (`None` if not a printf-family sink).
+fn c_format_arg_index(func: &str) -> Option<usize> {
+    match func {
+        "printf" | "vprintf" => Some(0),
+        "fprintf" | "dprintf" | "sprintf" | "vsprintf" | "vfprintf" | "vdprintf" | "asprintf"
+        | "vasprintf" | "syslog" | "err" | "errx" | "warn" | "warnx" => Some(1),
+        "snprintf" | "vsnprintf" | "swprintf" => Some(2),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `func` is a C printf-family function AND its format argument is NOT a string literal.
+fn is_c_non_literal_format_call(func: &str, arg_toks: &[Token<'_>]) -> bool {
+    let Some(fmt_idx) = c_format_arg_index(func) else {
+        return false;
+    };
+    let args = split_top_level_commas(arg_toks);
+    let Some(fmt_arg) = args.get(fmt_idx) else {
+        return false;
+    };
+    if fmt_arg.is_empty() {
+        return false;
+    }
+    // Safe if every token in the format arg is a string literal (handles adjacent `"a" "b"` concatenation)
+    // or a `gettext("...")` / `_("...")` wrapping a literal.
+    if fmt_arg.iter().all(|t| is_string_tok(t.text)) {
+        return false;
+    }
+    if fmt_arg.iter().any(|t| is_string_tok(t.text))
+        && fmt_arg.len() <= 5
+        && fmt_arg.first().is_some_and(|t| matches!(t.text, "_" | "gettext" | "N_" | "T_"))
+    {
+        return false;
+    }
+    // Safe if ternary choosing between string literals: `cond ? "a" : "b"`
+    if fmt_arg.iter().any(|t| t.text == "?")
+        && fmt_arg.iter().any(|t| t.text == ":")
+        && fmt_arg.iter().filter(|t| is_string_tok(t.text)).count() >= 2
+    {
+        return false;
+    }
+    true
+}
+
+/// Length/size/format/command argument indices that are security-critical for C sinks.
+fn c_sink_critical_arg_indices(api: &str, kind: SinkKind) -> &'static [usize] {
+    match kind {
+        SinkKind::MemoryCopy => match api {
+            "memcpy" | "memmove" | "memset" | "bcopy" | "strncpy" | "strncat" | "stpncpy"
+            | "strlcpy" | "strlcat" | "wcsncpy" | "wcsncat" => &[2],
+            "bzero" | "explicit_bzero" | "snprintf" | "vsnprintf" | "swprintf" => &[1],
+            "strcpy" | "strcat" | "stpcpy" | "wcscpy" | "wcscat" | "sprintf" | "vsprintf" => &[1],
+            "gets" => &[0],
+            _ => &[],
+        },
+        SinkKind::Allocation => match api {
+            "malloc" | "alloca" | "__builtin_alloca" | "valloc" | "pvalloc" | "strdup" | "vla" => {
+                &[0]
+            }
+            "calloc" => &[0, 1],
+            "realloc" | "strndup" | "aligned_alloc" => &[1],
+            "reallocarray" => &[1, 2],
+            "posix_memalign" => &[2],
+            _ => &[],
+        },
+        SinkKind::FormatString => match c_format_arg_index(api) {
+            Some(0) => &[0],
+            Some(1) => &[1],
+            Some(2) => &[2],
+            _ => &[],
+        },
+        SinkKind::ProcessExec => &[0, 1],
+        _ => &[],
+    }
 }
 
 fn format_call_detail(api: &str, arg_toks: &[Token<'_>], stripped: &StrippedSource) -> String {
@@ -3642,11 +4317,14 @@ fn build_function_summary(
     line_starts: &[usize],
     module_globals: &BTreeSet<String>,
     module_candidates: &BTreeSet<String>,
+    fn_api_sinks: &mut [SinkSite],
+    pp_guards: Option<&PreprocessorGuards>,
 ) -> FunctionSummary {
     let body_start = rf.body_tok_start.min(toks.len());
     let body_end = rf.body_tok_end.min(toks.len()).max(body_start);
     let body = &toks[body_start..body_end];
     let body_delims = build_delim_maps(body);
+    let is_c_family = matches!(language, Language::C | Language::Cpp | Language::ObjC);
 
     // Exclude tokens belonging to nested named functions so inner functions don't pollute outer summaries.
     let nested_spans = func_index.nested_byte_spans_for(fn_idx);
@@ -3667,10 +4345,38 @@ fn build_function_summary(
         }
     }
 
+    let mut source_tainted_vars: BTreeSet<String> = BTreeSet::new();
     let mut local_vars: BTreeSet<String> = BTreeSet::new();
 
+    // Seed local `source_tainted_vars` from direct C/C++ network-read buffer arguments
+    // (e.g. `recv(sock, buf, len, 0)` or `read(sock_fd, buf, len)` -> `buf` is attacker-controlled).
+    if is_c_family {
+        for i in 0..body.len() {
+            if is_in_nested_fn(body[i].start) {
+                continue;
+            }
+            let t = body[i].text;
+            if is_c_network_read_fn(t) {
+                if let Some(open_p) = find_call_open_paren(body, i) {
+                    if let Some(close_p) = body_delims.close_paren[open_p] {
+                        let args = split_top_level_commas(&body[open_p + 1..close_p]);
+                        // Buffer argument is arg 1 for recv/recvfrom/read/pread/SSL_read/BIO_read/gnutls_record_recv/wolfSSL_read/mbedtls_ssl_read
+                        if let Some(buf_arg) = args.get(1) {
+                            for tok in *buf_arg {
+                                if is_plain_ident(tok.text) && !is_control_or_non_fn_keyword(tok.text) {
+                                    source_tainted_vars.insert(tok.text.to_string());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 2 fixed-point passes over local assignments (`let x = ...`, `const x = ...`, `x := ...`, `x = ...`)
-    // so `1..N` local assignment chains propagate parameter taint deterministically.
+    // so `1..N` local assignment chains propagate parameter and network-source taint deterministically.
     for pass in 0..2 {
         let mut idx = 0usize;
         while idx < body.len() {
@@ -3711,13 +4417,21 @@ fn build_function_summary(
                         }
                     }
                 }
-                let rhs_taint = collect_taint_in_slice(&body[rhs_start..rhs_end], &taint);
+                let rhs_slice = &body[rhs_start..rhs_end];
+                let rhs_taint = collect_taint_in_slice(rhs_slice, &taint);
+                let rhs_source_tainted = is_c_family
+                    && slice_has_source_taint(rhs_slice, &source_tainted_vars);
                 if !rhs_taint.is_empty() {
-                    for v in lhs_vars {
+                    for v in &lhs_vars {
                         taint
-                            .entry(v)
+                            .entry(v.clone())
                             .or_default()
                             .extend(rhs_taint.iter().copied());
+                    }
+                }
+                if rhs_source_tainted {
+                    for v in &lhs_vars {
+                        source_tainted_vars.insert(v.clone());
                     }
                 }
                 idx = rhs_start;
@@ -3763,10 +4477,89 @@ fn build_function_summary(
                             api: format!("{state_target}[]="),
                             confidence: conf,
                             detail: clamp_detail(&format!("{state_target}[...] = ...")),
+                            guard: pp_guards.and_then(|g| g.for_line(line)).map(str::to_string),
+                            length_from_param: false,
+                            source_tainted: false,
+                            tainted_args: Vec::new(),
                         });
                     }
                 }
             }
+        }
+
+        // C99 VLA detection: `<type> <ident>[<non-constant expr>];` at statement start
+        if is_c_family && t == "[" && i >= 2 {
+            if let Some(close_k) = body_delims.close_bracket[i] {
+                if close_k > i + 1
+                    && body.get(close_k + 1).map(|x| x.text) == Some(";")
+                    && is_plain_ident(body[i - 1].text)
+                    && !is_control_or_non_fn_keyword(body[i - 1].text)
+                    && is_c_vla_decl_prefix(body, i)
+                {
+                    let size_slice = &body[i + 1..close_k];
+                    if is_c_vla_size_expr(size_slice) {
+                        let size_taint = collect_taint_in_slice(size_slice, &taint);
+                        let size_src = slice_has_source_taint(size_slice, &source_tainted_vars);
+                        let tainted_args: Vec<(usize, usize)> =
+                            size_taint.iter().map(|&p| (0, p)).collect();
+                        let preview: String = size_slice
+                            .iter()
+                            .take(6)
+                            .map(|x| x.text)
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        mem_sinks.push(SinkSite {
+                            file: rel_path.to_string(),
+                            function: Some(rf.name.clone()),
+                            line,
+                            kind: SinkKind::Allocation,
+                            api: "vla".to_string(),
+                            confidence: FlowConfidence::Direct,
+                            detail: clamp_detail(&format!("{}[{}]", body[i - 1].text, preview)),
+                            guard: pp_guards.and_then(|g| g.for_line(line)).map(str::to_string),
+                            length_from_param: !size_taint.is_empty(),
+                            source_tainted: size_src,
+                            tainted_args,
+                        });
+                    }
+                }
+            }
+        }
+
+        // C/C++ global struct field assignment (`svr_ses.childpipe = ...`, `ses.packettypes = ...`)
+        if is_c_family
+            && t == "="
+            && i >= 3
+            && body.get(i + 1).map(|x| x.text) != Some("=")
+            && !matches!(body[i - 1].text, "!" | "<" | ">" | "=" | "+" | "-" | "*" | "/" | "|" | "&" | "^")
+            && is_plain_ident(body[i - 1].text)
+            && ((body[i - 2].text == "." && i >= 3 && module_globals.contains(body[i - 3].text))
+                || (body[i - 2].text == ">"
+                    && i >= 4
+                    && body[i - 3].text == "-"
+                    && module_globals.contains(body[i - 4].text)))
+        {
+            let root = if body[i - 2].text == "." {
+                body[i - 3].text
+            } else {
+                body[i - 4].text
+            };
+            let field = body[i - 1].text;
+            let state_target = format!("{root}.{field}");
+            mutates_set.insert(state_target.clone());
+            mem_sinks.push(SinkSite {
+                file: rel_path.to_string(),
+                function: Some(rf.name.clone()),
+                line,
+                kind: SinkKind::MemoryStore,
+                api: format!("{state_target}="),
+                confidence: FlowConfidence::Direct,
+                detail: clamp_detail(&format!("{state_target} = ...")),
+                guard: pp_guards.and_then(|g| g.for_line(line)).map(str::to_string),
+                length_from_param: false,
+                source_tainted: false,
+                tainted_args: Vec::new(),
+            });
         }
 
         // Direct global variable reassignment (`cache = ...` where `cache` is in `module_globals`)
@@ -3786,6 +4579,10 @@ fn build_function_summary(
                 api: format!("{t}="),
                 confidence: FlowConfidence::Direct,
                 detail: clamp_detail(&format!("{t} = ...")),
+                guard: pp_guards.and_then(|g| g.for_line(line)).map(str::to_string),
+                length_from_param: false,
+                source_tainted: false,
+                tainted_args: Vec::new(),
             });
         }
 
@@ -3819,6 +4616,10 @@ fn build_function_summary(
                     api: api.clone(),
                     confidence: conf,
                     detail: clamp_detail(&format!("{api}(...)")),
+                    guard: pp_guards.and_then(|g| g.for_line(line)).map(str::to_string),
+                    length_from_param: false,
+                    source_tainted: false,
+                    tainted_args: Vec::new(),
                 });
             }
         }
@@ -3849,6 +4650,40 @@ fn build_function_summary(
         for (arg_idx, seg) in arg_segments.iter().enumerate() {
             for p_idx in collect_taint_in_slice(seg, &taint) {
                 pairs.insert((arg_idx, p_idx));
+            }
+        }
+        // Annotate matching C/C++ sinks at this call site with parameter/source taint metadata.
+        if is_c_family && !fn_api_sinks.is_empty() {
+            for sink in fn_api_sinks.iter_mut() {
+                if sink.line == line && sink.api == t {
+                    let crit = c_sink_critical_arg_indices(&sink.api, sink.kind);
+                    for &(arg_idx, p_idx) in &pairs {
+                        if !sink.tainted_args.contains(&(arg_idx, p_idx)) {
+                            sink.tainted_args.push((arg_idx, p_idx));
+                        }
+                        if crit.contains(&arg_idx) {
+                            sink.length_from_param = true;
+                        }
+                    }
+                    sink.tainted_args.sort();
+                    for &crit_idx in crit {
+                        if let Some(seg) = arg_segments.get(crit_idx) {
+                            if slice_has_source_taint(seg, &source_tainted_vars) {
+                                sink.source_tainted = true;
+                            }
+                        }
+                    }
+                    if !sink.source_tainted
+                        && matches!(sink.kind, SinkKind::MemoryCopy | SinkKind::FormatString)
+                    {
+                        if arg_segments
+                            .iter()
+                            .any(|seg| slice_has_source_taint(seg, &source_tainted_vars))
+                        {
+                            sink.source_tainted = true;
+                        }
+                    }
+                }
             }
         }
         // If `x.method(y)` is called on a tainted receiver `x`, also propagate receiver taint to arg 0 when method is user-defined.
@@ -3945,7 +4780,118 @@ fn build_function_summary(
         sinks: mem_sinks,
         returns_params: returns_set.into_iter().collect(),
         mutates_state: mutates_set.into_iter().collect(),
+        exported: rf.exported,
+        guard: pp_guards
+            .and_then(|g| g.for_line(rf.line))
+            .map(str::to_string),
     }
+}
+
+fn is_c_network_read_fn(name: &str) -> bool {
+    matches!(
+        name,
+        "recv"
+            | "recvfrom"
+            | "recvmsg"
+            | "recvmmsg"
+            | "read"
+            | "pread"
+            | "readv"
+            | "SSL_read"
+            | "SSL_read_ex"
+            | "BIO_read"
+            | "BIO_read_ex"
+            | "gnutls_record_recv"
+            | "wolfSSL_read"
+            | "mbedtls_ssl_read"
+    )
+}
+
+fn slice_has_source_taint(slice: &[Token<'_>], source_vars: &BTreeSet<String>) -> bool {
+    for (idx, tok) in slice.iter().enumerate() {
+        if is_c_network_read_fn(tok.text)
+            && slice.get(idx + 1).map(|t| t.text) == Some("(")
+        {
+            return true;
+        }
+        if idx > 0 && slice[idx - 1].text == "." {
+            continue;
+        }
+        if source_vars.contains(tok.text) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if tokens immediately before `body[bracket_idx]` form a C variable declaration
+/// (`<type-specifiers> [*] <ident> [`) starting at a statement boundary (`;`, `{`, `}`, `:`, or body start).
+fn is_c_vla_decl_prefix(body: &[Token<'_>], bracket_idx: usize) -> bool {
+    if bracket_idx < 2 {
+        return false;
+    }
+    // `bracket_idx - 1` is the array identifier; walk backward across `*` and type identifiers.
+    let mut k = bracket_idx - 1;
+    let mut saw_type_ident = false;
+    let floor = bracket_idx.saturating_sub(10);
+    while k > floor {
+        k -= 1;
+        let t = body[k].text;
+        if matches!(t, ";" | "{" | "}" | ":") {
+            return saw_type_ident;
+        }
+        if t == "*" {
+            continue;
+        }
+        if is_plain_ident(t)
+            && !matches!(
+                t,
+                "return" | "case" | "else" | "do" | "goto" | "sizeof" | "if" | "for" | "while"
+                    | "switch"
+            )
+        {
+            saw_type_ident = true;
+            continue;
+        }
+        return false;
+    }
+    k == 0 && saw_type_ident
+}
+
+/// Returns `true` if `size_slice` inside `type name[size_slice];` contains a non-constant runtime variable
+/// (ignoring pure numeric literals, `sizeof(...)`, and ALL_CAPS constant macros).
+fn is_c_vla_size_expr(size_slice: &[Token<'_>]) -> bool {
+    let mut i = 0usize;
+    let mut has_runtime_var = false;
+    while i < size_slice.len() {
+        let t = size_slice[i].text;
+        if t == "sizeof" {
+            i += 1;
+            if i < size_slice.len() && size_slice[i].text == "(" {
+                let mut depth = 1usize;
+                i += 1;
+                while i < size_slice.len() && depth > 0 {
+                    if size_slice[i].text == "(" {
+                        depth += 1;
+                    } else if size_slice[i].text == ")" {
+                        depth -= 1;
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if is_plain_ident(t) && !is_control_or_non_fn_keyword(t) {
+            let is_all_caps_const = t.len() >= 2
+                && t.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+            if !is_all_caps_const {
+                has_runtime_var = true;
+            }
+        }
+        i += 1;
+    }
+    has_runtime_var
 }
 
 fn collect_taint_in_slice(
@@ -4109,7 +5055,8 @@ fn match_local_assignment(
             && body.get(eq_pos + 1).map(|x| x.text) != Some(">")
             && eq_pos + 1 < body.len()
         {
-            let is_typed_decl = idx > 0 && is_plain_ident(body[idx - 1].text);
+            let is_typed_decl =
+                idx > 0 && (is_plain_ident(body[idx - 1].text) || body[idx - 1].text == "*");
             let rhs_end = find_rhs_bound(body, delims, eq_pos + 1, language, line_starts);
             return Some((vec![t.to_string()], is_typed_decl, eq_pos + 1, rhs_end));
         }

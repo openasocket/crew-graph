@@ -204,6 +204,8 @@ struct WorkspaceConfigs {
     rust_crate_entry_files: BTreeSet<String>,
     python_scopes: Vec<PythonProjectScope>,
     python_explicit_roots: Vec<String>,
+    c_include_dirs: Vec<String>,
+    c_tu_include_dirs: BTreeMap<String, Vec<String>>,
 }
 
 /// Deterministic local import resolver operating strictly over the discovered project file set.
@@ -228,6 +230,10 @@ pub struct LocalResolver {
     python_scopes: Vec<PythonProjectScope>,
     /// Global deduplicated Python `src/`-layout & `pyproject.toml` source roots.
     python_src_roots: Vec<String>,
+    /// Workspace-wide C/C++ `-I` include directories from `compile_commands.json`.
+    c_include_dirs: Vec<String>,
+    /// Per-TU C/C++ `-I` include directories from `compile_commands.json`.
+    c_tu_include_dirs: BTreeMap<String, Vec<String>>,
 }
 
 impl LocalResolver {
@@ -264,6 +270,7 @@ impl LocalResolver {
         let (js_workspaces, js_workspace_dirs) = load_js_workspaces(&resolved_root)?;
         let ts_scopes = load_ts_configs(&resolved_root, files, &js_workspace_dirs)?;
         let (python_scopes, python_explicit_roots) = load_python_configs(&resolved_root, files)?;
+        let compile_db = crate::c_analysis::CompileDatabase::load_from_root(&resolved_root);
 
         Ok(Self::build_indices(
             file_set,
@@ -275,6 +282,8 @@ impl LocalResolver {
                 rust_crate_entry_files,
                 python_scopes,
                 python_explicit_roots,
+                c_include_dirs: compile_db.all_include_dirs,
+                c_tu_include_dirs: compile_db.tu_include_dirs,
             },
         ))
     }
@@ -418,7 +427,16 @@ impl LocalResolver {
             js_workspaces: cfg.js_workspaces,
             python_scopes,
             python_src_roots,
+            c_include_dirs: cfg.c_include_dirs,
+            c_tu_include_dirs: cfg.c_tu_include_dirs,
         }
+    }
+
+    /// Look up a Cargo workspace crate's `(module_root_dir, entry_file)` by normalized Rust crate identifier.
+    pub fn rust_workspace_crate(&self, crate_ident: &str) -> Option<(&str, &str)> {
+        self.rust_workspace_crates
+            .get(crate_ident)
+            .map(|c| (c.module_root_dir.as_str(), c.entry_file.as_str()))
     }
 
     /// Resolve a single [`ImportSpec`] originating from `from_file` into sorted, deduplicated
@@ -868,7 +886,32 @@ impl LocalResolver {
                 Vec::new()
             }
             Language::C | Language::Cpp | Language::ObjC => {
-                for base in &[from_dir, "", "include", "src"] {
+                // 1. Directory of the including file
+                if let Some(joined) = join_and_normalize_within_root(from_dir, &clean) {
+                    if self.file_set.contains(&joined) {
+                        return vec![joined];
+                    }
+                }
+                // 2. Per-TU `-I` directories from `compile_commands.json`
+                if let Some(tu_dirs) = self.c_tu_include_dirs.get(from_file) {
+                    for base in tu_dirs {
+                        if let Some(joined) = join_and_normalize_within_root(base, &clean) {
+                            if self.file_set.contains(&joined) {
+                                return vec![joined];
+                            }
+                        }
+                    }
+                }
+                // 3. Workspace-wide `-I` directories from `compile_commands.json`
+                for base in &self.c_include_dirs {
+                    if let Some(joined) = join_and_normalize_within_root(base, &clean) {
+                        if self.file_set.contains(&joined) {
+                            return vec![joined];
+                        }
+                    }
+                }
+                // 4. Conventional C/C++ project include roots
+                for base in &["", "include", "src", "lib", "openbsd-compat"] {
                     if let Some(joined) = join_and_normalize_within_root(base, &clean) {
                         if self.file_set.contains(&joined) {
                             return vec![joined];

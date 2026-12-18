@@ -10,9 +10,9 @@ use crate::graph::{
     active_flashmob_owner, build_and_persist, diff_graphs, load_or_refresh_with_policy,
     oversized_file_report_to_json, resolve_path_within_root, validate_owner_id,
     write_atomic_within_root, BlastHop, BuildOptions, CodeGraph, DataflowBoundary, DataflowHop,
-    DataflowOrigin, EdgeRecord, GraphError, PathEdgeStep, StalenessReport, WrapperSink,
-    DEFAULT_DATAFLOW_DEPTH, FLASHMOB_OWNER, GRAPH_CACHE_REL_PATH, GRAPH_REL_PATH,
-    MAX_DATAFLOW_DEPTH, MAX_GRAPH_READ_BYTES,
+    DataflowOrigin, EdgeRecord, EdgeRelationFilter, FunctionPathResult, GraphError, PathEdgeStep,
+    StalenessReport, TaintLead, WrapperSink, DEFAULT_DATAFLOW_DEPTH, FLASHMOB_OWNER,
+    GRAPH_CACHE_REL_PATH, GRAPH_REL_PATH, MAX_DATAFLOW_DEPTH, MAX_GRAPH_READ_BYTES,
 };
 use crate::json::JsonVal;
 use crate::lang::{ImportKind, LocalResolver, SymbolKind};
@@ -121,6 +121,7 @@ pub enum Subcommand {
     Match {
         pattern: String,
     },
+    Taint,
 }
 
 impl Subcommand {
@@ -149,6 +150,7 @@ impl Subcommand {
             Subcommand::Stores => "stores",
             Subcommand::Dataflow { .. } => "dataflow",
             Subcommand::Match { .. } => "match",
+            Subcommand::Taint => "taint",
         }
     }
 
@@ -172,6 +174,7 @@ impl Subcommand {
                 | Subcommand::Stores
                 | Subcommand::Dataflow { .. }
                 | Subcommand::Match { .. }
+                | Subcommand::Taint
         )
     }
 
@@ -183,11 +186,13 @@ impl Subcommand {
             Subcommand::Outline { .. }
                 | Subcommand::Symbol { .. }
                 | Subcommand::Symbols
+                | Subcommand::Orphans
                 | Subcommand::DeadExports
                 | Subcommand::Diff { .. }
                 | Subcommand::Batch
                 | Subcommand::Stores
                 | Subcommand::Dataflow { .. }
+                | Subcommand::Taint
         )
     }
 }
@@ -232,6 +237,7 @@ impl BlastDirection {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QueryFilters {
     pub direction: BlastDirection,
+    pub relation: EdgeRelationFilter,
     pub lang: Option<Language>,
     pub prefix: Option<String>,
     pub offset: usize,
@@ -240,12 +246,14 @@ pub struct QueryFilters {
     pub strict: bool,
     pub kind: Option<SymbolKind>,
     pub exported_only: bool,
+    pub entrypoints_only: bool,
 }
 
 impl QueryFilters {
     fn from_request(req: &CliRequest) -> Self {
         Self {
             direction: req.direction,
+            relation: req.relation,
             lang: req.lang,
             prefix: req.prefix.clone(),
             offset: req.offset,
@@ -254,6 +262,7 @@ impl QueryFilters {
             strict: req.strict,
             kind: req.kind,
             exported_only: req.exported_only,
+            entrypoints_only: req.entrypoints_only,
         }
     }
 
@@ -306,8 +315,11 @@ pub struct CliRequest {
     pub level: usize,
     pub direction: BlastDirection,
     pub flow_direction: FlowDirection,
+    pub relation: EdgeRelationFilter,
     pub sink: Option<SinkKind>,
     pub direct_only: bool,
+    pub entrypoints_only: bool,
+    pub list: bool,
     pub lang: Option<Language>,
     pub prefix: Option<String>,
     pub file: Option<String>,
@@ -401,7 +413,7 @@ pub fn help_text() -> &'static str {
         "  deps <file>...               List direct outgoing dependencies of one or more files\n",
         "  rdeps <file>...              List direct incoming dependents of one or more files\n",
         "  blast-radius <file>...       Compute bounded N-hop upstream/downstream impact set\n",
-        "  path <from> <to>             Find shortest dependency path(s) from <from> to <to>\n",
+        "  path <from> <to>             Find shortest file or function call path(s) from <from> to <to>\n",
         "  outline <file>               Show cached exports, definitions, and imports for <file>\n",
         "  cycles                       Detect circular dependencies (Tarjan SCC + self-loops)\n",
         "  symbol <name>                Locate definitions, exports, and references for <name>\n",
@@ -417,18 +429,22 @@ pub fn help_text() -> &'static str {
         "  export --format <fmt> [tgt]  Export bounded Mermaid flowchart or Graphviz DOT diagram\n",
         "  externals [file]             List external/stdlib package dependencies and importing files\n",
         "  unresolved [file]            List unresolved local/relative import specifiers\n",
-        "  stores                       List detected storage/state/network/process sinks and wrappers\n",
+        "  stores                       List detected storage/memory/allocation/format/network/process sinks\n",
         "  dataflow <symbol>            Trace forward/backward cross-function dataflow around <symbol>\n",
+        "  taint                        Trace attacker-source/entrypoint paths to dangerous C/systems sinks\n",
         "  match <pattern>              Read-only token-aware structural search ($VAR / $$$) scoped by graph\n\n",
         "OPTIONS:\n",
         "  --root <dir>                 Project root directory (default: .)\n",
-        "  --depth <n>                  Max hop depth for blast-radius/overlap/subgraph/export/dataflow/match\n",
+        "  --depth <n>                  Max hop depth for blast-radius/overlap/subgraph/export/dataflow/taint/match\n",
         "  --level <n>                  Directory prefix depth 1..=8 for modules/export (default: 2)\n",
+        "  --relation <rel>             Filter edges for deps/rdeps/blast-radius/path/subgraph (all|imports|calls|indirect-calls)\n",
+        "  --list                       Print full blast-radius member file list in text mode\n",
+        "  --entrypoints                Focus orphans output on detected entrypoints (main/fuzzer/daemon/lib API)\n",
         "  --vs                         Separator between file set A and set B for overlap\n",
         "  --against <path>             Relative path to baseline graph.json for diff\n",
         "  --format <mermaid|dot>       Output diagram format for export\n",
         "  --package <name>             Filter externals to a single package name (e.g. serde, react)\n",
-        "  --sink <kind>                Filter stores by sink kind (disk-write, db-write, memory-store, ...)\n",
+        "  --sink <kind>                Filter stores/taint by kind (memory-copy, allocation, format-string, network-read, disk-write, process-exec, ...)\n",
         "  --direct-only                Exclude transitive wrapper functions from stores output\n",
         "  --in-blast-radius <file>     Scope match to <file> and its N-hop blast radius\n",
         "  --direction <dir>            Direction: blast-radius/match (upstream|downstream|both) or dataflow (in|out|both)\n",
@@ -602,6 +618,9 @@ where
     let mut null_delim = false;
     let mut json = false;
     let mut force = false;
+    let mut list = false;
+    let mut entrypoints_only = false;
+    let mut relation: Option<EdgeRelationFilter> = None;
     let mut vs_split_pos: Option<usize> = None;
     let mut against: Option<String> = None;
     let mut format: Option<ExportFormat> = None;
@@ -656,6 +675,32 @@ where
         }
         if arg == "--stdin" {
             stdin = true;
+            idx += 1;
+            continue;
+        }
+        if arg == "--list" {
+            list = true;
+            idx += 1;
+            continue;
+        }
+        if arg == "--entrypoints" {
+            entrypoints_only = true;
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--relation=") {
+            relation = Some(parse_relation_flag(val)?);
+            idx += 1;
+            continue;
+        }
+        if arg == "--relation" {
+            idx += 1;
+            let val = raw_args.get(idx).ok_or_else(|| {
+                CliError::Usage(
+                    "--relation requires one of: all, imports, calls, indirect-calls".into(),
+                )
+            })?;
+            relation = Some(parse_relation_flag(val)?);
             idx += 1;
             continue;
         }
@@ -1232,9 +1277,13 @@ where
                 pattern: positionals[1].clone(),
             }
         }
+        "taint" => {
+            expect_arg_count("taint", &positionals, 1)?;
+            Subcommand::Taint
+        }
         other => {
             return Err(CliError::Usage(format!(
-                "unknown subcommand '{other}' (expected: build, deps, rdeps, blast-radius, path, outline, cycles, symbol, symbols, modules, orphans, dead-exports, stats, overlap, subgraph, diff, batch, export, externals, unresolved, stores, dataflow, match)"
+                "unknown subcommand '{other}' (expected: build, deps, rdeps, blast-radius, path, outline, cycles, symbol, symbols, modules, orphans, dead-exports, stats, overlap, subgraph, diff, batch, export, externals, unresolved, stores, dataflow, taint, match)"
             )));
         }
     };
@@ -1282,9 +1331,34 @@ where
             "--package is only supported with the 'externals' subcommand".into(),
         ));
     }
-    if sink.is_some() && !matches!(command, Subcommand::Stores) {
+    if sink.is_some() && !matches!(command, Subcommand::Stores | Subcommand::Taint) {
         return Err(CliError::Usage(
-            "--sink is only supported with the 'stores' subcommand".into(),
+            "--sink is only supported with 'stores' and 'taint'".into(),
+        ));
+    }
+    if list && !matches!(command, Subcommand::BlastRadius { .. }) {
+        return Err(CliError::Usage(
+            "--list is only supported with the 'blast-radius' subcommand".into(),
+        ));
+    }
+    if entrypoints_only && !matches!(command, Subcommand::Orphans) {
+        return Err(CliError::Usage(
+            "--entrypoints is only supported with the 'orphans' subcommand".into(),
+        ));
+    }
+    if relation.is_some()
+        && !matches!(
+            command,
+            Subcommand::Deps { .. }
+                | Subcommand::Rdeps { .. }
+                | Subcommand::BlastRadius { .. }
+                | Subcommand::Path { .. }
+                | Subcommand::Subgraph { .. }
+        )
+    {
+        return Err(CliError::Usage(
+            "--relation is only supported with 'deps', 'rdeps', 'blast-radius', 'path', and 'subgraph'"
+                .into(),
         ));
     }
     if direct_only && !matches!(command, Subcommand::Stores) {
@@ -1323,10 +1397,11 @@ where
                 | Subcommand::Export { .. }
                 | Subcommand::Dataflow { .. }
                 | Subcommand::Match { .. }
+                | Subcommand::Taint
         )
     {
         return Err(CliError::Usage(
-            "--depth is only supported with 'blast-radius', 'overlap', 'subgraph', 'export', 'dataflow', and 'match'"
+            "--depth is only supported with 'blast-radius', 'overlap', 'subgraph', 'export', 'dataflow', 'taint', and 'match'"
                 .into(),
         ));
     }
@@ -1358,7 +1433,7 @@ where
         ));
     }
 
-    let clamped_depth = if matches!(command, Subcommand::Dataflow { .. }) {
+    let clamped_depth = if matches!(command, Subcommand::Dataflow { .. } | Subcommand::Taint) {
         depth
             .unwrap_or(DEFAULT_DATAFLOW_DEPTH)
             .min(MAX_DATAFLOW_DEPTH)
@@ -1377,8 +1452,11 @@ where
         level: clamped_level,
         direction,
         flow_direction,
+        relation: relation.unwrap_or(EdgeRelationFilter::All),
         sink,
         direct_only,
+        entrypoints_only,
+        list,
         lang,
         prefix,
         file,
@@ -1455,7 +1533,15 @@ fn parse_flow_direction_flag(raw: &str) -> Result<FlowDirection, CliError> {
 fn parse_sink_flag(raw: &str) -> Result<SinkKind, CliError> {
     SinkKind::parse(raw).ok_or_else(|| {
         CliError::Usage(format!(
-            "invalid --sink '{raw}': expected disk-write, disk-read, db-write, db-read, memory-store, network-write, network-read, process-exec, or env-read"
+            "invalid --sink '{raw}': expected disk-write, disk-read, db-write, db-read, memory-store, memory-copy, allocation, format-string, network-write, network-read, process-exec, or env-read"
+        ))
+    })
+}
+
+fn parse_relation_flag(raw: &str) -> Result<EdgeRelationFilter, CliError> {
+    EdgeRelationFilter::parse(raw).ok_or_else(|| {
+        CliError::Usage(format!(
+            "invalid --relation '{raw}': expected all, imports, calls, or indirect-calls"
         ))
     })
 }
@@ -1717,14 +1803,58 @@ pub fn execute_request_with_stdin<R: Read>(
             (g, stale, p)
         }
         Subcommand::Path { from, to } => {
-            let from_rel =
-                resolve_path_within_root(&resolved_root, from).map_err(GraphError::from)?;
-            let to_rel =
-                resolve_path_within_root(&resolved_root, to).map_err(GraphError::from)?;
+            let from_rel_opt = if from.contains(':') {
+                None
+            } else {
+                resolve_path_within_root(&resolved_root, from).ok()
+            };
+            let to_rel_opt = if to.contains(':') {
+                None
+            } else {
+                resolve_path_within_root(&resolved_root, to).ok()
+            };
             let (g, stale) = load_graph()?;
-            let max_paths = req.top.unwrap_or(1).max(1);
-            let p = path_payload(&g, &from_rel, &to_rel, max_paths);
-            (g, stale, p)
+            let both_are_graph_files = from_rel_opt
+                .as_deref()
+                .is_some_and(|f| g.node(f).is_some())
+                && to_rel_opt.as_deref().is_some_and(|t| g.node(t).is_some());
+            if both_are_graph_files {
+                let max_paths = req.top.unwrap_or(1).max(1);
+                let p = path_payload_filtered(
+                    &g,
+                    from_rel_opt.as_deref().unwrap_or(from),
+                    to_rel_opt.as_deref().unwrap_or(to),
+                    max_paths,
+                    filters.relation,
+                );
+                (g, stale, p)
+            } else if from.contains(':')
+                || to.contains(':')
+                || (from_rel_opt.as_deref().is_none_or(|f| !f.contains('.'))
+                    && to_rel_opt.as_deref().is_none_or(|t| !t.contains('.')))
+            {
+                let (g_full, stale_full) = load_or_refresh_with_policy(
+                    &resolved_root,
+                    req.refresh,
+                    req.force,
+                    req.owner.clone(),
+                    query_read_only,
+                    true,
+                    walk_limits,
+                    req.jobs,
+                )?;
+                let fn_res = g_full.shortest_function_path(from, to);
+                let p = function_path_payload(&fn_res);
+                (g_full, stale_full, p)
+            } else {
+                let from_rel =
+                    resolve_path_within_root(&resolved_root, from).map_err(GraphError::from)?;
+                let to_rel =
+                    resolve_path_within_root(&resolved_root, to).map_err(GraphError::from)?;
+                let max_paths = req.top.unwrap_or(1).max(1);
+                let p = path_payload_filtered(&g, &from_rel, &to_rel, max_paths, filters.relation);
+                (g, stale, p)
+            }
         }
         Subcommand::Outline { file } => {
             let target_rel =
@@ -1793,7 +1923,7 @@ pub fn execute_request_with_stdin<R: Read>(
             let targets =
                 resolve_target_files("subgraph", &resolved_root, files, req.stdin, stdin_reader)?;
             let (g, stale) = load_graph()?;
-            let p = subgraph_payload(&g, &targets, req.depth);
+            let p = subgraph_payload_filtered(&g, &targets, req.depth, filters.relation);
             (g, stale, p)
         }
         Subcommand::Diff { against } => {
@@ -1910,6 +2040,11 @@ pub fn execute_request_with_stdin<R: Read>(
                 walk_limits,
                 req.jobs,
             )?;
+            (g, stale, p)
+        }
+        Subcommand::Taint => {
+            let (g, stale) = load_graph()?;
+            let p = taint_payload_filtered(&g, req.sink, req.depth, &filters);
             (g, stale, p)
         }
     };
@@ -2259,6 +2394,10 @@ pub fn extract_paths_from_payload(
         Subcommand::Match { .. } => {
             collect_object_file_field(payload, "matches", "file", &mut out, &mut seen);
         }
+        Subcommand::Taint => {
+            collect_object_file_field(payload, "leads", "sinkFile", &mut out, &mut seen);
+            collect_object_file_field(payload, "leads", "sourceFile", &mut out, &mut seen);
+        }
         Subcommand::Build
         | Subcommand::Outline { .. }
         | Subcommand::Modules
@@ -2319,12 +2458,15 @@ pub fn build_payload(graph: &CodeGraph) -> JsonVal {
 fn edge_entry_json(
     graph: &CodeGraph,
     file: &str,
+    relation: &str,
     weight: usize,
     symbols: &[String],
     lines: &[usize],
+    guard: Option<&str>,
 ) -> JsonVal {
     let mut em = BTreeMap::new();
     em.insert("file".to_string(), JsonVal::from(file));
+    em.insert("relation".to_string(), JsonVal::from(relation));
     em.insert("weight".to_string(), JsonVal::from(weight));
     em.insert(
         "symbols".to_string(),
@@ -2334,6 +2476,9 @@ fn edge_entry_json(
         "lines".to_string(),
         JsonVal::Arr(lines.iter().map(|&l| JsonVal::from(l)).collect()),
     );
+    if let Some(g) = guard {
+        em.insert("guard".to_string(), JsonVal::from(g));
+    }
     if let Some(node) = graph.node(file) {
         em.insert(
             "language".to_string(),
@@ -2343,6 +2488,11 @@ fn edge_entry_json(
         em.insert("fanOut".to_string(), JsonVal::from(node.fan_out));
         em.insert("instability".to_string(), JsonVal::from(node.instability));
         em.insert("isTest".to_string(), JsonVal::from(node.is_test));
+        if let Some(ref ng) = node.guard {
+            if guard.is_none() {
+                em.insert("guard".to_string(), JsonVal::from(ng.as_str()));
+            }
+        }
     }
     JsonVal::Obj(em)
 }
@@ -2362,6 +2512,7 @@ fn path_step_json(step: &PathEdgeStep) -> JsonVal {
     let mut sm = BTreeMap::new();
     sm.insert("from".to_string(), JsonVal::from(step.from.as_str()));
     sm.insert("to".to_string(), JsonVal::from(step.to.as_str()));
+    sm.insert("relation".to_string(), JsonVal::from(step.relation.as_str()));
     sm.insert(
         "symbols".to_string(),
         JsonVal::Arr(
@@ -2375,6 +2526,9 @@ fn path_step_json(step: &PathEdgeStep) -> JsonVal {
         "lines".to_string(),
         JsonVal::Arr(step.lines.iter().map(|&l| JsonVal::from(l)).collect()),
     );
+    if let Some(ref g) = step.guard {
+        sm.insert("guard".to_string(), JsonVal::from(g.as_str()));
+    }
     JsonVal::Obj(sm)
 }
 
@@ -2392,17 +2546,33 @@ pub fn deps_payload_filtered(
     filters: &QueryFilters,
 ) -> JsonVal {
     let node_opt = graph.node(target_rel);
-    let edges = graph.direct_deps(target_rel);
+    let edges = graph.direct_deps_with_relation(target_rel, filters.relation);
     let deps_arr: Vec<JsonVal> = edges
         .into_iter()
         .filter(|edge| filters.matches_graph_file(graph, &edge.to))
         .skip(filters.offset)
-        .map(|edge| edge_entry_json(graph, &edge.to, edge.weight, &edge.symbols, &edge.lines))
+        .map(|edge| {
+            edge_entry_json(
+                graph,
+                &edge.to,
+                &edge.relation,
+                edge.weight,
+                &edge.symbols,
+                &edge.lines,
+                edge.guard.as_deref(),
+            )
+        })
         .collect();
 
     let mut m = base_envelope("deps");
     m.insert("target".to_string(), JsonVal::from(target_rel));
     m.insert("found".to_string(), JsonVal::from(node_opt.is_some()));
+    if filters.relation != EdgeRelationFilter::All {
+        m.insert(
+            "relation".to_string(),
+            JsonVal::from(filters.relation.as_str()),
+        );
+    }
     if let Some(n) = node_opt {
         m.insert("language".to_string(), JsonVal::from(n.language.as_str()));
         m.insert("fanIn".to_string(), JsonVal::from(n.fan_in));
@@ -2429,7 +2599,8 @@ pub fn multi_deps_payload_filtered(
 ) -> JsonVal {
     let mut found_targets = Vec::new();
     let mut missing_targets = Vec::new();
-    let mut agg: BTreeMap<&str, (usize, BTreeSet<&str>, BTreeSet<usize>)> = BTreeMap::new();
+    let mut agg: BTreeMap<&str, (&str, usize, BTreeSet<&str>, BTreeSet<usize>, Option<&str>)> =
+        BTreeMap::new();
 
     for target in targets {
         if graph.node(target).is_some() {
@@ -2437,16 +2608,22 @@ pub fn multi_deps_payload_filtered(
         } else {
             missing_targets.push(target.as_str());
         }
-        for edge in graph.direct_deps(target) {
-            let entry = agg
-                .entry(edge.to.as_str())
-                .or_insert_with(|| (0, BTreeSet::new(), BTreeSet::new()));
-            entry.0 += edge.weight;
+        for edge in graph.direct_deps_with_relation(target, filters.relation) {
+            let entry = agg.entry(edge.to.as_str()).or_insert_with(|| {
+                (
+                    edge.relation.as_str(),
+                    0,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
+                    edge.guard.as_deref(),
+                )
+            });
+            entry.1 += edge.weight;
             for s in &edge.symbols {
-                entry.1.insert(s.as_str());
+                entry.2.insert(s.as_str());
             }
             for &line in &edge.lines {
-                entry.2.insert(line);
+                entry.3.insert(line);
             }
         }
     }
@@ -2455,10 +2632,10 @@ pub fn multi_deps_payload_filtered(
         .into_iter()
         .filter(|(file, _)| filters.matches_graph_file(graph, file))
         .skip(filters.offset)
-        .map(|(file, (weight, syms, lines))| {
+        .map(|(file, (rel, weight, syms, lines, guard))| {
             let sym_vec: Vec<String> = syms.into_iter().map(String::from).collect();
             let line_vec: Vec<usize> = lines.into_iter().collect();
-            edge_entry_json(graph, file, weight, &sym_vec, &line_vec)
+            edge_entry_json(graph, file, rel, weight, &sym_vec, &line_vec, guard)
         })
         .collect();
 
@@ -2494,17 +2671,33 @@ pub fn rdeps_payload_filtered(
     filters: &QueryFilters,
 ) -> JsonVal {
     let node_opt = graph.node(target_rel);
-    let edges = graph.direct_rdeps(target_rel);
+    let edges = graph.direct_rdeps_with_relation(target_rel, filters.relation);
     let rdeps_arr: Vec<JsonVal> = edges
         .into_iter()
         .filter(|edge| filters.matches_graph_file(graph, &edge.from))
         .skip(filters.offset)
-        .map(|edge| edge_entry_json(graph, &edge.from, edge.weight, &edge.symbols, &edge.lines))
+        .map(|edge| {
+            edge_entry_json(
+                graph,
+                &edge.from,
+                &edge.relation,
+                edge.weight,
+                &edge.symbols,
+                &edge.lines,
+                edge.guard.as_deref(),
+            )
+        })
         .collect();
 
     let mut m = base_envelope("rdeps");
     m.insert("target".to_string(), JsonVal::from(target_rel));
     m.insert("found".to_string(), JsonVal::from(node_opt.is_some()));
+    if filters.relation != EdgeRelationFilter::All {
+        m.insert(
+            "relation".to_string(),
+            JsonVal::from(filters.relation.as_str()),
+        );
+    }
     if let Some(n) = node_opt {
         m.insert("language".to_string(), JsonVal::from(n.language.as_str()));
         m.insert("fanIn".to_string(), JsonVal::from(n.fan_in));
@@ -2531,7 +2724,8 @@ pub fn multi_rdeps_payload_filtered(
 ) -> JsonVal {
     let mut found_targets = Vec::new();
     let mut missing_targets = Vec::new();
-    let mut agg: BTreeMap<&str, (usize, BTreeSet<&str>, BTreeSet<usize>)> = BTreeMap::new();
+    let mut agg: BTreeMap<&str, (&str, usize, BTreeSet<&str>, BTreeSet<usize>, Option<&str>)> =
+        BTreeMap::new();
 
     for target in targets {
         if graph.node(target).is_some() {
@@ -2539,16 +2733,22 @@ pub fn multi_rdeps_payload_filtered(
         } else {
             missing_targets.push(target.as_str());
         }
-        for edge in graph.direct_rdeps(target) {
-            let entry = agg
-                .entry(edge.from.as_str())
-                .or_insert_with(|| (0, BTreeSet::new(), BTreeSet::new()));
-            entry.0 += edge.weight;
+        for edge in graph.direct_rdeps_with_relation(target, filters.relation) {
+            let entry = agg.entry(edge.from.as_str()).or_insert_with(|| {
+                (
+                    edge.relation.as_str(),
+                    0,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
+                    edge.guard.as_deref(),
+                )
+            });
+            entry.1 += edge.weight;
             for s in &edge.symbols {
-                entry.1.insert(s.as_str());
+                entry.2.insert(s.as_str());
             }
             for &line in &edge.lines {
-                entry.2.insert(line);
+                entry.3.insert(line);
             }
         }
     }
@@ -2557,10 +2757,10 @@ pub fn multi_rdeps_payload_filtered(
         .into_iter()
         .filter(|(file, _)| filters.matches_graph_file(graph, file))
         .skip(filters.offset)
-        .map(|(file, (weight, syms, lines))| {
+        .map(|(file, (rel, weight, syms, lines, guard))| {
             let sym_vec: Vec<String> = syms.into_iter().map(String::from).collect();
             let line_vec: Vec<usize> = lines.into_iter().collect();
-            edge_entry_json(graph, file, weight, &sym_vec, &line_vec)
+            edge_entry_json(graph, file, rel, weight, &sym_vec, &line_vec, guard)
         })
         .collect();
 
@@ -2596,7 +2796,7 @@ pub fn blast_radius_payload_filtered(
     max_depth: usize,
     filters: &QueryFilters,
 ) -> JsonVal {
-    let br = graph.blast_radius(target_rel, max_depth);
+    let br = graph.blast_radius_with_relation(target_rel, max_depth, filters.relation);
 
     let include_upstream = matches!(
         filters.direction,
@@ -2673,7 +2873,7 @@ pub fn multi_blast_radius_payload_filtered(
     max_depth: usize,
     filters: &QueryFilters,
 ) -> JsonVal {
-    let br = graph.multi_blast_radius(targets, max_depth);
+    let br = graph.multi_blast_radius_with_relation(targets, max_depth, filters.relation);
 
     let include_upstream = matches!(
         filters.direction,
@@ -2776,7 +2976,17 @@ pub fn path_payload(
     to_rel: &str,
     max_paths: usize,
 ) -> JsonVal {
-    let res = graph.shortest_path(from_rel, to_rel, max_paths);
+    path_payload_filtered(graph, from_rel, to_rel, max_paths, EdgeRelationFilter::All)
+}
+
+pub fn path_payload_filtered(
+    graph: &CodeGraph,
+    from_rel: &str,
+    to_rel: &str,
+    max_paths: usize,
+    rel_filter: EdgeRelationFilter,
+) -> JsonVal {
+    let res = graph.shortest_path_with_relation(from_rel, to_rel, max_paths, rel_filter);
 
     let path_arr: Vec<JsonVal> = res.path.iter().map(|s| JsonVal::from(s.as_str())).collect();
     let steps_arr: Vec<JsonVal> = res.steps.iter().map(path_step_json).collect();
@@ -2784,6 +2994,9 @@ pub fn path_payload(
     let mut m = base_envelope("path");
     m.insert("from".to_string(), JsonVal::from(res.from.as_str()));
     m.insert("to".to_string(), JsonVal::from(res.to.as_str()));
+    if rel_filter != EdgeRelationFilter::All {
+        m.insert("relation".to_string(), JsonVal::from(rel_filter.as_str()));
+    }
     m.insert("fromFound".to_string(), JsonVal::from(res.from_found));
     m.insert("toFound".to_string(), JsonVal::from(res.to_found));
     m.insert("found".to_string(), JsonVal::from(res.found));
@@ -2810,6 +3023,49 @@ pub fn path_payload(
         m.insert("pathCount".to_string(), JsonVal::from(paths_arr.len()));
         m.insert("paths".to_string(), JsonVal::Arr(paths_arr));
     }
+    JsonVal::Obj(m)
+}
+
+pub fn function_path_payload(res: &FunctionPathResult) -> JsonVal {
+    let path_arr: Vec<JsonVal> = res.path.iter().map(|s| JsonVal::from(s.as_str())).collect();
+    let steps_arr: Vec<JsonVal> = res
+        .steps
+        .iter()
+        .map(|s| {
+            let mut sm = BTreeMap::new();
+            sm.insert("fromFile".to_string(), JsonVal::from(s.from_file.as_str()));
+            sm.insert(
+                "fromFunction".to_string(),
+                JsonVal::from(s.from_function.as_str()),
+            );
+            sm.insert("toFile".to_string(), JsonVal::from(s.to_file.as_str()));
+            sm.insert(
+                "toFunction".to_string(),
+                JsonVal::from(s.to_function.as_str()),
+            );
+            sm.insert("callLine".to_string(), JsonVal::from(s.call_line));
+            sm.insert(
+                "confidence".to_string(),
+                JsonVal::from(s.confidence.as_str()),
+            );
+            sm.insert(
+                "relation".to_string(),
+                JsonVal::from(if s.indirect { "indirect-calls" } else { "calls" }),
+            );
+            JsonVal::Obj(sm)
+        })
+        .collect();
+
+    let mut m = base_envelope("path");
+    m.insert("mode".to_string(), JsonVal::from("function"));
+    m.insert("from".to_string(), JsonVal::from(res.from.as_str()));
+    m.insert("to".to_string(), JsonVal::from(res.to.as_str()));
+    m.insert("fromFound".to_string(), JsonVal::from(res.from_found));
+    m.insert("toFound".to_string(), JsonVal::from(res.to_found));
+    m.insert("found".to_string(), JsonVal::from(res.found));
+    m.insert("hopCount".to_string(), JsonVal::from(res.hop_count));
+    m.insert("path".to_string(), JsonVal::Arr(path_arr));
+    m.insert("steps".to_string(), JsonVal::Arr(steps_arr));
     JsonVal::Obj(m)
 }
 
@@ -3393,6 +3649,9 @@ pub fn orphans_payload_filtered(graph: &CodeGraph, filters: &QueryFilters) -> Js
         om.insert("fanOut".to_string(), JsonVal::from(item.fan_out));
         om.insert("exports".to_string(), JsonVal::from(item.exports));
         om.insert("definitions".to_string(), JsonVal::from(item.definitions));
+        if let Some(ref reason) = item.entrypoint_reason {
+            om.insert("reason".to_string(), JsonVal::from(reason.as_str()));
+        }
         JsonVal::Obj(om)
     };
 
@@ -3404,17 +3663,24 @@ pub fn orphans_payload_filtered(graph: &CodeGraph, filters: &QueryFilters) -> Js
         .map(orphan_file_json)
         .collect();
 
-    let orphans_arr: Vec<JsonVal> = report
-        .orphans
-        .iter()
-        .filter(|f| filters.matches_file(&f.file, Some(f.language.as_str()), false))
-        .skip(filters.offset)
-        .map(orphan_file_json)
-        .collect();
+    let orphans_arr: Vec<JsonVal> = if filters.entrypoints_only {
+        Vec::new()
+    } else {
+        report
+            .orphans
+            .iter()
+            .filter(|f| filters.matches_file(&f.file, Some(f.language.as_str()), false))
+            .skip(filters.offset)
+            .map(orphan_file_json)
+            .collect()
+    };
 
     let mut m = base_envelope("orphans");
     if filters.offset > 0 {
         m.insert("offset".to_string(), JsonVal::from(filters.offset));
+    }
+    if filters.entrypoints_only {
+        m.insert("entrypointsOnly".to_string(), JsonVal::from(true));
     }
     m.insert(
         "entrypointCount".to_string(),
@@ -3622,7 +3888,116 @@ fn sink_site_json(site: &SinkSite) -> JsonVal {
     if !site.detail.is_empty() {
         sm.insert("detail".to_string(), JsonVal::from(site.detail.as_str()));
     }
+    if let Some(ref g) = site.guard {
+        sm.insert("guard".to_string(), JsonVal::from(g.as_str()));
+    }
+    if site.length_from_param {
+        sm.insert("lengthFromParam".to_string(), JsonVal::from(true));
+    }
+    if site.source_tainted {
+        sm.insert("sourceTainted".to_string(), JsonVal::from(true));
+    }
+    if !site.tainted_args.is_empty() {
+        sm.insert(
+            "taintedArgs".to_string(),
+            JsonVal::Arr(
+                site.tainted_args
+                    .iter()
+                    .map(|&(a, p)| JsonVal::Arr(vec![JsonVal::from(a), JsonVal::from(p)]))
+                    .collect(),
+            ),
+        );
+    }
     JsonVal::Obj(sm)
+}
+
+fn taint_lead_json(lead: &TaintLead) -> JsonVal {
+    let mut lm = BTreeMap::new();
+    lm.insert("sourceFile".to_string(), JsonVal::from(lead.source_file.as_str()));
+    lm.insert(
+        "sourceFunction".to_string(),
+        JsonVal::from(lead.source_function.as_str()),
+    );
+    lm.insert("sourceLine".to_string(), JsonVal::from(lead.source_line));
+    lm.insert("sourceKind".to_string(), JsonVal::from(lead.source_kind.as_str()));
+    lm.insert("sourceApi".to_string(), JsonVal::from(lead.source_api.as_str()));
+    lm.insert("sinkFile".to_string(), JsonVal::from(lead.sink_file.as_str()));
+    if let Some(ref sf) = lead.sink_function {
+        lm.insert("sinkFunction".to_string(), JsonVal::from(sf.as_str()));
+    }
+    lm.insert("sinkLine".to_string(), JsonVal::from(lead.sink_line));
+    lm.insert("sinkKind".to_string(), JsonVal::from(lead.sink_kind.as_str()));
+    lm.insert("sinkApi".to_string(), JsonVal::from(lead.sink_api.as_str()));
+    if !lead.sink_detail.is_empty() {
+        lm.insert("sinkDetail".to_string(), JsonVal::from(lead.sink_detail.as_str()));
+    }
+    lm.insert(
+        "lengthFromParam".to_string(),
+        JsonVal::from(lead.length_from_param),
+    );
+    lm.insert(
+        "sourceTainted".to_string(),
+        JsonVal::from(lead.source_tainted),
+    );
+    lm.insert("hop".to_string(), JsonVal::from(lead.hop));
+    lm.insert(
+        "via".to_string(),
+        JsonVal::Arr(lead.via.iter().map(|v| JsonVal::from(v.as_str())).collect()),
+    );
+    lm.insert(
+        "confidence".to_string(),
+        JsonVal::from(lead.confidence.as_str()),
+    );
+    if let Some(ref g) = lead.guard {
+        lm.insert("guard".to_string(), JsonVal::from(g.as_str()));
+    }
+    JsonVal::Obj(lm)
+}
+
+pub fn taint_payload_filtered(
+    graph: &CodeGraph,
+    filter_kind: Option<SinkKind>,
+    max_depth: usize,
+    filters: &QueryFilters,
+) -> JsonVal {
+    let report = graph.query_taint(filter_kind, filters.prefix.as_deref(), max_depth);
+    let extra_file_filter = filters.lang.is_some() || filters.tests_only || filters.exclude_tests;
+    let filtered_leads: Vec<&TaintLead> = report
+        .leads
+        .iter()
+        .filter(|l| !extra_file_filter || filters.matches_graph_file(graph, &l.sink_file))
+        .collect();
+
+    let mut by_kind_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for l in &filtered_leads {
+        *by_kind_counts
+            .entry(l.sink_kind.as_str().to_string())
+            .or_insert(0) += 1;
+    }
+
+    let leads_arr: Vec<JsonVal> = filtered_leads
+        .into_iter()
+        .skip(filters.offset)
+        .map(taint_lead_json)
+        .collect();
+    let by_kind_obj: BTreeMap<String, JsonVal> = by_kind_counts
+        .into_iter()
+        .map(|(k, v)| (k, JsonVal::from(v)))
+        .collect();
+
+    let mut m = base_envelope("taint");
+    if let Some(kind) = filter_kind {
+        m.insert("sink".to_string(), JsonVal::from(kind.as_str()));
+    }
+    if let Some(ref pref) = filters.prefix {
+        m.insert("prefix".to_string(), JsonVal::from(pref.as_str()));
+    }
+    m.insert("maxDepth".to_string(), JsonVal::from(report.max_depth));
+    m.insert("sourceCount".to_string(), JsonVal::from(report.source_count));
+    m.insert("leadCount".to_string(), JsonVal::from(leads_arr.len()));
+    m.insert("byKind".to_string(), JsonVal::Obj(by_kind_obj));
+    m.insert("leads".to_string(), JsonVal::Arr(leads_arr));
+    JsonVal::Obj(m)
 }
 
 fn wrapper_sink_json(wrapper: &WrapperSink) -> JsonVal {
@@ -3958,6 +4333,7 @@ fn edge_record_json(edge: &EdgeRecord) -> JsonVal {
     let mut em = BTreeMap::new();
     em.insert("from".to_string(), JsonVal::from(edge.from.as_str()));
     em.insert("to".to_string(), JsonVal::from(edge.to.as_str()));
+    em.insert("relation".to_string(), JsonVal::from(edge.relation.as_str()));
     em.insert("weight".to_string(), JsonVal::from(edge.weight));
     em.insert(
         "symbols".to_string(),
@@ -3972,6 +4348,9 @@ fn edge_record_json(edge: &EdgeRecord) -> JsonVal {
         "lines".to_string(),
         JsonVal::Arr(edge.lines.iter().map(|&l| JsonVal::from(l)).collect()),
     );
+    if let Some(ref g) = edge.guard {
+        em.insert("guard".to_string(), JsonVal::from(g.as_str()));
+    }
     JsonVal::Obj(em)
 }
 
@@ -4131,7 +4510,16 @@ pub fn subgraph_payload(
     seed_files: &[String],
     max_depth: usize,
 ) -> JsonVal {
-    let report = graph.extract_subgraph(seed_files, max_depth);
+    subgraph_payload_filtered(graph, seed_files, max_depth, EdgeRelationFilter::All)
+}
+
+pub fn subgraph_payload_filtered(
+    graph: &CodeGraph,
+    seed_files: &[String],
+    max_depth: usize,
+    rel_filter: EdgeRelationFilter,
+) -> JsonVal {
+    let report = graph.extract_subgraph_with_relation(seed_files, max_depth, rel_filter);
 
     let nodes_arr: Vec<JsonVal> = report
         .nodes
@@ -4759,6 +5147,21 @@ fn execute_batch_line(
                 .unwrap_or(false);
             (
                 stores_payload_filtered(graph, filter_kind, !direct_only, &filters),
+                item_top,
+            )
+        }
+        "taint" => {
+            let filter_kind = match obj.get("sink").and_then(JsonVal::as_str) {
+                Some(raw_s) => Some(parse_sink_flag(raw_s)?),
+                None => None,
+            };
+            let taint_depth = obj
+                .get("depth")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(DEFAULT_DATAFLOW_DEPTH)
+                .min(MAX_DATAFLOW_DEPTH);
+            (
+                taint_payload_filtered(graph, filter_kind, taint_depth, &filters),
                 item_top,
             )
         }
@@ -5643,7 +6046,21 @@ fn format_human_summary(
             lines.push(format!("deps ({label}): {} outgoing", deps.len()));
             for item in deps.iter().take(50) {
                 if let Some(f) = item.get("file").and_then(JsonVal::as_str) {
-                    lines.push(format!("  -> {f}"));
+                    let rel = item
+                        .get("relation")
+                        .and_then(JsonVal::as_str)
+                        .unwrap_or("imports");
+                    let rel_tag = if rel != "imports" {
+                        format!(" [{rel}]")
+                    } else {
+                        String::new()
+                    };
+                    let guard_tag = item
+                        .get("guard")
+                        .and_then(JsonVal::as_str)
+                        .map(|g| format!(" [#ifdef {g}]"))
+                        .unwrap_or_default();
+                    lines.push(format!("  -> {f}{rel_tag}{guard_tag}"));
                 }
             }
         }
@@ -5656,7 +6073,21 @@ fn format_human_summary(
             lines.push(format!("rdeps ({label}): {} incoming", rdeps.len()));
             for item in rdeps.iter().take(50) {
                 if let Some(f) = item.get("file").and_then(JsonVal::as_str) {
-                    lines.push(format!("  <- {f}"));
+                    let rel = item
+                        .get("relation")
+                        .and_then(JsonVal::as_str)
+                        .unwrap_or("imports");
+                    let rel_tag = if rel != "imports" {
+                        format!(" [{rel}]")
+                    } else {
+                        String::new()
+                    };
+                    let guard_tag = item
+                        .get("guard")
+                        .and_then(JsonVal::as_str)
+                        .map(|g| format!(" [#ifdef {g}]"))
+                        .unwrap_or_default();
+                    lines.push(format!("  <- {f}{rel_tag}{guard_tag}"));
                 }
             }
         }
@@ -5677,6 +6108,34 @@ fn format_human_summary(
             lines.push(format!(
                 "blast-radius ({label}): {total} impacted ({up} upstream, {down} downstream)"
             ));
+            if let Some(uarr) = payload.get("upstream").and_then(JsonVal::as_arr) {
+                if !uarr.is_empty() {
+                    lines.push(format!("  upstream ({up}):"));
+                    for h in uarr.iter().take(50) {
+                        let f = h.get("file").and_then(JsonVal::as_str).unwrap_or("?");
+                        let hop = h.get("hop").and_then(JsonVal::as_usize).unwrap_or(0);
+                        let via = h.get("via").and_then(JsonVal::as_str).unwrap_or("?");
+                        lines.push(format!("    [hop {hop}] {f} (via {via})"));
+                    }
+                    if uarr.len() > 50 {
+                        lines.push(format!("    ... and {} more upstream", uarr.len() - 50));
+                    }
+                }
+            }
+            if let Some(darr) = payload.get("downstream").and_then(JsonVal::as_arr) {
+                if !darr.is_empty() {
+                    lines.push(format!("  downstream ({down}):"));
+                    for h in darr.iter().take(50) {
+                        let f = h.get("file").and_then(JsonVal::as_str).unwrap_or("?");
+                        let hop = h.get("hop").and_then(JsonVal::as_usize).unwrap_or(0);
+                        let via = h.get("via").and_then(JsonVal::as_str).unwrap_or("?");
+                        lines.push(format!("    [hop {hop}] {f} (via {via})"));
+                    }
+                    if darr.len() > 50 {
+                        lines.push(format!("    ... and {} more downstream", darr.len() - 50));
+                    }
+                }
+            }
         }
         Subcommand::Path { from, to } => {
             let from_s = payload.get("from").and_then(JsonVal::as_str).unwrap_or(from);
@@ -5866,9 +6325,14 @@ fn format_human_summary(
                 }
             }
             if let Some(earr) = payload.get("entrypoints").and_then(JsonVal::as_arr) {
-                for e in earr.iter().take(20) {
+                for e in earr.iter().take(40) {
                     if let Some(f) = e.get("file").and_then(JsonVal::as_str) {
-                        lines.push(format!("  entrypoint: {f}"));
+                        let reason_part = e
+                            .get("reason")
+                            .and_then(JsonVal::as_str)
+                            .map(|r| format!(" ({r})"))
+                            .unwrap_or_default();
+                        lines.push(format!("  entrypoint: {f}{reason_part}"));
                     }
                 }
             }
@@ -6111,7 +6575,19 @@ fn format_human_summary(
                         .and_then(JsonVal::as_str)
                         .map(|f| format!(" in {f}"))
                         .unwrap_or_default();
-                    lines.push(format!("  [{conf}] {kind} {file}:{line}{func_part} ({api})"));
+                    let mut tags = String::new();
+                    if s.get("sourceTainted").and_then(JsonVal::as_bool) == Some(true) {
+                        tags.push_str(" [tainted]");
+                    }
+                    if s.get("lengthFromParam").and_then(JsonVal::as_bool) == Some(true) {
+                        tags.push_str(" [len<-param]");
+                    }
+                    if let Some(g) = s.get("guard").and_then(JsonVal::as_str) {
+                        tags.push_str(&format!(" [#ifdef {g}]"));
+                    }
+                    lines.push(format!(
+                        "  [{conf}] {kind} {file}:{line}{func_part} ({api}){tags}"
+                    ));
                 }
             }
             if let Some(warr) = payload.get("wrappers").and_then(JsonVal::as_arr) {
@@ -6252,6 +6728,65 @@ fn format_human_summary(
                 }
             }
         }
+        Subcommand::Taint => {
+            let lead_count = payload
+                .get("leadCount")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            let src_count = payload
+                .get("sourceCount")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            let kind_summary = payload
+                .get("byKind")
+                .and_then(JsonVal::as_obj)
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| v.as_usize().map(|n| format!("{k}={n}")))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            if kind_summary.is_empty() {
+                lines.push(format!(
+                    "taint: {lead_count} leads from {src_count} sources/entrypoints"
+                ));
+            } else {
+                lines.push(format!(
+                    "taint: {lead_count} leads ({kind_summary}) from {src_count} sources/entrypoints"
+                ));
+            }
+            if let Some(larr) = payload.get("leads").and_then(JsonVal::as_arr) {
+                for l in larr.iter().take(35) {
+                    let sfile = l.get("sinkFile").and_then(JsonVal::as_str).unwrap_or("?");
+                    let sline = l.get("sinkLine").and_then(JsonVal::as_usize).unwrap_or(0);
+                    let skind = l.get("sinkKind").and_then(JsonVal::as_str).unwrap_or("?");
+                    let sapi = l.get("sinkApi").and_then(JsonVal::as_str).unwrap_or("?");
+                    let src_kind = l.get("sourceKind").and_then(JsonVal::as_str).unwrap_or("?");
+                    let via: Vec<&str> = l
+                        .get("via")
+                        .and_then(JsonVal::as_arr)
+                        .map(|arr| arr.iter().filter_map(JsonVal::as_str).collect())
+                        .unwrap_or_default();
+                    let mut tags = String::new();
+                    if l.get("sourceTainted").and_then(JsonVal::as_bool) == Some(true) {
+                        tags.push_str("[tainted]");
+                    }
+                    if l.get("lengthFromParam").and_then(JsonVal::as_bool) == Some(true) {
+                        tags.push_str("[len<-param]");
+                    }
+                    let guard_tag = l
+                        .get("guard")
+                        .and_then(JsonVal::as_str)
+                        .map(|g| format!(" [#ifdef {g}]"))
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "  {tags} {skind} {sfile}:{sline} ({sapi}) <- {src_kind} [{}]{guard_tag}",
+                        via.join(" -> ")
+                    ));
+                }
+            }
+        }
     }
 
     if let Some(ref out_rel) = compacted.full_report_path {
@@ -6331,8 +6866,11 @@ mod tests {
                 level: DEFAULT_MODULE_LEVEL,
                 direction: BlastDirection::Both,
                 flow_direction: FlowDirection::Both,
+                relation: EdgeRelationFilter::All,
                 sink: None,
                 direct_only: false,
+                entrypoints_only: false,
+                list: false,
                 lang: None,
                 prefix: None,
                 file: None,
@@ -6419,8 +6957,11 @@ mod tests {
             level: DEFAULT_MODULE_LEVEL,
             direction: BlastDirection::Both,
             flow_direction: FlowDirection::Both,
+            relation: EdgeRelationFilter::All,
             sink: None,
             direct_only: false,
+            entrypoints_only: false,
+            list: false,
             lang: None,
             prefix: None,
             file: None,

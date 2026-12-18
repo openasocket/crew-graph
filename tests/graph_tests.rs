@@ -5802,3 +5802,449 @@ fn match_json_respects_8192_byte_budget_on_many_hits() {
     assert!(ws.path().join("reports/full-match.json").is_file());
 }
 
+#[test]
+fn c_cross_tu_call_graph_and_function_path_and_macros() {
+    let ws = TempWorkspace::new("c-call-graph-p0a");
+    ws.write(
+        "src/sshbuf.h",
+        "#ifndef SSHBUF_H\n\
+         #define SSHBUF_H\n\
+         int sshbuf_get_string_direct(void *buf, const char **p, size_t *len);\n\
+         #define sshbuf_skip_string(buf) sshbuf_get_string_direct(buf, NULL, NULL)\n\
+         #endif\n",
+    );
+    ws.write(
+        "src/sshkey.h",
+        "#ifndef SSHKEY_H\n\
+         #define SSHKEY_H\n\
+         int sshkey_from_blob(const unsigned char *blob, size_t blen);\n\
+         #endif\n",
+    );
+    ws.write(
+        "src/sshbuf.c",
+        "#include \"sshbuf.h\"\n\
+         static void private_helper(void) {}\n\
+         int sshbuf_get_string_direct(void *buf, const char **p, size_t *len) {\n\
+             private_helper();\n\
+             return 0;\n\
+         }\n",
+    );
+    ws.write(
+        "src/sshkey.c",
+        "#include \"sshkey.h\"\n\
+         #include \"sshbuf.h\"\n\
+         int sshkey_from_blob(const unsigned char *blob, size_t blen) {\n\
+             return sshbuf_skip_string((void *)blob);\n\
+         }\n",
+    );
+    ws.write(
+        "src/sshd_session.c",
+        "static void local_only(void) {}\n\
+         int parse_hostkeys(const unsigned char *b, size_t n) {\n\
+             local_only();\n\
+             return sshkey_from_blob(b, n);\n\
+         }\n\
+         int main(int argc, char **argv) {\n\
+             return parse_hostkeys((const unsigned char *)argv[0], (size_t)argc);\n\
+         }\n",
+    );
+
+    let root = ws.path().to_str().unwrap();
+    let (build, _) = parse_cli_json(&["build", "--json", "--root", root]);
+    assert_eq!(build.get("nodeCount").and_then(JsonVal::as_usize), Some(5));
+
+    // File-level call path works across TUs even without #include "sshkey.h", and flows through macro `sshbuf_skip_string`!
+    let (path_res, _) = parse_cli_json(&[
+        "path",
+        "src/sshd_session.c",
+        "src/sshbuf.c",
+        "--relation",
+        "calls",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(path_res.get("found").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(path_res.get("hopCount").and_then(JsonVal::as_usize), Some(2));
+    let nodes: Vec<&str> = path_res
+        .get("path")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert_eq!(
+        nodes,
+        vec!["src/sshd_session.c", "src/sshkey.c", "src/sshbuf.c"]
+    );
+
+    // Function-level path (`main` -> `sshbuf_get_string_direct`) traverses cross-TU + macro expansion directly!
+    let (fn_path, _) = parse_cli_json(&[
+        "path",
+        "main",
+        "sshbuf_get_string_direct",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(fn_path.get("mode").and_then(JsonVal::as_str), Some("function"));
+    assert_eq!(fn_path.get("found").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(fn_path.get("hopCount").and_then(JsonVal::as_usize), Some(3));
+    let fn_chain: Vec<&str> = fn_path
+        .get("path")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert_eq!(
+        fn_chain,
+        vec![
+            "src/sshd_session.c:main",
+            "src/sshd_session.c:parse_hostkeys",
+            "src/sshkey.c:sshkey_from_blob",
+            "src/sshbuf.c:sshbuf_get_string_direct",
+        ]
+    );
+}
+
+#[test]
+fn c_security_sinks_taxonomy_vla_format_string_and_taint_lite() {
+    let ws = TempWorkspace::new("c-sinks-taint-p0b-p3");
+    ws.write(
+        "src/net_handler.c",
+        "#include <string.h>\n\
+         #include <stdlib.h>\n\
+         #include <stdio.h>\n\
+         struct session_state { int active; };\n\
+         struct session_state g_sess;\n\
+         void copy_payload(char *dst, const char *src, size_t n) {\n\
+             char stack_vla[n];\n\
+             char *heap = malloc(n);\n\
+             memcpy(dst, src, n);\n\
+             g_sess.active = 1;\n\
+             printf(\"safe literal %zu\\n\", n);\n\
+             printf(src);\n\
+             free(heap);\n\
+             (void)stack_vla;\n\
+         }\n\
+         void handle_client(int sock_fd) {\n\
+             char buf[256];\n\
+             char out[256];\n\
+             ssize_t r = recv(sock_fd, buf, sizeof(buf), 0);\n\
+             if (r > 0) {\n\
+                 copy_payload(out, buf, (size_t)r);\n\
+             }\n\
+             system(buf);\n\
+         }\n",
+    );
+
+    let root = ws.path().to_str().unwrap();
+    let (_, _) = parse_cli_json(&["build", "--json", "--root", root]);
+
+    let (memcopy, _) = parse_cli_json(&[
+        "stores",
+        "--sink",
+        "memory-copy",
+        "--direct-only",
+        "--json",
+        "--root",
+        root,
+    ]);
+    let mc_sinks = memcopy.get("sinks").and_then(JsonVal::as_arr).unwrap();
+    assert!(mc_sinks.iter().any(|s| {
+        s.get("api").and_then(JsonVal::as_str) == Some("memcpy")
+            && s.get("lengthFromParam").and_then(JsonVal::as_bool) == Some(true)
+    }));
+
+    let (allocs, _) = parse_cli_json(&[
+        "stores",
+        "--sink",
+        "allocation",
+        "--direct-only",
+        "--json",
+        "--root",
+        root,
+    ]);
+    let alloc_sinks = allocs.get("sinks").and_then(JsonVal::as_arr).unwrap();
+    assert!(alloc_sinks.iter().any(|s| {
+        s.get("api").and_then(JsonVal::as_str) == Some("malloc")
+            && s.get("lengthFromParam").and_then(JsonVal::as_bool) == Some(true)
+    }));
+    assert!(alloc_sinks.iter().any(|s| {
+        s.get("api").and_then(JsonVal::as_str) == Some("vla")
+            && s.get("lengthFromParam").and_then(JsonVal::as_bool) == Some(true)
+    }));
+
+    let (fmts, _) = parse_cli_json(&[
+        "stores",
+        "--sink",
+        "format-string",
+        "--direct-only",
+        "--json",
+        "--root",
+        root,
+    ]);
+    let fmt_sinks = fmts.get("sinks").and_then(JsonVal::as_arr).unwrap();
+    assert_eq!(fmt_sinks.len(), 1);
+    assert_eq!(fmt_sinks[0].get("api").and_then(JsonVal::as_str), Some("printf"));
+
+    let (netr, _) = parse_cli_json(&["stores", "--sink", "network-read", "--direct-only", "--json", "--root", root]);
+    assert_eq!(netr.get("sinkCount").and_then(JsonVal::as_usize), Some(1));
+    let (pexec, _) = parse_cli_json(&["stores", "--sink", "process-exec", "--direct-only", "--json", "--root", root]);
+    assert_eq!(pexec.get("sinkCount").and_then(JsonVal::as_usize), Some(1));
+    let (mstore, _) = parse_cli_json(&["stores", "--sink", "memory-store", "--direct-only", "--json", "--root", root]);
+    assert!(mstore.get("sinkCount").and_then(JsonVal::as_usize).unwrap_or(0) >= 1);
+
+    let (taint, raw_len) = parse_cli_json(&["taint", "--json", "--root", root]);
+    assert!(raw_len <= MAX_OUTPUT_BYTES);
+    let leads = taint.get("leads").and_then(JsonVal::as_arr).unwrap();
+    assert!(leads.iter().any(|l| {
+        l.get("sinkApi").and_then(JsonVal::as_str) == Some("memcpy")
+            && l.get("sourceKind").and_then(JsonVal::as_str) == Some("network-read")
+            && l.get("lengthFromParam").and_then(JsonVal::as_bool) == Some(true)
+    }));
+    assert!(leads.iter().any(|l| {
+        l.get("sinkApi").and_then(JsonVal::as_str) == Some("malloc")
+            && l.get("sourceKind").and_then(JsonVal::as_str) == Some("network-read")
+    }));
+    assert!(leads.iter().any(|l| {
+        l.get("sinkApi").and_then(JsonVal::as_str) == Some("system")
+            && l.get("sourceTainted").and_then(JsonVal::as_bool) == Some(true)
+    }));
+}
+
+#[test]
+fn c_fn_pointer_dispatch_tables_vtables_and_setter_edges() {
+    let ws = TempWorkspace::new("c-fn-ptr-p1a");
+    ws.write(
+        "src/packet.h",
+        "typedef struct PacketType { unsigned char type; void (*handler)(void); } packettype;\n",
+    );
+    ws.write("src/auth_handler.c", "void recv_msg_userauth(void) {}\n");
+    ws.write(
+        "src/session_tbl.c",
+        "#include \"packet.h\"\n\
+         static const packettype svr_packettypes[] = {\n\
+             { 50, recv_msg_userauth },\n\
+             { 0, NULL }\n\
+         };\n",
+    );
+    ws.write(
+        "src/process_pkt.c",
+        "#include \"packet.h\"\n\
+         void process_packet(packettype *tbl, int i) {\n\
+             tbl[i].handler();\n\
+         }\n",
+    );
+
+    ws.write(
+        "src/dispatch.c",
+        "struct ssh { void (*dispatch[64])(int); };\n\
+         void ssh_dispatch_set(struct ssh *s, int t, void (*fn)(int)) {\n\
+             s->dispatch[t] = fn;\n\
+         }\n\
+         void ssh_dispatch_run(struct ssh *s, int t) {\n\
+             (*s->dispatch[t])(t);\n\
+         }\n",
+    );
+    ws.write(
+        "src/kex_handler.c",
+        "void input_kexinit(int t) { (void)t; }\n\
+         void setup_kex(struct ssh *s) {\n\
+             ssh_dispatch_set(s, 20, &input_kexinit);\n\
+         }\n",
+    );
+
+    ws.write(
+        "src/cfilter.h",
+        "struct Curl_cftype { const char *name; int (*do_recv)(void *cf); };\n",
+    );
+    ws.write(
+        "src/cf_sock.c",
+        "#include \"cfilter.h\"\n\
+         static int cf_socket_recv(void *cf) { (void)cf; return 0; }\n\
+         struct Curl_cftype Curl_cft_tcp = { \"TCP\", cf_socket_recv };\n",
+    );
+    ws.write(
+        "src/cfilters.c",
+        "#include \"cfilter.h\"\n\
+         int run_recv(struct Curl_cftype *cft, void *cf) {\n\
+             return cft->do_recv(cf);\n\
+         }\n",
+    );
+
+    let root = ws.path().to_str().unwrap();
+    let (_, _) = parse_cli_json(&["build", "--json", "--root", root]);
+
+    let (p1, _) = parse_cli_json(&[
+        "path",
+        "src/process_pkt.c",
+        "src/auth_handler.c",
+        "--relation",
+        "indirect-calls",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(p1.get("found").and_then(JsonVal::as_bool), Some(true));
+
+    let (p2, _) = parse_cli_json(&[
+        "path",
+        "src/dispatch.c",
+        "src/kex_handler.c",
+        "--relation",
+        "indirect-calls",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(p2.get("found").and_then(JsonVal::as_bool), Some(true));
+
+    let (p3, _) = parse_cli_json(&[
+        "path",
+        "src/cfilters.c",
+        "src/cf_sock.c",
+        "--relation",
+        "indirect-calls",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(p3.get("found").and_then(JsonVal::as_bool), Some(true));
+
+    let (fp, _) = parse_cli_json(&["path", "run_recv", "cf_socket_recv", "--json", "--root", root]);
+    assert_eq!(fp.get("found").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(fp.get("hopCount").and_then(JsonVal::as_usize), Some(1));
+}
+
+#[test]
+fn c_ifdef_guards_and_compile_commands_pruning() {
+    let ws = TempWorkspace::new("c-ifdef-compdb-p1b");
+    ws.write(
+        "include/custom.h",
+        "#ifndef CUSTOM_H\n#define CUSTOM_H\nint active_api(void);\n#endif\n",
+    );
+    ws.write(
+        "src/app.c",
+        "#include \"custom.h\"\n\
+         int main(void) {\n\
+         #ifdef USE_FAST_PATH\n\
+             return active_api();\n\
+         #else\n\
+             return disabled_shim();\n\
+         #endif\n\
+         }\n",
+    );
+    ws.write("src/active.c", "int active_api(void) { return 42; }\n");
+    ws.write(
+        "openbsd-compat/shim.c",
+        "#ifndef HAVE_SHIM\n\
+         int disabled_shim(void) { return 0; }\n\
+         #endif\n",
+    );
+
+    let root = ws.path().to_str().unwrap();
+
+    let (_, _) = parse_cli_json(&["build", "--json", "--root", root]);
+    let graph_json =
+        parse_json(&fs::read_to_string(ws.path().join(".crew/graph.json")).unwrap()).unwrap();
+    let shim_node = graph_json
+        .get("nodes")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .find(|n| n.get("file").and_then(JsonVal::as_str) == Some("openbsd-compat/shim.c"))
+        .expect("shim node");
+    assert_eq!(
+        shim_node.get("guard").and_then(JsonVal::as_str),
+        Some("!HAVE_SHIM")
+    );
+
+    let compdb = format!(
+        r#"[
+  {{"directory": "{root}", "file": "src/app.c", "arguments": ["cc", "-DUSE_FAST_PATH", "-Iinclude", "-c", "src/app.c"]}},
+  {{"directory": "{root}", "file": "src/active.c", "arguments": ["cc", "-Iinclude", "-c", "src/active.c"]}}
+]"#
+    );
+    ws.write("compile_commands.json", &compdb);
+
+    let (_, _) = parse_cli_json(&["build", "--force", "--json", "--root", root]);
+    let (to_active, _) =
+        parse_cli_json(&["path", "src/app.c", "src/active.c", "--json", "--root", root]);
+    assert_eq!(to_active.get("found").and_then(JsonVal::as_bool), Some(true));
+    let (to_shim, _) = parse_cli_json(&[
+        "path",
+        "src/app.c",
+        "openbsd-compat/shim.c",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(to_shim.get("found").and_then(JsonVal::as_bool), Some(false));
+
+    let g2 = parse_json(&fs::read_to_string(ws.path().join(".crew/graph.json")).unwrap()).unwrap();
+    let nodes2 = g2.get("nodes").and_then(JsonVal::as_arr).unwrap();
+    let app_n = nodes2
+        .iter()
+        .find(|n| n.get("file").and_then(JsonVal::as_str) == Some("src/app.c"))
+        .unwrap();
+    let shim_n = nodes2
+        .iter()
+        .find(|n| n.get("file").and_then(JsonVal::as_str) == Some("openbsd-compat/shim.c"))
+        .unwrap();
+    assert_eq!(app_n.get("compiled").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(shim_n.get("compiled").and_then(JsonVal::as_bool), Some(false));
+}
+
+#[test]
+fn c_usability_blast_radius_member_list_and_c_entrypoint_seeding() {
+    let ws = TempWorkspace::new("c-usability-p2");
+    ws.write("include/mylib.h", "int mylib_public_fn(int x);\n");
+    ws.write("lib/api.c", "int mylib_public_fn(int x) { return x + 1; }\n");
+    ws.write(
+        "src/svr.c",
+        "#if MULTI\nint dropbear_main(int argc, char **argv)\n#else\nint main(int argc, char **argv)\n#endif\n{\n    return mylib_public_fn(argc);\n}\n",
+    );
+    ws.write(
+        "fuzz/target.c",
+        "int LLVMFuzzerTestOneInput(const unsigned char *data, size_t size) {\n    return (int)size;\n}\n",
+    );
+    ws.write("src/unused.c", "void dead_fn(void) {}\n");
+
+    let root = ws.path().to_str().unwrap();
+    let (_, _) = parse_cli_json(&["build", "--json", "--root", root]);
+
+    let br_human = run_cli(&["blast-radius", "lib/api.c", "--list", "--root", root]);
+    assert!(br_human.status.success());
+    let br_out = String::from_utf8_lossy(&br_human.stdout);
+    assert!(br_out.contains("blast-radius (lib/api.c):"), "got: {br_out}");
+    assert!(
+        br_out.contains("src/svr.c"),
+        "expected member file src/svr.c in: {br_out}"
+    );
+
+    let (ep_json, _) = parse_cli_json(&["orphans", "--entrypoints", "--json", "--root", root]);
+    assert_eq!(
+        ep_json.get("entrypointsOnly").and_then(JsonVal::as_bool),
+        Some(true)
+    );
+    assert_eq!(ep_json.get("orphanCount").and_then(JsonVal::as_usize), Some(0));
+    let ep_files: Vec<&str> = ep_json
+        .get("entrypoints")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|e| e.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert!(
+        ep_files.contains(&"src/svr.c"),
+        "expected src/svr.c in {ep_files:?}"
+    );
+    assert!(
+        ep_files.contains(&"fuzz/target.c"),
+        "expected fuzz/target.c in {ep_files:?}"
+    );
+    assert!(!ep_files.contains(&"src/unused.c"));
+}
+

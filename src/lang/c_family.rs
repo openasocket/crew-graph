@@ -88,7 +88,30 @@ pub fn scan_c_family(src: &str) -> ScannedFile {
                     continue;
                 }
             }
-            i += 1;
+            // Skip entire `#define` directive line (including backslash continuations) so
+            // macro definitions are not mistaken for C function definitions.
+            if dir == "define" {
+                let mut k = i + 2;
+                while k < tokens.len() {
+                    if tokens[k].text == "\n" {
+                        let prev_backslash = k > 0 && tokens[k - 1].text == "\\";
+                        k += 1;
+                        if !prev_backslash {
+                            break;
+                        }
+                        continue;
+                    }
+                    k += 1;
+                }
+                i = k;
+                continue;
+            }
+            // Skip other single-line preprocessor directives (`#if`, `#ifdef`, `#else`, `#endif`, `#pragma`, etc.).
+            let mut k = i + 1;
+            while k < tokens.len() && tokens[k].text != "\n" {
+                k += 1;
+            }
+            i = k;
             continue;
         }
 
@@ -161,7 +184,7 @@ pub fn scan_c_family(src: &str) -> ScannedFile {
             }
         }
 
-        // Top-level function definition: `... ident ( ... ) [const|noexcept|override]* {`
+        // Top-level function definition: `... ident ( ... ) [const|noexcept|override|__attribute__((...))|#endif]* {`
         if brace_depth == 0
             && is_plain_ident(t)
             && !NON_FUNC_NAMES.contains(&t)
@@ -170,13 +193,51 @@ pub fn scan_c_family(src: &str) -> ScannedFile {
         {
             if let Some(after_paren) = skip_balanced_parens(&tokens, i + 1) {
                 let mut k = after_paren;
-                while k < tokens.len()
-                    && matches!(
-                        tokens[k].text,
-                        "const" | "noexcept" | "override" | "final" | "\n"
-                    )
-                {
-                    k += 1;
+                let mut alt_header: Option<(String, usize, bool)> = None;
+                let mut saw_else_branch = false;
+                while k < tokens.len() {
+                    let kt = tokens[k].text;
+                    if matches!(kt, "const" | "noexcept" | "override" | "final" | "\n") {
+                        k += 1;
+                        continue;
+                    }
+                    if kt == "__attribute__" && k + 1 < tokens.len() && tokens[k + 1].text == "(" {
+                        if let Some(after_attr) = skip_balanced_parens(&tokens, k + 1) {
+                            k = after_attr;
+                            continue;
+                        }
+                    }
+                    if kt == "#" && k + 1 < tokens.len() {
+                        let pdir = tokens[k + 1].text;
+                        if matches!(pdir, "else" | "elif" | "endif" | "if" | "ifdef" | "ifndef") {
+                            if matches!(pdir, "else" | "elif") {
+                                saw_else_branch = true;
+                            }
+                            while k < tokens.len() && tokens[k].text != "\n" {
+                                k += 1;
+                            }
+                            continue;
+                        }
+                    }
+                    // Handle `#if ... int alt_fn(...) #else int main(...) #endif {`
+                    if saw_else_branch && is_plain_ident(kt) && !NON_FUNC_NAMES.contains(&kt) {
+                        if k + 1 < tokens.len() && tokens[k + 1].text == "(" {
+                            if let Some(after_alt) = skip_balanced_parens(&tokens, k + 1) {
+                                let alt_line = line_for_offset(&line_starts, tokens[k].start);
+                                alt_header = Some((kt.to_string(), alt_line, !is_static));
+                                k = after_alt;
+                                continue;
+                            }
+                        } else if !matches!(kt, "{" | ";" | "}") {
+                            k += 1;
+                            continue;
+                        }
+                    }
+                    if saw_else_branch && matches!(kt, "*" | "&") {
+                        k += 1;
+                        continue;
+                    }
+                    break;
                 }
                 if k < tokens.len() && tokens[k].text == "{" {
                     let name = t.to_string();
@@ -192,6 +253,18 @@ pub fn scan_c_family(src: &str) -> ScannedFile {
                         line,
                         exported,
                     });
+                    if let Some((alt_name, alt_line, alt_exp)) = alt_header {
+                        if alt_exp {
+                            export_set.insert(alt_name.clone());
+                        }
+                        defined_names.insert(alt_name.clone());
+                        definitions.push(SymbolDef {
+                            name: alt_name,
+                            kind: SymbolKind::Function,
+                            line: alt_line,
+                            exported: alt_exp,
+                        });
+                    }
                     is_static = false;
                     i = k;
                     continue;

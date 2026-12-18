@@ -994,6 +994,8 @@ export function handleAuth(req: Request) {
             sinks: Vec::new(),
             returns_params: Vec::new(),
             mutates_state: Vec::new(),
+            exported: true,
+            guard: None,
         }];
         let hits =
             match_pattern_in_source("src/auth.ts", Language::TypeScript, src, &pat, Some(&funcs));
