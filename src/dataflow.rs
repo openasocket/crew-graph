@@ -257,6 +257,8 @@ pub struct CallFlow {
     /// Sorted `(callee_arg_index, caller_param_index)` pairs showing which caller parameter indices
     /// (or local variables derived from them via `1..N` local assignments) flow into `callee` arguments.
     pub arg_param_indices: Vec<(usize, usize)>,
+    /// Sorted callee argument indices that directly carry inbound network/source taint from this function.
+    pub source_tainted_args: Vec<usize>,
 }
 
 /// Lightweight lexical summary of a named function or method definition.
@@ -5351,7 +5353,8 @@ fn build_function_summary(
     }
 
     // Extract outgoing `CallFlow` entries and in-memory state mutations.
-    let mut call_map: BTreeMap<(usize, String), BTreeSet<(usize, usize)>> = BTreeMap::new();
+    let mut call_map: BTreeMap<(usize, String), (BTreeSet<(usize, usize)>, BTreeSet<usize>)> =
+        BTreeMap::new();
     let mut mutates_set: BTreeSet<String> = BTreeSet::new();
     let mut mem_sinks: Vec<SinkSite> = Vec::new();
 
@@ -5570,6 +5573,7 @@ fn build_function_summary(
                 _ => None,
             };
             let mut pairs = BTreeSet::new();
+            let mut src_args = BTreeSet::new();
             if let Some(close_idx) = close_opt {
                 if close_idx > delim_idx + 1 {
                     let arg_segments = split_top_level_commas(&body[delim_idx + 1..close_idx]);
@@ -5577,13 +5581,15 @@ fn build_function_summary(
                         for p_idx in collect_taint_in_slice(seg, &taint) {
                             pairs.insert((arg_idx, p_idx));
                         }
+                        if slice_has_source_taint_for_lang(language, seg, &source_tainted_vars) {
+                            src_args.insert(arg_idx);
+                        }
                     }
                 }
             }
-            call_map
-                .entry((line, t.to_string()))
-                .or_default()
-                .extend(pairs);
+            let entry = call_map.entry((line, t.to_string())).or_default();
+            entry.0.extend(pairs);
+            entry.1.extend(src_args);
             continue;
         }
         let Some(open_p) = find_call_open_paren(body, i) else {
@@ -5644,9 +5650,15 @@ fn build_function_summary(
         let arg_slice = &body[open_p + 1..close_p];
         let arg_segments = split_top_level_commas(arg_slice);
         let mut pairs = BTreeSet::new();
+        let mut src_args = BTreeSet::new();
         for (arg_idx, seg) in arg_segments.iter().enumerate() {
             for p_idx in collect_taint_in_slice(seg, &taint) {
                 pairs.insert((arg_idx, p_idx));
+            }
+            if is_taint_lang
+                && slice_has_source_taint_for_lang(language, seg, &source_tainted_vars)
+            {
+                src_args.insert(arg_idx);
             }
         }
         // Annotate matching C/C++, Rust, and JS/TS security sinks at this call site with parameter/source taint metadata.
@@ -5661,8 +5673,20 @@ fn build_function_summary(
                         || sink.api.ends_with(&colon_suffix)
                         || sink.api == new_name)
                 {
+                    // Skip parameter/source taint on defensive constant-size zeroing (`memset(x, 0, sizeof x)`, `bzero(x, sizeof x)`).
+                    if is_c_family && is_c_const_zero_fill(&sink.api, &arg_segments) {
+                        continue;
+                    }
                     let crit = sink_critical_arg_indices(language, &sink.api, sink.kind);
+                    let is_fill_only = matches!(
+                        sink.api.as_str(),
+                        "memset" | "bzero" | "explicit_bzero" | "OPENSSL_cleanse"
+                    );
                     for &(arg_idx, p_idx) in &pairs {
+                        // For `memset`/`bzero`/`explicit_bzero`, only the length argument is security-critical (not the destination pointer).
+                        if is_fill_only && !crit.contains(&arg_idx) {
+                            continue;
+                        }
                         if !sink.tainted_args.contains(&(arg_idx, p_idx)) {
                             sink.tainted_args.push((arg_idx, p_idx));
                         }
@@ -5683,6 +5707,7 @@ fn build_function_summary(
                         }
                     }
                     if !sink.source_tainted
+                        && !is_fill_only
                         && matches!(
                             sink.kind,
                             SinkKind::MemoryCopy
@@ -5695,7 +5720,32 @@ fn build_function_summary(
                                 | SinkKind::DiskWrite
                         )
                     {
-                        if arg_segments.iter().any(|seg| {
+                        // For C memory-copy sinks (`memcpy(dst, src, n)`), skip arg 0 (`dst`) so clearing/writing into
+                        // a previously-read buffer with constant length isn't mistaken for an inbound-tainted copy.
+                        let start_idx = if is_c_family
+                            && sink.kind == SinkKind::MemoryCopy
+                            && matches!(
+                                sink.api.as_str(),
+                                "memcpy"
+                                    | "memmove"
+                                    | "strcpy"
+                                    | "strncpy"
+                                    | "strcat"
+                                    | "strncat"
+                                    | "stpcpy"
+                                    | "stpncpy"
+                                    | "strlcpy"
+                                    | "strlcat"
+                                    | "sprintf"
+                                    | "vsprintf"
+                                    | "snprintf"
+                                    | "vsnprintf"
+                            ) {
+                            1
+                        } else {
+                            0
+                        };
+                        if arg_segments.iter().skip(start_idx).any(|seg| {
                             slice_has_source_taint_for_lang(language, seg, &source_tainted_vars)
                         }) {
                             sink.source_tainted = true;
@@ -5711,12 +5761,14 @@ fn build_function_summary(
                     pairs.insert((0, p_idx));
                 }
             }
+            if is_taint_lang && source_tainted_vars.contains(body[i - 2].text) {
+                src_args.insert(0);
+            }
         }
 
-        call_map
-            .entry((line, callee_name))
-            .or_default()
-            .extend(pairs);
+        let entry = call_map.entry((line, callee_name)).or_default();
+        entry.0.extend(pairs);
+        entry.1.extend(src_args);
     }
 
     // Compute `returns_params`: explicit `return <expr>`, expression-body arrows, and Rust implicit tail expressions.
@@ -5779,10 +5831,11 @@ fn build_function_summary(
 
     let calls: Vec<CallFlow> = call_map
         .into_iter()
-        .map(|((line, callee), pairs)| CallFlow {
+        .map(|((line, callee), (pairs, src_args))| CallFlow {
             callee,
             line,
             arg_param_indices: pairs.into_iter().collect(),
+            source_tainted_args: src_args.into_iter().collect(),
         })
         .collect();
 
@@ -5825,19 +5878,112 @@ fn is_c_network_read_fn(name: &str) -> bool {
     )
 }
 
+/// If `slice[idx]` begins a compile-time size/alignment query (`sizeof(...)`, `sizeof x`,
+/// `sizeof *p`, `_Alignof(...)`, `offsetof(...)`), return the index immediately past it so
+/// taint analysis never mistakes `sizeof(param)` for a runtime parameter-controlled length.
+fn skip_compile_time_size_expr(slice: &[Token<'_>], idx: usize) -> Option<usize> {
+    if !matches!(
+        slice.get(idx).map(|t| t.text),
+        Some("sizeof" | "_Alignof" | "alignof" | "offsetof")
+    ) {
+        return None;
+    }
+    let mut k = idx + 1;
+    if k >= slice.len() {
+        return Some(k);
+    }
+    if slice[k].text == "(" {
+        let mut depth = 1usize;
+        k += 1;
+        while k < slice.len() && depth > 0 {
+            if slice[k].text == "(" {
+                depth += 1;
+            } else if slice[k].text == ")" {
+                depth -= 1;
+            }
+            k += 1;
+        }
+        return Some(k);
+    }
+    // Unparenthesized `sizeof x`, `sizeof *ptr`, `sizeof a->b[0]`
+    while k < slice.len() && matches!(slice[k].text, "*" | "&") {
+        k += 1;
+    }
+    if k < slice.len() && is_plain_ident(slice[k].text) {
+        k += 1;
+        while k < slice.len() {
+            if slice[k].text == "." && k + 1 < slice.len() {
+                k += 2;
+            } else if slice[k].text == "-"
+                && slice.get(k + 1).map(|t| t.text) == Some(">")
+                && k + 2 < slice.len()
+            {
+                k += 3;
+            } else if slice[k].text == "[" {
+                let mut depth = 1usize;
+                k += 1;
+                while k < slice.len() && depth > 0 {
+                    if slice[k].text == "[" {
+                        depth += 1;
+                    } else if slice[k].text == "]" {
+                        depth -= 1;
+                    }
+                    k += 1;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    Some(k)
+}
+
+/// Returns `true` when `api` is a defensive constant-length zero-fill (`memset(p, 0, sizeof ...)`,
+/// `bzero(p, sizeof ...)`, `explicit_bzero(p, const_len)`).
+fn is_c_const_zero_fill(api: &str, arg_segments: &[&[Token<'_>]]) -> bool {
+    match api {
+        "memset" => {
+            let Some(val_arg) = arg_segments.get(1) else {
+                return false;
+            };
+            let Some(len_arg) = arg_segments.get(2) else {
+                return false;
+            };
+            let is_zero = val_arg.len() == 1
+                && matches!(val_arg[0].text, "0" | "'\\0'" | "0x0" | "0x00");
+            is_zero && !is_c_vla_size_expr(len_arg)
+        }
+        "bzero" | "explicit_bzero" | "OPENSSL_cleanse" => {
+            let Some(len_arg) = arg_segments.get(1) else {
+                return false;
+            };
+            !is_c_vla_size_expr(len_arg)
+        }
+        _ => false,
+    }
+}
+
 fn slice_has_source_taint(slice: &[Token<'_>], source_vars: &BTreeSet<String>) -> bool {
-    for (idx, tok) in slice.iter().enumerate() {
+    let mut idx = 0usize;
+    while idx < slice.len() {
+        if let Some(next_idx) = skip_compile_time_size_expr(slice, idx) {
+            idx = next_idx;
+            continue;
+        }
+        let tok = slice[idx];
         if is_c_network_read_fn(tok.text)
             && slice.get(idx + 1).map(|t| t.text) == Some("(")
         {
             return true;
         }
         if idx > 0 && slice[idx - 1].text == "." {
+            idx += 1;
             continue;
         }
         if source_vars.contains(tok.text) {
             return true;
         }
+        idx += 1;
     }
     false
 }
@@ -5893,7 +6039,10 @@ fn slice_has_source_taint_for_lang(
             }
             if idx >= 2
                 && slice[idx - 1].text == "."
-                && matches!(tok.text, "recv" | "read_exact" | "read_to_end" | "read_buf")
+                && matches!(
+                    tok.text,
+                    "read" | "recv" | "read_exact" | "read_to_end" | "read_buf"
+                )
                 && rust_qual_looks_network(Some(slice[idx - 2].text))
             {
                 return true;
@@ -5950,23 +6099,11 @@ fn is_c_vla_size_expr(size_slice: &[Token<'_>]) -> bool {
     let mut i = 0usize;
     let mut has_runtime_var = false;
     while i < size_slice.len() {
-        let t = size_slice[i].text;
-        if t == "sizeof" {
-            i += 1;
-            if i < size_slice.len() && size_slice[i].text == "(" {
-                let mut depth = 1usize;
-                i += 1;
-                while i < size_slice.len() && depth > 0 {
-                    if size_slice[i].text == "(" {
-                        depth += 1;
-                    } else if size_slice[i].text == ")" {
-                        depth -= 1;
-                    }
-                    i += 1;
-                }
-            }
+        if let Some(next_i) = skip_compile_time_size_expr(size_slice, i) {
+            i = next_i;
             continue;
         }
+        let t = size_slice[i].text;
         if is_plain_ident(t) && !is_control_or_non_fn_keyword(t) {
             let is_all_caps_const = t.len() >= 2
                 && t.bytes()
@@ -5985,14 +6122,22 @@ fn collect_taint_in_slice(
     taint: &BTreeMap<String, BTreeSet<usize>>,
 ) -> BTreeSet<usize> {
     let mut out = BTreeSet::new();
-    for (idx, tok) in slice.iter().enumerate() {
+    let mut idx = 0usize;
+    while idx < slice.len() {
+        if let Some(next_idx) = skip_compile_time_size_expr(slice, idx) {
+            idx = next_idx;
+            continue;
+        }
+        let tok = slice[idx];
         // Do not mistake field access `.prop` for local variable `prop`, except at chain root.
         if idx > 0 && slice[idx - 1].text == "." {
+            idx += 1;
             continue;
         }
         if let Some(indices) = taint.get(tok.text) {
             out.extend(indices.iter().copied());
         }
+        idx += 1;
     }
     out
 }

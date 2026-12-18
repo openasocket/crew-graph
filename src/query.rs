@@ -2090,7 +2090,14 @@ pub fn execute_request_with_stdin<R: Read>(
     if req.json {
         Ok(compacted.json)
     } else {
-        Ok(format_human_summary(&req.command, &graph, &payload, &compacted))
+        Ok(format_human_summary(
+            &req.command,
+            &graph,
+            &payload,
+            &compacted,
+            req.list,
+            req.top,
+        ))
     }
 }
 
@@ -3951,6 +3958,18 @@ fn taint_lead_json(lead: &TaintLead) -> JsonVal {
     if let Some(ref g) = lead.guard {
         lm.insert("guard".to_string(), JsonVal::from(g.as_str()));
     }
+    if lead.primitive_sink {
+        lm.insert("primitiveSink".to_string(), JsonVal::from(true));
+        if let (Some(ref af), Some(ref afn)) = (&lead.attributed_file, &lead.attributed_function) {
+            let mut cm = BTreeMap::new();
+            cm.insert("file".to_string(), JsonVal::from(af.as_str()));
+            cm.insert("function".to_string(), JsonVal::from(afn.as_str()));
+            if let Some(al) = lead.attributed_line {
+                cm.insert("line".to_string(), JsonVal::from(al));
+            }
+            lm.insert("attributedCaller".to_string(), JsonVal::Obj(cm));
+        }
+    }
     JsonVal::Obj(lm)
 }
 
@@ -4824,6 +4843,8 @@ fn execute_batch<R: Read>(
             graph,
             &summary_val,
             &compacted,
+            false,
+            None,
         ))
     }
 }
@@ -6002,6 +6023,8 @@ fn format_human_summary(
     graph: &CodeGraph,
     payload: &JsonVal,
     compacted: &CompactedJson,
+    list_all: bool,
+    top_opt: Option<usize>,
 ) -> String {
     let mut lines = Vec::new();
     match cmd {
@@ -6108,31 +6131,36 @@ fn format_human_summary(
             lines.push(format!(
                 "blast-radius ({label}): {total} impacted ({up} upstream, {down} downstream)"
             ));
+            let br_cap = if list_all {
+                top_opt.unwrap_or(usize::MAX)
+            } else {
+                top_opt.unwrap_or(50)
+            };
             if let Some(uarr) = payload.get("upstream").and_then(JsonVal::as_arr) {
                 if !uarr.is_empty() {
                     lines.push(format!("  upstream ({up}):"));
-                    for h in uarr.iter().take(50) {
+                    for h in uarr.iter().take(br_cap) {
                         let f = h.get("file").and_then(JsonVal::as_str).unwrap_or("?");
                         let hop = h.get("hop").and_then(JsonVal::as_usize).unwrap_or(0);
                         let via = h.get("via").and_then(JsonVal::as_str).unwrap_or("?");
                         lines.push(format!("    [hop {hop}] {f} (via {via})"));
                     }
-                    if uarr.len() > 50 {
-                        lines.push(format!("    ... and {} more upstream", uarr.len() - 50));
+                    if uarr.len() > br_cap {
+                        lines.push(format!("    ... and {} more upstream (use --list for full list)", uarr.len() - br_cap));
                     }
                 }
             }
             if let Some(darr) = payload.get("downstream").and_then(JsonVal::as_arr) {
                 if !darr.is_empty() {
                     lines.push(format!("  downstream ({down}):"));
-                    for h in darr.iter().take(50) {
+                    for h in darr.iter().take(br_cap) {
                         let f = h.get("file").and_then(JsonVal::as_str).unwrap_or("?");
                         let hop = h.get("hop").and_then(JsonVal::as_usize).unwrap_or(0);
                         let via = h.get("via").and_then(JsonVal::as_str).unwrap_or("?");
                         lines.push(format!("    [hop {hop}] {f} (via {via})"));
                     }
-                    if darr.len() > 50 {
-                        lines.push(format!("    ... and {} more downstream", darr.len() - 50));
+                    if darr.len() > br_cap {
+                        lines.push(format!("    ... and {} more downstream (use --list for full list)", darr.len() - br_cap));
                     }
                 }
             }
@@ -6564,7 +6592,8 @@ fn format_human_summary(
                 ));
             }
             if let Some(sarr) = payload.get("sinks").and_then(JsonVal::as_arr) {
-                for s in sarr.iter().take(30) {
+                let cap = top_opt.unwrap_or(30);
+                for s in sarr.iter().take(cap) {
                     let file = s.get("file").and_then(JsonVal::as_str).unwrap_or("?");
                     let line = s.get("line").and_then(JsonVal::as_usize).unwrap_or(0);
                     let kind = s.get("kind").and_then(JsonVal::as_str).unwrap_or("?");
@@ -6757,7 +6786,8 @@ fn format_human_summary(
                 ));
             }
             if let Some(larr) = payload.get("leads").and_then(JsonVal::as_arr) {
-                for l in larr.iter().take(35) {
+                let cap = top_opt.unwrap_or(35);
+                for l in larr.iter().take(cap) {
                     let sfile = l.get("sinkFile").and_then(JsonVal::as_str).unwrap_or("?");
                     let sline = l.get("sinkLine").and_then(JsonVal::as_usize).unwrap_or(0);
                     let skind = l.get("sinkKind").and_then(JsonVal::as_str).unwrap_or("?");
@@ -6775,13 +6805,29 @@ fn format_human_summary(
                     if l.get("lengthFromParam").and_then(JsonVal::as_bool) == Some(true) {
                         tags.push_str("[len<-param]");
                     }
+                    let attr_tag = if l.get("primitiveSink").and_then(JsonVal::as_bool) == Some(true)
+                    {
+                        if let Some(caller) = l.get("attributedCaller").and_then(JsonVal::as_obj) {
+                            let cf = caller.get("file").and_then(JsonVal::as_str).unwrap_or("?");
+                            let cfn = caller
+                                .get("function")
+                                .and_then(JsonVal::as_str)
+                                .unwrap_or("?");
+                            let cl = caller.get("line").and_then(JsonVal::as_usize).unwrap_or(0);
+                            format!(" [primitive -> caller {cf}:{cl} {cfn}]")
+                        } else {
+                            " [primitive]".to_string()
+                        }
+                    } else {
+                        String::new()
+                    };
                     let guard_tag = l
                         .get("guard")
                         .and_then(JsonVal::as_str)
                         .map(format_guard_tag)
                         .unwrap_or_default();
                     lines.push(format!(
-                        "  {tags} {skind} {sfile}:{sline} ({sapi}) <- {src_kind} [{}]{guard_tag}",
+                        "  {tags} {skind} {sfile}:{sline} ({sapi}){attr_tag} <- {src_kind} [{}]{guard_tag}",
                         via.join(" -> ")
                     ));
                 }
@@ -6794,14 +6840,16 @@ fn format_human_summary(
     }
 
     let mut joined = lines.join("\n");
-    let budget = MAX_OUTPUT_BYTES.saturating_sub(1);
-    if joined.len() > budget {
-        let mut end = budget.saturating_sub(16);
-        while end > 0 && !joined.is_char_boundary(end) {
-            end -= 1;
+    if !(list_all && matches!(cmd, Subcommand::BlastRadius { .. })) {
+        let budget = MAX_OUTPUT_BYTES.saturating_sub(1);
+        if joined.len() > budget {
+            let mut end = budget.saturating_sub(16);
+            while end > 0 && !joined.is_char_boundary(end) {
+                end -= 1;
+            }
+            joined.truncate(end);
+            joined.push_str("\n...[truncated]");
         }
-        joined.truncate(end);
-        joined.push_str("\n...[truncated]");
     }
     joined
 }

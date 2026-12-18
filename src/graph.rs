@@ -56,7 +56,7 @@ pub const GRAPH_CACHE_SCHEMA: &str = "crew.code-graph-cache.v1";
 
 /// Internal cache payload version so schema enrichments (C/Rust/JS sinks, dispatch tables, guards)
 /// trigger automatic refresh on `crew-graph build` without requiring `--force`.
-pub const GRAPH_CACHE_FORMAT_VERSION: u64 = 3;
+pub const GRAPH_CACHE_FORMAT_VERSION: u64 = 4;
 
 /// Default graph owner identifier when `--owner` is not supplied.
 pub const DEFAULT_OWNER: &str = "crew-graph";
@@ -760,6 +760,15 @@ pub struct TaintLead {
     pub via: Vec<String>,
     pub confidence: FlowConfidence,
     pub guard: Option<String>,
+    /// True when the terminal sink resides inside a low-level buffer/allocator/memory wrapper primitive
+    /// (e.g., `sshbuf_put*`, `buf_get*`, `curlx_dyn_*`, `xmalloc`) rather than the calling parser.
+    pub primitive_sink: bool,
+    /// First non-primitive caller file along `via` that supplies the tainted argument/length, when `primitive_sink` is true.
+    pub attributed_file: Option<String>,
+    /// First non-primitive caller function name along `via`, when `primitive_sink` is true.
+    pub attributed_function: Option<String>,
+    /// Call-site line inside `attributed_function` invoking the primitive chain, when `primitive_sink` is true.
+    pub attributed_line: Option<usize>,
 }
 
 /// Aggregated taint-lite security audit lead report ([`CodeGraph::query_taint`]).
@@ -3869,7 +3878,11 @@ impl CodeGraph {
         let mut seen_seed_fn: BTreeSet<(usize, &'static str)> = BTreeSet::new();
 
         for (idx, f) in cg.funcs.iter().enumerate() {
-            if is_test_path(&f.file) || is_cfg_test_guard(f.guard.as_deref()) {
+            if is_test_path(&f.file)
+                || is_cfg_test_guard(f.guard.as_deref())
+                || is_defensive_zero_or_log_fn(&f.name)
+                || is_outbound_or_teardown_fn(&f.name)
+            {
                 continue;
             }
             // 1. Direct network-read source inside the function
@@ -3881,11 +3894,12 @@ impl CodeGraph {
                     seeds.push((idx, "network-read", s.api.clone(), s.line));
                 }
             }
-            // 2. Indirect dispatch handler (C packet/filter handler, Rust router/fn-ptr handler, JS route/ws/table handler)
+            // 2. Indirect dispatch handler (excluding outbound/send/encode/cleanup/teardown slots)
             let is_rust_js_handler = rust_js_dispatch_names
                 .contains(&(f.file.as_str(), f.name.as_str()))
                 || (f.exported && rust_js_global_dispatch_names.contains(f.name.as_str()));
             if (dispatch_targets.contains(&idx) || is_rust_js_handler)
+                && !is_outbound_or_teardown_fn(&f.name)
                 && seen_seed_fn.insert((idx, "dispatch-handler"))
             {
                 seeds.push((idx, "dispatch-handler", f.name.clone(), f.line));
@@ -3896,7 +3910,7 @@ impl CodeGraph {
                     "route" | "route-export" | "serverless-handler" => "dispatch-handler",
                     _ => "entrypoint",
                 };
-                if seen_seed_fn.insert((idx, kind_label)) {
+                if !is_outbound_or_teardown_fn(&f.name) && seen_seed_fn.insert((idx, kind_label)) {
                     seeds.push((idx, kind_label, f.name.clone(), f.line));
                 }
             }
@@ -3910,22 +3924,21 @@ impl CodeGraph {
         }
 
         let mut leads: Vec<TaintLead> = Vec::new();
-        let mut seen_lead: BTreeSet<(String, usize, SinkKind, String, String)> = BTreeSet::new();
+        let mut seen_lead: BTreeSet<(String, usize, SinkKind, String, String, String)> =
+            BTreeSet::new();
 
         for &(seed_idx, src_kind, ref src_api, src_line) in &seeds {
             let src_fn = cg.funcs[seed_idx];
-            if let Some(ref pref) = clean_prefix {
-                // Allow tracing from anywhere if sink matches prefix, or source matches prefix
-                let _ = pref;
-            }
 
             #[derive(Clone)]
             struct State {
                 fn_idx: usize,
                 hop: usize,
-                via: Vec<String>,
+                via_indices: Vec<usize>,
+                via_call_lines: Vec<usize>,
                 conf: FlowConfidence,
                 tainted_params: Option<BTreeSet<usize>>,
+                has_inbound_source: bool,
             }
 
             let mut visited: BTreeSet<usize> = BTreeSet::new();
@@ -3933,19 +3946,31 @@ impl CodeGraph {
             let mut frontier = vec![State {
                 fn_idx: seed_idx,
                 hop: 0,
-                via: vec![src_fn.name.clone()],
+                via_indices: vec![seed_idx],
+                via_call_lines: Vec::new(),
                 conf: FlowConfidence::Direct,
-                tainted_params: if src_fn.params.is_empty() {
+                tainted_params: if src_kind == "network-read" {
+                    // For a `network-read` function, only inbound source-tainted variables (and any explicit params) flow out.
+                    if src_fn.params.is_empty() {
+                        None
+                    } else {
+                        Some((0..src_fn.params.len()).collect())
+                    }
+                } else if src_fn.params.is_empty() {
                     None
                 } else {
                     Some((0..src_fn.params.len()).collect())
                 },
+                has_inbound_source: src_kind == "network-read",
             }];
 
             while !frontier.is_empty() {
                 let mut next_frontier = Vec::new();
                 for cur in &frontier {
                     let cur_fn = cg.funcs[cur.fn_idx];
+                    if is_defensive_zero_or_log_fn(&cur_fn.name) {
+                        continue;
+                    }
                     for sink in &cur_fn.sinks {
                         if is_cfg_test_guard(sink.guard.as_deref()) {
                             continue;
@@ -3970,42 +3995,67 @@ impl CodeGraph {
                                 continue;
                             }
                         }
-                        // At hop 0 for `entrypoint`/`dispatch-handler`, only emit sinks with
-                        // parameter-derived or source-tainted args (or direct `network-read` functions).
-                        let param_overlap = match &cur.tainted_params {
-                            None => sink.length_from_param,
-                            Some(active) => sink
-                                .tainted_args
-                                .iter()
-                                .any(|&(_, p)| active.contains(&p))
-                                || sink.length_from_param,
-                        };
-                        if !sink.source_tainted
-                            && !param_overlap
-                            && src_kind != "network-read"
-                            && cur.hop > 0
-                        {
-                            continue;
-                        }
-                        if cur.hop == 0
-                            && src_kind == "entrypoint"
-                            && !sink.source_tainted
+
+                        // Skip constant-size zeroing (`memset`/`bzero`/`explicit_bzero`) without a tainted runtime length.
+                        if matches!(
+                            sink.api.as_str(),
+                            "memset" | "bzero" | "explicit_bzero" | "OPENSSL_cleanse"
+                        ) && !sink.source_tainted
                             && !sink.length_from_param
                         {
                             continue;
                         }
 
+                        // Strict taint check: sink must actually consume a tainted parameter or inbound source variable!
+                        let param_overlap = match &cur.tainted_params {
+                            None => sink.length_from_param,
+                            Some(active) => sink
+                                .tainted_args
+                                .iter()
+                                .any(|&(_, p)| active.contains(&p)),
+                        };
+
+                        if cur.hop == 0 {
+                            if src_kind == "network-read" {
+                                // Inside a `network-read` function, only emit sinks that actually touch the read data
+                                // (not unrelated `memset(&sa, 0, sizeof sa)` or constant-length setup).
+                                if !sink.source_tainted {
+                                    continue;
+                                }
+                            } else if !sink.source_tainted
+                                && !sink.length_from_param
+                                && !param_overlap
+                            {
+                                continue;
+                            }
+                        } else if !sink.source_tainted && !param_overlap {
+                            continue;
+                        }
+
+                        let (primitive_sink, attributed_file, attributed_function, attributed_line) =
+                            resolve_primitive_caller(&cg.funcs, &cur.via_indices, &cur.via_call_lines);
+
+                        let dedup_attr = attributed_function
+                            .as_deref()
+                            .unwrap_or(src_fn.name.as_str())
+                            .to_string();
                         let key = (
                             sink.file.clone(),
                             sink.line,
                             sink.kind,
                             sink.api.clone(),
                             src_fn.name.clone(),
+                            dedup_attr,
                         );
                         if !seen_lead.insert(key) {
                             continue;
                         }
                         let lead_conf = cur.conf.compose(sink.confidence);
+                        let via: Vec<String> = cur
+                            .via_indices
+                            .iter()
+                            .map(|&idx| cg.funcs[idx].name.clone())
+                            .collect();
                         leads.push(TaintLead {
                             source_file: src_fn.file.clone(),
                             source_function: src_fn.name.clone(),
@@ -4019,11 +4069,15 @@ impl CodeGraph {
                             sink_api: sink.api.clone(),
                             sink_detail: sink.detail.clone(),
                             length_from_param: sink.length_from_param || param_overlap,
-                            source_tainted: sink.source_tainted || src_kind == "network-read",
+                            source_tainted: sink.source_tainted || cur.has_inbound_source,
                             hop: cur.hop,
-                            via: cur.via.clone(),
+                            via,
                             confidence: lead_conf,
                             guard: sink.guard.clone(),
+                            primitive_sink,
+                            attributed_file,
+                            attributed_function,
+                            attributed_line,
                         });
                     }
 
@@ -4034,32 +4088,57 @@ impl CodeGraph {
                         continue;
                     };
                     for edge in out_edges {
-                        if !visited.insert(edge.callee_idx) {
+                        let callee_fn = cg.funcs[edge.callee_idx];
+                        if is_defensive_zero_or_log_fn(&callee_fn.name)
+                            || is_outbound_or_teardown_fn(&callee_fn.name)
+                        {
                             continue;
                         }
                         let mut next_tainted: BTreeSet<usize> = BTreeSet::new();
-                        for &(arg_i, param_j) in &edge.arg_param_indices {
-                            if cur
-                                .tainted_params
-                                .as_ref()
-                                .is_none_or(|act| act.contains(&param_j))
-                            {
-                                next_tainted.insert(arg_i);
+                        let mut carries_inbound = cur.has_inbound_source;
+
+                        // Direct inbound source-tainted arguments passed at this call site (`recv(..., buf); foo(buf, n);`)
+                        for &arg_i in &edge.source_tainted_args {
+                            next_tainted.insert(arg_i);
+                            carries_inbound = true;
+                        }
+                        // Parameter-to-argument taint propagation across call hops
+                        if !(cur.hop == 0 && src_kind == "network-read") {
+                            for &(arg_i, param_j) in &edge.arg_param_indices {
+                                if cur
+                                    .tainted_params
+                                    .as_ref()
+                                    .is_none_or(|act| act.contains(&param_j))
+                                {
+                                    next_tainted.insert(arg_i);
+                                }
                             }
                         }
-                        let callee_fn = cg.funcs[edge.callee_idx];
-                        let mut next_via = cur.via.clone();
-                        next_via.push(callee_fn.name.clone());
+
+                        // Dataflow polarity guard: only step into `callee` when tainted data actually flows across
+                        // this call edge (or when stepping across an indirect dispatch boundary with no explicit args).
+                        if next_tainted.is_empty() && !edge.indirect {
+                            continue;
+                        }
+                        if !visited.insert(edge.callee_idx) {
+                            continue;
+                        }
+                        let mut next_via_indices = cur.via_indices.clone();
+                        next_via_indices.push(edge.callee_idx);
+                        let mut next_via_lines = cur.via_call_lines.clone();
+                        next_via_lines.push(edge.call_line);
                         next_frontier.push(State {
                             fn_idx: edge.callee_idx,
                             hop: cur.hop + 1,
-                            via: next_via,
+                            via_indices: next_via_indices,
+                            via_call_lines: next_via_lines,
                             conf: cur.conf.compose(edge.confidence),
                             tainted_params: if next_tainted.is_empty() {
                                 None
                             } else {
                                 Some(next_tainted)
                             },
+                            has_inbound_source: carries_inbound,
                         });
                     }
                 }
@@ -5897,6 +5976,17 @@ fn function_summary_to_json(summary: &FunctionSummary) -> JsonVal {
                     ),
                 );
             }
+            if !c.source_tainted_args.is_empty() {
+                cm.insert(
+                    "source_args".to_string(),
+                    JsonVal::Arr(
+                        c.source_tainted_args
+                            .iter()
+                            .map(|&a| JsonVal::from(a))
+                            .collect(),
+                    ),
+                );
+            }
             JsonVal::Obj(cm)
         })
         .collect();
@@ -5996,10 +6086,19 @@ fn parse_function_summary(rel_path: &str, val: &JsonVal) -> Option<FunctionSumma
             }
             arg_param_indices.sort();
             arg_param_indices.dedup();
+            let mut source_tainted_args: Vec<usize> = cobj
+                .get("source_args")
+                .or_else(|| cobj.get("sourceTaintedArgs"))
+                .and_then(JsonVal::as_arr)
+                .map(|arr| arr.iter().filter_map(JsonVal::as_usize).collect())
+                .unwrap_or_default();
+            source_tainted_args.sort();
+            source_tainted_args.dedup();
             calls.push(CallFlow {
                 callee: callee.to_string(),
                 line: call_line,
                 arg_param_indices,
+                source_tainted_args,
             });
         }
     }
@@ -6200,6 +6299,7 @@ struct ResolvedCallEdge {
     callee_idx: usize,
     call_line: usize,
     arg_param_indices: Vec<(usize, usize)>,
+    source_tainted_args: Vec<usize>,
     confidence: FlowConfidence,
     indirect: bool,
 }
@@ -6413,8 +6513,10 @@ fn build_call_graph_index(graph: &CodeGraph) -> CallGraphIndex<'_> {
     for (caller_idx, caller) in funcs.iter().enumerate() {
         let caller_file = caller.file.as_str();
         let caller_lang = lang_by_file.get(caller_file).copied();
-        let mut seen_callees: BTreeMap<usize, (usize, Vec<(usize, usize)>, FlowConfidence)> =
-            BTreeMap::new();
+        let mut seen_callees: BTreeMap<
+            usize,
+            (usize, Vec<(usize, usize)>, Vec<usize>, FlowConfidence),
+        > = BTreeMap::new();
 
         for call in &caller.calls {
             let (qual_opt, leaf_name) = split_callee_qualifier(&call.callee);
@@ -6438,7 +6540,12 @@ fn build_call_graph_index(graph: &CodeGraph) -> CallGraphIndex<'_> {
 
             for (callee_idx, conf) in resolved {
                 let slot = seen_callees.entry(callee_idx).or_insert_with(|| {
-                    (call.line, call.arg_param_indices.clone(), conf)
+                    (
+                        call.line,
+                        call.arg_param_indices.clone(),
+                        call.source_tainted_args.clone(),
+                        conf,
+                    )
                 });
                 if call.line < slot.0 {
                     slot.0 = call.line;
@@ -6449,23 +6556,32 @@ fn build_call_graph_index(graph: &CodeGraph) -> CallGraphIndex<'_> {
                     }
                 }
                 slot.1.sort();
+                for &sa in &call.source_tainted_args {
+                    if !slot.2.contains(&sa) {
+                        slot.2.push(sa);
+                    }
+                }
+                slot.2.sort();
                 // Keep strongest confidence if called multiple times in the same function.
                 if matches!(
-                    (conf, slot.2),
+                    (conf, slot.3),
                     (FlowConfidence::Direct, _)
                         | (FlowConfidence::Summary, FlowConfidence::Heuristic)
                 ) {
-                    slot.2 = conf;
+                    slot.3 = conf;
                 }
             }
         }
 
-        for (callee_idx, (call_line, arg_param_indices, confidence)) in seen_callees {
+        for (callee_idx, (call_line, arg_param_indices, source_tainted_args, confidence)) in
+            seen_callees
+        {
             let edge = ResolvedCallEdge {
                 caller_idx,
                 callee_idx,
                 call_line,
                 arg_param_indices,
+                source_tainted_args,
                 confidence,
                 indirect: false,
             };
@@ -6508,6 +6624,188 @@ fn is_js_like_lang(lang: Language) -> bool {
 
 fn is_cfg_test_guard(guard: Option<&str>) -> bool {
     guard.is_some_and(|g| g.contains("cfg(test)"))
+}
+
+/// Returns `true` for defensive memory-zeroing or diagnostic logging/strerror utilities that
+/// should never be flagged as attacker-controlled taint sinks or propagate inbound taint.
+fn is_defensive_zero_or_log_fn(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "explicit_bzero"
+            | "freezero"
+            | "openssl_cleanse"
+            | "sodium_memzero"
+            | "sshlog"
+            | "sshlogv"
+            | "sshfatal"
+            | "do_log"
+            | "logit"
+            | "fatal"
+            | "error"
+            | "debug"
+            | "debug2"
+            | "debug3"
+            | "verbose"
+            | "dropbear_log"
+            | "dropbear_exit"
+            | "curlx_strerror"
+            | "get_winsock_error"
+            | "ossl_strerror"
+            | "curl_dbg_log"
+            | "curl_dbg_vlog"
+            | "curl_infof"
+            | "curl_failf"
+            | "sigpipe_init"
+            | "sigpipe_apply"
+            | "sigpipe_restore"
+    ) || lower.ends_with("_strerror")
+        || lower.ends_with("_cleanse")
+        || lower.ends_with("_memzero")
+}
+
+/// Returns `true` when a function name clearly denotes an outbound write/encode/send or teardown/cleanup
+/// handler rather than an inbound network-input parser (reduces false taint leads from outbound vtable slots).
+fn is_outbound_or_teardown_fn(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    // Exact or prefix outbound/teardown indicators
+    let outbound_prefixes = [
+        "send_",
+        "write_",
+        "encode_",
+        "format_",
+        "print_",
+        "close_",
+        "free_",
+        "destroy_",
+        "cleanup_",
+        "shutdown_",
+        "disconnect",
+        "teardown",
+        "dispose",
+        "cf_send",
+        "ws_send",
+        "mqtt_connect",
+        "mqtt_send",
+        "tftp_send",
+        "http_send",
+    ];
+    if outbound_prefixes.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    let outbound_suffixes = [
+        "_send",
+        "_send_first",
+        "_encode",
+        "_close",
+        "_free",
+        "_destroy",
+        "_cleanup",
+        "_shutdown",
+        "_disconnect",
+        "_teardown",
+        "_dispose",
+    ];
+    if outbound_suffixes.iter().any(|s| lower.ends_with(s)) {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "send" | "close" | "destroy" | "cleanup" | "shutdown" | "free" | "encode" | "flush"
+    )
+}
+
+/// Returns `true` when a function is a low-level buffer, string, or allocator primitive whose
+/// memory-copy/allocation sink should be attributed to its calling parser along the taint call chain.
+fn is_buffer_or_alloc_primitive(name: &str, file: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let f_lower = file.to_ascii_lowercase();
+    let prefixes = [
+        "sshbuf_",
+        "buf_get",
+        "buf_put",
+        "buf_incr",
+        "buf_resize",
+        "buf_set",
+        "buf_new",
+        "curl_dyn_",
+        "curlx_dyn_",
+        "dyn_",
+        "curlx_str",
+        "curlx_mem",
+        "curl_dbg_",
+        "strbuf_",
+        "xmalloc",
+        "xcalloc",
+        "xrealloc",
+        "xstrdup",
+        "xasprintf",
+        "m_malloc",
+        "m_realloc",
+        "m_strdup",
+    ];
+    if prefixes.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "snprintf"
+            | "vsnprintf"
+            | "strlcpy"
+            | "strlcat"
+            | "strndup"
+            | "recallocarray"
+            | "reallocarray"
+            | "memdup"
+            | "memdup0"
+    ) || f_lower.ends_with("/dynbuf.c")
+        || f_lower.ends_with("/strcopy.c")
+        || f_lower.ends_with("/strdup.c")
+        || f_lower.ends_with("/xmalloc.c")
+        || f_lower.ends_with("/sshbuf.c")
+        || f_lower.ends_with("/sshbuf-getput-basic.c")
+        || f_lower.ends_with("/sshbuf-misc.c")
+        || f_lower.ends_with("/buffer.c")
+}
+
+/// If the terminal function in `via_indices` is a low-level buffer/allocator primitive, walk back
+/// along `via_indices` to find the first non-primitive caller and its call-site line.
+fn resolve_primitive_caller(
+    funcs: &[&FunctionSummary],
+    via_indices: &[usize],
+    via_call_lines: &[usize],
+) -> (bool, Option<String>, Option<String>, Option<usize>) {
+    let Some(&term_idx) = via_indices.last() else {
+        return (false, None, None, None);
+    };
+    let term_fn = funcs[term_idx];
+    if !is_buffer_or_alloc_primitive(&term_fn.name, &term_fn.file) {
+        return (false, None, None, None);
+    }
+    if via_indices.len() < 2 {
+        return (true, None, None, None);
+    }
+    // Walk backward from immediate caller to root to find the first non-primitive caller.
+    for pos in (0..via_indices.len() - 1).rev() {
+        let caller = funcs[via_indices[pos]];
+        if !is_buffer_or_alloc_primitive(&caller.name, &caller.file) {
+            let call_line = via_call_lines.get(pos).copied().unwrap_or(caller.line);
+            return (
+                true,
+                Some(caller.file.clone()),
+                Some(caller.name.clone()),
+                Some(call_line),
+            );
+        }
+    }
+    let root_caller = funcs[via_indices[0]];
+    let call_line = via_call_lines.first().copied().unwrap_or(root_caller.line);
+    (
+        true,
+        Some(root_caller.file.clone()),
+        Some(root_caller.name.clone()),
+        Some(call_line),
+    )
 }
 
 fn is_compat_or_vendor_path(rel_path: &str) -> bool {
@@ -7580,6 +7878,7 @@ fn augment_call_graph_with_c_macros_and_indirect_calls<'a>(
                     callee_idx: usize,
                     call_line: usize,
                     arg_param_indices: Vec<(usize, usize)>,
+                    source_tainted_args: Vec<usize>,
                     confidence: FlowConfidence,
                     indirect: bool| {
         if caller_idx == callee_idx {
@@ -7596,6 +7895,7 @@ fn augment_call_graph_with_c_macros_and_indirect_calls<'a>(
             callee_idx,
             call_line,
             arg_param_indices,
+            source_tainted_args,
             confidence,
             indirect,
         };
@@ -7634,6 +7934,7 @@ fn augment_call_graph_with_c_macros_and_indirect_calls<'a>(
                                 callee_idx,
                                 call.line,
                                 call.arg_param_indices.clone(),
+                                call.source_tainted_args.clone(),
                                 FlowConfidence::Summary,
                                 false,
                             );
@@ -7658,6 +7959,7 @@ fn augment_call_graph_with_c_macros_and_indirect_calls<'a>(
                                     callee_idx,
                                     call.line,
                                     call.arg_param_indices.clone(),
+                                    call.source_tainted_args.clone(),
                                     FlowConfidence::Summary,
                                     false,
                                 );
@@ -7696,6 +7998,7 @@ fn augment_call_graph_with_c_macros_and_indirect_calls<'a>(
                                     caller_idx,
                                     callee_idx,
                                     ic.line,
+                                    Vec::new(),
                                     Vec::new(),
                                     FlowConfidence::Heuristic,
                                     true,
@@ -7741,6 +8044,7 @@ fn augment_call_graph_with_c_macros_and_indirect_calls<'a>(
                                 callee_idx,
                                 call.line,
                                 call.arg_param_indices.clone(),
+                                call.source_tainted_args.clone(),
                                 FlowConfidence::Heuristic,
                                 true,
                             );
@@ -7806,6 +8110,7 @@ fn augment_call_graph_with_c_macros_and_indirect_calls<'a>(
                                     callee_idx,
                                     ic.line,
                                     Vec::new(),
+                                    Vec::new(),
                                     FlowConfidence::Heuristic,
                                     true,
                                 );
@@ -7832,6 +8137,7 @@ fn augment_call_graph_with_c_macros_and_indirect_calls<'a>(
                                         caller_idx,
                                         callee_idx,
                                         ic.line,
+                                        Vec::new(),
                                         Vec::new(),
                                         FlowConfidence::Heuristic,
                                         true,

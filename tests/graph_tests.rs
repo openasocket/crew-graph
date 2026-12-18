@@ -6756,4 +6756,114 @@ fn js_ts_security_audit_sinks_dispatch_tables_routes_env_guards_entrypoints_and_
     );
 }
 
+#[test]
+fn taint_filters_const_sizeof_memset_outbound_handlers_and_attributes_primitive_callers() {
+    let ws = TempWorkspace::new("taint-polish-v052");
+
+    ws.write(
+        "src/sshbuf.c",
+        concat!(
+            "#include <string.h>\n",
+            "void sshbuf_put(char *dst, const char *src, size_t len) {\n",
+            "    memcpy(dst, src, len);\n",
+            "}\n",
+        ),
+    );
+    ws.write(
+        "src/log.c",
+        concat!(
+            "#include <stdio.h>\n",
+            "void sshlog(const char *msg) {\n",
+            "    char out[64];\n",
+            "    snprintf(out, sizeof(out), \"%s\", msg);\n",
+            "}\n",
+        ),
+    );
+    ws.write(
+        "src/parser.c",
+        concat!(
+            "#include <string.h>\n",
+            "void sshbuf_put(char *dst, const char *src, size_t len);\n",
+            "void sshlog(const char *msg);\n",
+            "void parse_kex_packet(char *out, const char *pkt, size_t pkt_len) {\n",
+            "    char scratch[64];\n",
+            "    memset(scratch, 0, sizeof scratch);\n",
+            "    memset(out, 0, sizeof(*out));\n",
+            "    sshbuf_put(out, pkt, pkt_len);\n",
+            "}\n",
+            "void ws_send_frame(char *dst, const char *src, size_t n) {\n",
+            "    memcpy(dst, src, n);\n",
+            "}\n",
+            "typedef struct { void (*on_pkt)(char *, const char *, size_t); } Ops;\n",
+            "static const Ops OPS = { ws_send_frame };\n",
+            "void handle_net_read(int sock_fd) {\n",
+            "    char buf[256];\n",
+            "    char dst[256];\n",
+            "    memset(buf, 0, sizeof(buf));\n",
+            "    ssize_t n = recv(sock_fd, buf, sizeof(buf), 0);\n",
+            "    if (n <= 0) { sshlog(\"eof\"); return; }\n",
+            "    parse_kex_packet(dst, buf, (size_t)n);\n",
+            "}\n",
+        ),
+    );
+
+    let root = ws.path().to_str().unwrap();
+    let (_, _) = parse_cli_json(&["build", "--json", "--root", root]);
+
+    let (taint, _) = parse_cli_json(&["taint", "--sink", "memory-copy", "--json", "--root", root]);
+    let leads = taint.get("leads").and_then(JsonVal::as_arr).unwrap();
+
+    // 1. No constant-size `memset(..., 0, sizeof ...)` noise
+    assert!(
+        !leads
+            .iter()
+            .any(|l| l.get("sinkApi").and_then(JsonVal::as_str) == Some("memset")),
+        "const-size memset must not appear in taint leads: {leads:?}"
+    );
+    // 2. No logging (`sshlog`) or outbound (`ws_send_frame`) false positives
+    assert!(
+        !leads
+            .iter()
+            .any(|l| l.get("sinkFunction").and_then(JsonVal::as_str) == Some("sshlog")),
+        "defensive logging must not appear in taint leads: {leads:?}"
+    );
+    assert!(
+        !leads
+            .iter()
+            .any(|l| l.get("sourceFunction").and_then(JsonVal::as_str) == Some("ws_send_frame")),
+        "outbound ws_send_frame must not be seeded in taint leads: {leads:?}"
+    );
+    // 3. Real lead reaches `sshbuf_put` AND attributes it to calling parser `parse_kex_packet`!
+    let sshbuf_lead = leads
+        .iter()
+        .find(|l| l.get("sinkFunction").and_then(JsonVal::as_str) == Some("sshbuf_put"))
+        .unwrap_or_else(|| panic!("expected sshbuf_put lead in {leads:?}"));
+    assert_eq!(
+        sshbuf_lead.get("primitiveSink").and_then(JsonVal::as_bool),
+        Some(true)
+    );
+    let caller = sshbuf_lead
+        .get("attributedCaller")
+        .and_then(JsonVal::as_obj)
+        .expect("attributedCaller");
+    assert_eq!(
+        caller.get("function").and_then(JsonVal::as_str),
+        Some("parse_kex_packet")
+    );
+    assert_eq!(
+        caller.get("file").and_then(JsonVal::as_str),
+        Some("src/parser.c")
+    );
+
+    // 4. Text output renders the `[primitive -> caller ...]` annotation
+    let text_out = run_cli(&["taint", "--sink", "memory-copy", "--root", root]);
+    assert!(text_out.status.success());
+    let stdout = String::from_utf8_lossy(&text_out.stdout);
+    assert!(
+        stdout.contains("[primitive -> caller src/parser.c:") && stdout.contains("parse_kex_packet"),
+        "expected primitive caller annotation in text output:\n{stdout}"
+    );
+}
+
+
 
