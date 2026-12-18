@@ -6248,3 +6248,511 @@ fn c_usability_blast_radius_member_list_and_c_entrypoint_seeding() {
     assert!(!ep_files.contains(&"src/unused.c"));
 }
 
+#[test]
+fn rust_security_audit_calls_macros_trait_dispatch_sinks_cfg_entrypoints_and_taint() {
+    let ws = TempWorkspace::new("rust-security-audit-parity");
+
+    ws.write(
+        "Cargo.toml",
+        concat!(
+            "[workspace]\n",
+            "members = [\"crates/app\", \"crates/crypto\"]\n",
+        ),
+    );
+    ws.write(
+        "crates/app/Cargo.toml",
+        concat!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+            "[[bin]]\nname = \"daemon\"\npath = \"src/daemon_entry.rs\"\n",
+        ),
+    );
+    ws.write(
+        "crates/crypto/Cargo.toml",
+        "[package]\nname = \"crypto\"\nversion = \"0.1.0\"\n",
+    );
+
+    ws.write(
+        "crates/crypto/src/lib.rs",
+        "pub mod cipher;\npub use cipher::decrypt_frame;\n",
+    );
+    ws.write(
+        "crates/crypto/src/cipher.rs",
+        concat!(
+            "pub fn decrypt_frame(ptr: *const u8, len: usize) -> Vec<u8> {\n",
+            "    let mut out = Vec::with_capacity(len);\n",
+            "    unsafe {\n",
+            "        let slice = std::slice::from_raw_parts(ptr, len);\n",
+            "        std::ptr::copy_nonoverlapping(slice.as_ptr(), out.as_mut_ptr(), len);\n",
+            "        out.set_len(len);\n",
+            "    }\n",
+            "    out\n",
+            "}\n",
+            "\n",
+            "#[cfg(feature = \"experimental\")]\n",
+            "pub fn experimental_alloc(n: usize) -> Vec<u8> {\n",
+            "    Vec::with_capacity(n)\n",
+            "}\n",
+            "\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    use super::*;\n",
+            "    pub fn test_only_unsafe(n: usize) {\n",
+            "        let _ = Vec::with_capacity(n);\n",
+            "    }\n",
+            "}\n",
+        ),
+    );
+
+    ws.write(
+        "crates/app/src/unix_only.rs",
+        concat!(
+            "#![cfg(unix)]\n",
+            "pub fn unix_helper() -> usize { 1 }\n",
+        ),
+    );
+
+    ws.write(
+        "crates/app/src/handler.rs",
+        concat!(
+            "pub trait FrameHandler {\n",
+            "    fn process_frame(&self, ptr: *const u8, len: usize);\n",
+            "}\n",
+            "pub struct SshHandler;\n",
+            "impl FrameHandler for SshHandler {\n",
+            "    fn process_frame(&self, ptr: *const u8, len: usize) {\n",
+            "        let _ = crypto::decrypt_frame(ptr, len);\n",
+            "    }\n",
+            "}\n",
+        ),
+    );
+
+    ws.write(
+        "crates/app/src/macros.rs",
+        concat!(
+            "macro_rules! dispatch_crypto {\n",
+            "    ($p:expr, $n:expr) => { decrypt_frame($p, $n) };\n",
+            "}\n",
+        ),
+    );
+
+    ws.write(
+        "crates/app/src/daemon_entry.rs",
+        concat!(
+            "use std::net::TcpStream;\n",
+            "use std::io::Read;\n",
+            "mod unix_only;\n",
+            "mod handler;\n",
+            "mod macros;\n",
+            "\n",
+            "pub fn read_and_dispatch(stream: &mut TcpStream, h: &dyn handler::FrameHandler) {\n",
+            "    let mut buf = [0u8; 64];\n",
+            "    let n = stream.read(&mut buf).unwrap_or(0);\n",
+            "    h.process_frame(buf.as_ptr(), n);\n",
+            "    let _ = dispatch_crypto!(buf.as_ptr(), n);\n",
+            "}\n",
+        ),
+    );
+
+    ws.write(
+        "crates/app/src/ffi.rs",
+        concat!(
+            "#[no_mangle]\n",
+            "pub extern \"C\" fn ffi_ingest(ptr: *const u8, len: usize) {\n",
+            "    let _ = crypto::decrypt_frame(ptr, len);\n",
+            "}\n",
+        ),
+    );
+
+    ws.write(
+        "crates/app/src/fuzz_entry.rs",
+        concat!(
+            "fuzz_target!(|data: &[u8]| {\n",
+            "    let _ = data.len();\n",
+            "});\n",
+        ),
+    );
+
+    let root = ws.path().to_str().unwrap();
+    let (_, _) = parse_cli_json(&["build", "--json", "--root", root]);
+
+    // 1. Cross-crate call edge & trait dynamic dispatch (`--relation indirect-calls`)
+    let (to_cipher, _) = parse_cli_json(&[
+        "path",
+        "crates/app/src/daemon_entry.rs",
+        "crates/crypto/src/cipher.rs",
+        "--relation",
+        "calls",
+        "--json",
+        "--root",
+        root,
+    ]);
+    assert_eq!(
+        to_cipher.get("found").and_then(JsonVal::as_bool),
+        Some(true),
+        "expected call path daemon_entry.rs -> cipher.rs: {to_cipher:?}"
+    );
+
+    let (indirect_deps, _) = parse_cli_json(&[
+        "deps",
+        "crates/app/src/daemon_entry.rs",
+        "--relation",
+        "calls",
+        "--json",
+        "--root",
+        root,
+    ]);
+    let dep_files: Vec<&str> = indirect_deps
+        .get("dependencies")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|d| d.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert!(
+        dep_files.contains(&"crates/app/src/handler.rs"),
+        "expected handler.rs via trait/call edge in {dep_files:?}"
+    );
+    assert!(
+        dep_files.contains(&"crates/crypto/src/cipher.rs"),
+        "expected cipher.rs via macro_rules! call edge in {dep_files:?}"
+    );
+
+    // 2. Rust security sinks: unsafe-op, allocation, memory-copy, network-read
+    let (unsafe_stores, _) = parse_cli_json(&[
+        "stores",
+        "--sink",
+        "unsafe-op",
+        "--direct-only",
+        "--json",
+        "--root",
+        root,
+    ]);
+    let unsafe_apis: Vec<&str> = unsafe_stores
+        .get("sinks")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|s| s.get("api").and_then(JsonVal::as_str))
+        .collect();
+    assert!(
+        unsafe_apis.iter().any(|a| a.contains("from_raw_parts")),
+        "expected from_raw_parts unsafe-op sink in {unsafe_apis:?}"
+    );
+    assert!(
+        unsafe_apis.iter().any(|a| a.contains("set_len")),
+        "expected set_len unsafe-op sink in {unsafe_apis:?}"
+    );
+
+    let (alloc_stores, _) = parse_cli_json(&[
+        "stores",
+        "--sink",
+        "allocation",
+        "--direct-only",
+        "--json",
+        "--root",
+        root,
+    ]);
+    let alloc_sinks = alloc_stores.get("sinks").and_then(JsonVal::as_arr).unwrap();
+    assert!(
+        alloc_sinks.iter().any(|s| {
+            s.get("api").and_then(JsonVal::as_str) == Some("Vec::with_capacity")
+                && s.get("lengthFromParam").and_then(JsonVal::as_bool) == Some(true)
+        }),
+        "expected Vec::with_capacity with lengthFromParam=true in {alloc_sinks:?}"
+    );
+    // Verify #[cfg(feature = "experimental")] guard was tagged on experimental_alloc's sink
+    assert!(
+        alloc_sinks.iter().any(|s| {
+            s.get("function").and_then(JsonVal::as_str) == Some("experimental_alloc")
+                && s.get("guard")
+                    .and_then(JsonVal::as_str)
+                    .is_some_and(|g| g.contains("experimental"))
+        }),
+        "expected cfg(feature = \"experimental\") guard in {alloc_sinks:?}"
+    );
+
+    // Verify file-level `#![cfg(unix)]` guard on unix_only.rs node
+    let graph_json =
+        parse_json(&fs::read_to_string(ws.path().join(".crew/graph.json")).unwrap()).unwrap();
+    let unix_node = graph_json
+        .get("nodes")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .find(|n| n.get("file").and_then(JsonVal::as_str) == Some("crates/app/src/unix_only.rs"))
+        .expect("unix_only node");
+    assert_eq!(
+        unix_node.get("guard").and_then(JsonVal::as_str),
+        Some("cfg(unix)")
+    );
+
+    // 3. Rust semantic entrypoints (`Cargo.toml` [[bin]], `#[no_mangle]`, `fuzz_target!`)
+    let (ep_json, _) = parse_cli_json(&["orphans", "--entrypoints", "--json", "--root", root]);
+    let ep_files: Vec<&str> = ep_json
+        .get("entrypoints")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|e| e.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert!(
+        ep_files.contains(&"crates/app/src/ffi.rs"),
+        "expected ffi.rs entrypoint in {ep_files:?}"
+    );
+    assert!(
+        ep_files.contains(&"crates/app/src/fuzz_entry.rs"),
+        "expected fuzz_entry.rs entrypoint in {ep_files:?}"
+    );
+    assert!(
+        ep_files.contains(&"crates/app/src/daemon_entry.rs"),
+        "expected daemon_entry.rs entrypoint in {ep_files:?}"
+    );
+
+    // 4. Rust taint leads from `read_and_dispatch` / `ffi_ingest` -> `decrypt_frame`, excluding `cfg(test)`
+    let (taint_json, _) = parse_cli_json(&["taint", "--json", "--root", root]);
+    let leads = taint_json.get("leads").and_then(JsonVal::as_arr).unwrap();
+    assert!(
+        leads.iter().any(|l| {
+            l.get("sinkFile").and_then(JsonVal::as_str) == Some("crates/crypto/src/cipher.rs")
+                && l.get("sinkKind").and_then(JsonVal::as_str) == Some("allocation")
+        }),
+        "expected Rust taint lead into cipher.rs allocation: {leads:?}"
+    );
+    assert!(
+        !leads
+            .iter()
+            .any(|l| l.get("sinkFunction").and_then(JsonVal::as_str) == Some("test_only_unsafe")),
+        "cfg(test) functions must be excluded from taint leads: {leads:?}"
+    );
+}
+
+#[test]
+fn js_ts_security_audit_sinks_dispatch_tables_routes_env_guards_entrypoints_and_taint() {
+    let ws = TempWorkspace::new("js-ts-security-audit-parity");
+
+    ws.write(
+        "package.json",
+        concat!(
+            "{\n",
+            "  \"name\": \"demo-web\",\n",
+            "  \"main\": \"dist/boot.js\",\n",
+            "  \"bin\": { \"demo-cli\": \"bin/cli.js\" }\n",
+            "}\n",
+        ),
+    );
+    ws.write(
+        "src/types.ts",
+        "export interface JobPayload { cmd: string; html: string; size: number; }\n",
+    );
+    ws.write(
+        "src/lib/exec.ts",
+        concat!(
+            "import { exec } from 'node:child_process';\n",
+            "export function runShell(cmd: string) {\n",
+            "    return exec(cmd);\n",
+            "}\n",
+        ),
+    );
+    ws.write(
+        "src/lib/index.ts",
+        "export { runShell } from './exec';\n",
+    );
+    ws.write(
+        "src/render.ts",
+        concat!(
+            "export function renderWidget(el: any, html: string) {\n",
+            "    el.innerHTML = html;\n",
+            "}\n",
+        ),
+    );
+    ws.write(
+        "src/handlers.ts",
+        concat!(
+            "import type { JobPayload } from './types';\n",
+            "import { runShell } from './lib';\n",
+            "import { renderWidget } from './render';\n",
+            "\n",
+            "const actions = { render: renderWidget };\n",
+            "\n",
+            "export function handleJob(req: any, res: any) {\n",
+            "    const { cmd, html, size } = req.body;\n",
+            "    const buf = Buffer.allocUnsafe(size);\n",
+            "    runShell(cmd);\n",
+            "    actions[req.query.op](res, html);\n",
+            "    if (process.env.NODE_ENV !== 'production') {\n",
+            "        eval(cmd);\n",
+            "    }\n",
+            "    return buf;\n",
+            "}\n",
+        ),
+    );
+    ws.write(
+        "src/boot.ts",
+        concat!(
+            "import { handleJob } from './handlers';\n",
+            "const app: any = {};\n",
+            "app.post('/job', handleJob);\n",
+            "app.listen(3000);\n",
+        ),
+    );
+    ws.write(
+        "bin/cli.js",
+        "#!/usr/bin/env node\nconsole.log('hi');\n",
+    );
+    ws.write(
+        "app/api/eval/route.ts",
+        concat!(
+            "export async function POST(request: any) {\n",
+            "    const data = await request.json();\n",
+            "    const fn = new Function(data);\n",
+            "    return fn();\n",
+            "}\n",
+        ),
+    );
+
+    let root = ws.path().to_str().unwrap();
+    let (_, _) = parse_cli_json(&["build", "--json", "--root", root]);
+
+    // 1. `--relation calls` includes confirmed calls (including 2-hop barrel `src/lib/exec.ts`)
+    //    and excludes type-only import `src/types.ts`!
+    let (call_deps, _) = parse_cli_json(&[
+        "deps",
+        "src/handlers.ts",
+        "--relation",
+        "calls",
+        "--json",
+        "--root",
+        root,
+    ]);
+    let call_dep_files: Vec<&str> = call_deps
+        .get("dependencies")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|d| d.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert!(
+        call_dep_files.contains(&"src/lib/exec.ts"),
+        "expected barrel-resolved call edge to src/lib/exec.ts in {call_dep_files:?}"
+    );
+    assert!(
+        call_dep_files.contains(&"src/render.ts"),
+        "expected dispatch-table call edge to src/render.ts in {call_dep_files:?}"
+    );
+    assert!(
+        !call_dep_files.contains(&"src/types.ts"),
+        "type-only import src/types.ts must not appear under --relation calls: {call_dep_files:?}"
+    );
+
+    // 2. JS/TS security sinks: code-eval (with NODE_ENV guard), dom-xss, allocation, network-read
+    let (eval_stores, _) = parse_cli_json(&[
+        "stores",
+        "--sink",
+        "code-eval",
+        "--direct-only",
+        "--json",
+        "--root",
+        root,
+    ]);
+    let eval_sinks = eval_stores.get("sinks").and_then(JsonVal::as_arr).unwrap();
+    assert!(
+        eval_sinks.iter().any(|s| {
+            s.get("api").and_then(JsonVal::as_str) == Some("eval")
+                && s.get("sourceTainted").and_then(JsonVal::as_bool) == Some(true)
+                && s.get("guard")
+                    .and_then(JsonVal::as_str)
+                    .is_some_and(|g| g.contains("NODE_ENV"))
+        }),
+        "expected guarded source-tainted eval sink in {eval_sinks:?}"
+    );
+    assert!(
+        eval_sinks
+            .iter()
+            .any(|s| s.get("api").and_then(JsonVal::as_str) == Some("new Function")),
+        "expected new Function code-eval sink in {eval_sinks:?}"
+    );
+
+    let (xss_stores, _) = parse_cli_json(&[
+        "stores",
+        "--sink",
+        "dom-xss",
+        "--direct-only",
+        "--json",
+        "--root",
+        root,
+    ]);
+    let xss_sinks = xss_stores.get("sinks").and_then(JsonVal::as_arr).unwrap();
+    assert!(
+        xss_sinks.iter().any(|s| {
+            s.get("api").and_then(JsonVal::as_str) == Some(".innerHTML=")
+                && s.get("lengthFromParam").and_then(JsonVal::as_bool) == Some(true)
+        }),
+        "expected .innerHTML= dom-xss sink with param taint in {xss_sinks:?}"
+    );
+
+    let (alloc_stores, _) = parse_cli_json(&[
+        "stores",
+        "--sink",
+        "allocation",
+        "--direct-only",
+        "--json",
+        "--root",
+        root,
+    ]);
+    let alloc_sinks = alloc_stores.get("sinks").and_then(JsonVal::as_arr).unwrap();
+    assert!(
+        alloc_sinks.iter().any(|s| {
+            s.get("api").and_then(JsonVal::as_str) == Some("Buffer.allocUnsafe")
+                && s.get("sourceTainted").and_then(JsonVal::as_bool) == Some(true)
+        }),
+        "expected Buffer.allocUnsafe source-tainted allocation sink in {alloc_sinks:?}"
+    );
+
+    // 3. JS/TS semantic entrypoints (`package.json`, `http-server`, Next.js `route-export`, CLI shebang)
+    let (ep_json, _) = parse_cli_json(&["orphans", "--entrypoints", "--json", "--root", root]);
+    let ep_files: Vec<&str> = ep_json
+        .get("entrypoints")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|e| e.get("file").and_then(JsonVal::as_str))
+        .collect();
+    assert!(
+        ep_files.contains(&"src/boot.ts"),
+        "expected src/boot.ts entrypoint in {ep_files:?}"
+    );
+    assert!(
+        ep_files.contains(&"bin/cli.js"),
+        "expected bin/cli.js entrypoint in {ep_files:?}"
+    );
+    assert!(
+        ep_files.contains(&"app/api/eval/route.ts"),
+        "expected app/api/eval/route.ts entrypoint in {ep_files:?}"
+    );
+
+    // 4. JS/TS taint leads: req.body -> eval, exec (cross-file via barrel), innerHTML (via dispatch table), Buffer.allocUnsafe, new Function
+    let (taint_json, _) = parse_cli_json(&["taint", "--json", "--root", root]);
+    let leads = taint_json.get("leads").and_then(JsonVal::as_arr).unwrap();
+    assert!(
+        leads
+            .iter()
+            .any(|l| l.get("sinkKind").and_then(JsonVal::as_str) == Some("code-eval")),
+        "expected code-eval taint lead in {leads:?}"
+    );
+    assert!(
+        leads
+            .iter()
+            .any(|l| l.get("sinkKind").and_then(JsonVal::as_str) == Some("process-exec")
+                && l.get("sinkFile").and_then(JsonVal::as_str) == Some("src/lib/exec.ts")),
+        "expected cross-file process-exec taint lead into src/lib/exec.ts in {leads:?}"
+    );
+    assert!(
+        leads
+            .iter()
+            .any(|l| l.get("sinkKind").and_then(JsonVal::as_str) == Some("dom-xss")
+                && l.get("sinkFile").and_then(JsonVal::as_str) == Some("src/render.ts")),
+        "expected indirect dispatch-table dom-xss taint lead into src/render.ts in {leads:?}"
+    );
+}
+
+

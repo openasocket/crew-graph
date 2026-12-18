@@ -4,9 +4,9 @@ Pure-Rust, zero-dependency, 25-language code dependency graph indexer, graph-sco
 
 ## Highlights
 
-- **Zero external crate dependencies** (`[dependencies]` is empty) — fast compiles, **1.18 MiB** stripped binary, zero C/FFI supply-chain surface.
+- **Zero external crate dependencies** (`[dependencies]` is empty) — fast compiles, **1.26 MiB** stripped binary, zero C/FFI supply-chain surface.
 - **25 languages:** TypeScript, JavaScript, Rust, Python, Go, Java, Kotlin, Scala, C, C++, Objective-C, C#, Swift, PHP, Ruby, Elixir, Dart, Lua, Zig, Shell, Vue/Svelte/Astro SFCs, Protobuf, and Terraform.
-- **C/C++/systems security-audit graph:** Cross-TU C/C++/ObjC (and cross-crate Rust) `calls` edges, function-pointer/dispatch-table/vtable `indirect-calls` edges, function-like `#define` macro call expansion, `#ifdef` guard tagging + `compile_commands.json` `-D`/`-I` branch pruning, C security sink taxonomy (`memory-copy`, `allocation` incl. C99 VLAs, `format-string`, `network-read`, `disk-*`, `process-exec`), C entrypoint seeding, and `taint` attacker-source-to-sink lead generation.
+- **C/C++, Rust, and JS/TS security-audit graph:** Cross-TU C/C++/ObjC, cross-crate/barrel Rust & JS/TS `calls` edges (`--relation calls`), function-pointer/vtable/trait-dispatch/router/event/dispatch-table `indirect-calls` edges (`--relation indirect-calls`), C `#define` & Rust `macro_rules!` call expansion, C `#ifdef` + `compile_commands.json` branch pruning, Rust `#[cfg(...)]` & JS/TS `NODE_ENV`/`__DEV__` guards, unified security sink taxonomy (`memory-copy`, `allocation`, `format-string`, `unsafe-op`, `code-eval`, `dom-xss`, `network-read`, `disk-*`, `db-*`, `process-exec`), semantic entrypoint seeding (`main`, fuzzers, FFI/WASM, `Cargo.toml`, `package.json`, Next.js/Express servers), and `taint` attacker-source-to-sink lead generation.
 - **Zero-dep multi-core scanning:** Cold builds and `match` scans automatically parallelize across CPU cores via `std::thread::scope` (configurable with `-j` / `--jobs`), producing byte-for-byte deterministic graphs across worker counts.
 - **Read-only graph-scoped structural `match`:** Comment- and string-immune, multiline-aware token pattern search with `$VAR`, `$_`, `$$$VAR`, and `$$$` metavariables, enclosing-function attribution, and native `--in-blast-radius` graph scoping.
 - **Unix & `ast-grep` composability:** `--paths-only` and `-0` / `--null` emit deduplicated relative file lists (0 bytes on empty results) ready to pipe straight into `xargs sg`, `xargs -0 rg`, or custom scripts.
@@ -72,7 +72,7 @@ crew-graph stats --refresh --json
 | `symbol <name>` | Locate definitions, exports, and references for `<name>` |
 | `symbols` | List/search symbols by prefix, file, kind, or export status |
 | `modules` | Aggregate directory/module coupling, edges, and module cycles |
-| `orphans` | Partition zero-fan-in non-test files into entrypoints (`main`, fuzzers, daemons, public lib APIs) and orphans |
+| `orphans` | Partition zero-fan-in non-test files into entrypoints (`main`, fuzzers, daemons, public lib APIs, FFI/WASM, `Cargo.toml`/`package.json`, HTTP servers/routes) and orphans |
 | `dead-exports` | Find exported symbols with zero confirmed or cross-file references |
 | `stats` | Summarize nodes, edges, languages, cycles, and hotspots |
 | `overlap <files> --vs <files>` | Detect direct/blast-radius collisions between two file sets |
@@ -82,9 +82,9 @@ crew-graph stats --refresh --json
 | `export --format <fmt> [tgt]` | Export bounded Mermaid flowchart or Graphviz DOT diagram |
 | `externals [file]` | List external/stdlib package dependencies and importing files |
 | `unresolved [file]` | List unresolved local/relative import specifiers |
-| `stores` | List detected storage/memory/allocation/format/network/process sinks and transitive wrappers |
+| `stores` | List detected storage/memory/allocation/format/unsafe/eval/XSS/network/process sinks and transitive wrappers |
 | `dataflow <symbol>` | Trace forward/backward cross-function dataflow around `<symbol>` |
-| `taint` | Trace attacker-source/entrypoint/dispatch-handler paths to dangerous sinks (`memory-copy`, `allocation`, `format-string`, `process-exec`, `disk-write`) |
+| `taint` | Trace attacker-source/entrypoint/dispatch-handler paths to dangerous sinks (`memory-copy`, `allocation`, `format-string`, `unsafe-op`, `code-eval`, `dom-xss`, `process-exec`, `disk-write`, `db-write`) |
 | `match <pattern>` | Read-only token-aware structural search (`$VAR`, `$_`, `$$$`) scoped by graph |
 
 ### Key Flags
@@ -92,8 +92,8 @@ crew-graph stats --refresh --json
 - `--refresh` — Incrementally refresh `.crew/graph.json` before running a query.
 - `--relation <rel>` — Filter traversed edges for `deps`/`rdeps`/`blast-radius`/`path`/`subgraph` (`all`\|`imports`\|`calls`\|`indirect-calls`).
 - `--list` — Print full `blast-radius` member file list in text mode.
-- `--entrypoints` — Focus `orphans` output on detected entrypoints (`main`, `LLVMFuzzerTestOneInput`, daemon loops, public library APIs).
-- `--sink <kind>` — Filter `stores` / `taint` by kind (`memory-copy`, `allocation`, `format-string`, `network-read`, `network-write`, `disk-write`, `disk-read`, `db-write`, `db-read`, `memory-store`, `process-exec`, `env-read`).
+- `--entrypoints` — Focus `orphans` output on detected entrypoints (`main`, fuzzers, daemon loops, public library APIs, FFI/WASM exports, `Cargo.toml`/`package.json`, HTTP servers/routes, CLI shebangs).
+- `--sink <kind>` — Filter `stores` / `taint` by kind (`memory-copy`, `allocation`, `format-string`, `unsafe-op`, `code-eval`, `dom-xss`, `network-read`, `network-write`, `disk-write`, `disk-read`, `db-write`, `db-read`, `memory-store`, `process-exec`, `env-read`).
 - `--direction <dir>` — Direction for `blast-radius` / `match` (`upstream`\|`downstream`\|`both`) or `dataflow` (`in`\|`out`\|`both`).
 - `--in-blast-radius <file>` — Scope `match` strictly to `<file>` and its N-hop blast radius.
 - `-j, --jobs <n>` — Worker thread count for parallel `build` and `match` (default: auto CPU cores).

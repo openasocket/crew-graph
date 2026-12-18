@@ -429,9 +429,9 @@ pub fn help_text() -> &'static str {
         "  export --format <fmt> [tgt]  Export bounded Mermaid flowchart or Graphviz DOT diagram\n",
         "  externals [file]             List external/stdlib package dependencies and importing files\n",
         "  unresolved [file]            List unresolved local/relative import specifiers\n",
-        "  stores                       List detected storage/memory/allocation/format/network/process sinks\n",
+        "  stores                       List detected storage/memory/allocation/format/unsafe/eval/XSS/network/process sinks\n",
         "  dataflow <symbol>            Trace forward/backward cross-function dataflow around <symbol>\n",
-        "  taint                        Trace attacker-source/entrypoint paths to dangerous C/systems sinks\n",
+        "  taint                        Trace attacker-source/entrypoint paths to dangerous C/Rust/JS/TS security sinks\n",
         "  match <pattern>              Read-only token-aware structural search ($VAR / $$$) scoped by graph\n\n",
         "OPTIONS:\n",
         "  --root <dir>                 Project root directory (default: .)\n",
@@ -439,12 +439,12 @@ pub fn help_text() -> &'static str {
         "  --level <n>                  Directory prefix depth 1..=8 for modules/export (default: 2)\n",
         "  --relation <rel>             Filter edges for deps/rdeps/blast-radius/path/subgraph (all|imports|calls|indirect-calls)\n",
         "  --list                       Print full blast-radius member file list in text mode\n",
-        "  --entrypoints                Focus orphans output on detected entrypoints (main/fuzzer/daemon/lib API)\n",
+        "  --entrypoints                Focus orphans output on detected entrypoints (main/fuzzer/FFI/route/package.json/Cargo.toml)\n",
         "  --vs                         Separator between file set A and set B for overlap\n",
         "  --against <path>             Relative path to baseline graph.json for diff\n",
         "  --format <mermaid|dot>       Output diagram format for export\n",
         "  --package <name>             Filter externals to a single package name (e.g. serde, react)\n",
-        "  --sink <kind>                Filter stores/taint by kind (memory-copy, allocation, format-string, network-read, disk-write, process-exec, ...)\n",
+        "  --sink <kind>                Filter stores/taint by kind (memory-copy, allocation, format-string, unsafe-op, code-eval, dom-xss, network-read, disk-write, process-exec, ...)\n",
         "  --direct-only                Exclude transitive wrapper functions from stores output\n",
         "  --in-blast-radius <file>     Scope match to <file> and its N-hop blast radius\n",
         "  --direction <dir>            Direction: blast-radius/match (upstream|downstream|both) or dataflow (in|out|both)\n",
@@ -1533,7 +1533,7 @@ fn parse_flow_direction_flag(raw: &str) -> Result<FlowDirection, CliError> {
 fn parse_sink_flag(raw: &str) -> Result<SinkKind, CliError> {
     SinkKind::parse(raw).ok_or_else(|| {
         CliError::Usage(format!(
-            "invalid --sink '{raw}': expected disk-write, disk-read, db-write, db-read, memory-store, memory-copy, allocation, format-string, network-write, network-read, process-exec, or env-read"
+            "invalid --sink '{raw}': expected disk-write, disk-read, db-write, db-read, memory-store, memory-copy, allocation, format-string, unsafe-op, code-eval, dom-xss, network-write, network-read, process-exec, or env-read"
         ))
     })
 }
@@ -6058,7 +6058,7 @@ fn format_human_summary(
                     let guard_tag = item
                         .get("guard")
                         .and_then(JsonVal::as_str)
-                        .map(|g| format!(" [#ifdef {g}]"))
+                        .map(format_guard_tag)
                         .unwrap_or_default();
                     lines.push(format!("  -> {f}{rel_tag}{guard_tag}"));
                 }
@@ -6085,7 +6085,7 @@ fn format_human_summary(
                     let guard_tag = item
                         .get("guard")
                         .and_then(JsonVal::as_str)
-                        .map(|g| format!(" [#ifdef {g}]"))
+                        .map(format_guard_tag)
                         .unwrap_or_default();
                     lines.push(format!("  <- {f}{rel_tag}{guard_tag}"));
                 }
@@ -6583,7 +6583,7 @@ fn format_human_summary(
                         tags.push_str(" [len<-param]");
                     }
                     if let Some(g) = s.get("guard").and_then(JsonVal::as_str) {
-                        tags.push_str(&format!(" [#ifdef {g}]"));
+                        tags.push_str(&format_guard_tag(g));
                     }
                     lines.push(format!(
                         "  [{conf}] {kind} {file}:{line}{func_part} ({api}){tags}"
@@ -6778,7 +6778,7 @@ fn format_human_summary(
                     let guard_tag = l
                         .get("guard")
                         .and_then(JsonVal::as_str)
-                        .map(|g| format!(" [#ifdef {g}]"))
+                        .map(format_guard_tag)
                         .unwrap_or_default();
                     lines.push(format!(
                         "  {tags} {skind} {sfile}:{sline} ({sapi}) <- {src_kind} [{}]{guard_tag}",
@@ -6804,6 +6804,20 @@ fn format_human_summary(
         joined.push_str("\n...[truncated]");
     }
     joined
+}
+
+fn format_guard_tag(g: &str) -> String {
+    if g.starts_with("cfg(") {
+        format!(" #[{g}]")
+    } else if g.contains("NODE_ENV")
+        || g.contains("__DEV__")
+        || g.contains("__PROD__")
+        || g.contains("typeof")
+    {
+        format!(" [env: {g}]")
+    } else {
+        format!(" [#ifdef {g}]")
+    }
 }
 
 #[cfg(test)]

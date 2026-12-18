@@ -22,6 +22,10 @@ use crate::lang::{
     classify_unresolved_import, count_nodes_by_language, scan_source, ImportKind, ImportSpec,
     LocalResolver, ScannedFile, SymbolDef, SymbolKind, UnresolvedKind,
 };
+use crate::rust_js_analysis::{
+    analyze_js_ts_file_metadata, analyze_rust_file_metadata, RustJsMetadata, RustTraitImplMethod,
+    SemanticEntrypointTag, WorkspaceEntrypointConfig,
+};
 use crate::walk::{
     analyze_and_strip_embedded_data, is_minified_source, is_test_path, max_embedded_probe_bytes,
     normalize_lexical_abs, normalize_rel_path, read_regular_file_bounded, validate_root_dir,
@@ -50,9 +54,9 @@ pub const GRAPH_SCHEMA: &str = "crew.code-graph.v1";
 /// Schema identifier written to `.crew/graph-cache.json`.
 pub const GRAPH_CACHE_SCHEMA: &str = "crew.code-graph-cache.v1";
 
-/// Internal cache payload version so schema enrichments (C sinks, fn-ptr tables, guards) trigger
-/// automatic refresh on `crew-graph build` without requiring `--force`.
-pub const GRAPH_CACHE_FORMAT_VERSION: u64 = 2;
+/// Internal cache payload version so schema enrichments (C/Rust/JS sinks, dispatch tables, guards)
+/// trigger automatic refresh on `crew-graph build` without requiring `--force`.
+pub const GRAPH_CACHE_FORMAT_VERSION: u64 = 3;
 
 /// Default graph owner identifier when `--owner` is not supplied.
 pub const DEFAULT_OWNER: &str = "crew-graph";
@@ -279,6 +283,17 @@ impl EdgeRelationFilter {
             EdgeRelationFilter::IndirectCalls => relation == "indirect-calls",
         }
     }
+
+    pub fn matches_edge(self, edge: &EdgeRecord) -> bool {
+        match self {
+            EdgeRelationFilter::All => true,
+            EdgeRelationFilter::Imports => edge.relation == "imports",
+            EdgeRelationFilter::Calls => {
+                edge.relation == "calls" || edge.relation == "indirect-calls" || edge.has_calls
+            }
+            EdgeRelationFilter::IndirectCalls => edge.relation == "indirect-calls",
+        }
+    }
 }
 
 /// Incremental per-file cache entry stored under `fileCache` in `graph.json`.
@@ -291,6 +306,7 @@ pub struct CachedFileEntry {
     pub functions: Vec<FunctionSummary>,
     pub sinks: Vec<SinkSite>,
     pub c_meta: CFileMetadata,
+    pub rust_js_meta: RustJsMetadata,
 }
 
 /// File node with coupling and Martin instability metrics (`I = Ce / (Ca + Ce)`).
@@ -322,8 +338,11 @@ pub struct EdgeRecord {
     pub weight: usize,
     pub symbols: Vec<String>,
     pub lines: Vec<usize>,
-    /// Optional `#ifdef` guard condition on this edge or its guarded target file.
+    /// Optional `#ifdef` / `#[cfg(...)]` guard condition on this edge or its guarded target file.
     pub guard: Option<String>,
+    /// True when an `"imports"` edge also carries confirmed function calls (enables `--relation calls`
+    /// on Rust and JS/TS without duplicating import edges).
+    pub has_calls: bool,
 }
 
 /// Concrete location of a symbol definition inside a file.
@@ -1166,6 +1185,13 @@ fn scan_single_file(
     } else {
         CFileMetadata::default()
     };
+    let rust_js_meta = if file.language == Language::Rust {
+        analyze_rust_file_metadata(code_src, &dataflow.functions)
+    } else if is_js_like_lang(file.language) {
+        analyze_js_ts_file_metadata(&file.rel_path, file.language, code_src, &dataflow.functions)
+    } else {
+        RustJsMetadata::default()
+    };
 
     Ok(SingleFileScanOutcome::Indexed {
         entry: CachedFileEntry {
@@ -1176,6 +1202,7 @@ fn scan_single_file(
             functions: dataflow.functions,
             sinks: dataflow.sinks,
             c_meta,
+            rust_js_meta,
         },
         stripped_embedded,
     })
@@ -1330,6 +1357,41 @@ pub fn build_in_memory(root: &Path, options: BuildOptions) -> Result<CodeGraph, 
     for (idx, file) in walk.files.iter().enumerate() {
         if hit_mask[idx] || miss_retained[idx] {
             retained_files.push(file.clone());
+        }
+    }
+
+    // Tag workspace manifest-declared Rust (`Cargo.toml`) and JS/TS (`package.json`) entrypoints.
+    let ws_ep_cfg = WorkspaceEntrypointConfig::load_from_root(&resolved_root);
+    for rel in &ws_ep_cfg.js_manifest_entrypoints {
+        if let Some(entry) = file_cache.get_mut(rel) {
+            if !entry
+                .rust_js_meta
+                .entrypoints
+                .iter()
+                .any(|e| e.reason == "package-json")
+            {
+                entry.rust_js_meta.entrypoints.push(SemanticEntrypointTag {
+                    reason: "package-json".to_string(),
+                    symbol: None,
+                    line: 1,
+                });
+            }
+        }
+    }
+    for rel in &ws_ep_cfg.rust_manifest_entrypoints {
+        if let Some(entry) = file_cache.get_mut(rel) {
+            if !entry
+                .rust_js_meta
+                .entrypoints
+                .iter()
+                .any(|e| e.reason == "cargo-manifest")
+            {
+                entry.rust_js_meta.entrypoints.push(SemanticEntrypointTag {
+                    reason: "cargo-manifest".to_string(),
+                    symbol: None,
+                    line: 1,
+                });
+            }
         }
     }
 
@@ -1854,6 +1916,7 @@ impl CodeGraph {
             symbols: BTreeSet<String>,
             lines: BTreeSet<usize>,
             guard: Option<String>,
+            has_calls: bool,
         }
 
         let mut edge_accums: BTreeMap<(String, String), EdgeAccum> = BTreeMap::new();
@@ -1938,15 +2001,20 @@ impl CodeGraph {
             }
             if let Some(existing) = edge_accums.get_mut(&(from.clone(), to.clone())) {
                 if existing.relation == "imports" {
-                    // Preserve existing import edge (and exact edgeCount) while enriching symbols on C headers.
+                    // Preserve existing import edge (and exact edgeCount) while marking confirmed calls.
+                    existing.has_calls = true;
                     for s in syms {
                         existing.symbols.insert(s);
+                    }
+                    if existing.guard.is_none() {
+                        existing.guard = guard;
                     }
                     continue;
                 }
                 if !is_indirect {
                     existing.relation = "calls";
                 }
+                existing.has_calls = true;
                 existing.weight += lines.len().max(1);
                 existing.symbols.extend(syms);
                 existing.lines.extend(lines);
@@ -1967,6 +2035,7 @@ impl CodeGraph {
                         symbols: sym_set,
                         lines: line_set,
                         guard,
+                        has_calls: true,
                     },
                 );
                 outgoing
@@ -1980,9 +2049,12 @@ impl CodeGraph {
         let mut edges = Vec::with_capacity(edge_accums.len());
         for ((from, to), accum) in edge_accums {
             let guard = accum.guard.or_else(|| {
-                file_cache
-                    .get(&to)
-                    .and_then(|c| c.c_meta.file_guard.clone())
+                file_cache.get(&to).and_then(|c| {
+                    c.c_meta
+                        .file_guard
+                        .clone()
+                        .or_else(|| c.rust_js_meta.file_guard.clone())
+                })
             });
             edges.push(EdgeRecord {
                 from,
@@ -1996,6 +2068,7 @@ impl CodeGraph {
                 symbols: accum.symbols.into_iter().collect(),
                 lines: accum.lines.into_iter().collect(),
                 guard,
+                has_calls: accum.has_calls,
             });
         }
 
@@ -2014,7 +2087,10 @@ impl CodeGraph {
                 Some(c) => (
                     c.scanned.exports.clone(),
                     c.scanned.definitions.len(),
-                    c.c_meta.file_guard.clone(),
+                    c.c_meta
+                        .file_guard
+                        .clone()
+                        .or_else(|| c.rust_js_meta.file_guard.clone()),
                 ),
                 None => (Vec::new(), 0, None),
             };
@@ -2404,14 +2480,18 @@ impl CodeGraph {
             if node.is_test || node.fan_in != 0 {
                 continue;
             }
-            let reason = classify_entrypoint_reason(node, self.file_cache.get(&node.file), &public_header_idents);
+            let reason = classify_entrypoint_reason(
+                node,
+                self.file_cache.get(&node.file),
+                &public_header_idents,
+            );
             let record = OrphanFile {
                 file: node.file.clone(),
                 language: node.language,
                 fan_out: node.fan_out,
                 exports: node.exports.len(),
                 definitions: node.definitions,
-                entrypoint_reason: reason.map(str::to_string),
+                entrypoint_reason: reason,
             };
             if record.entrypoint_reason.is_some() {
                 entrypoints.push(record);
@@ -2545,7 +2625,7 @@ impl CodeGraph {
         let mut out: Vec<&EdgeRecord> = self
             .edges
             .iter()
-            .filter(|e| e.from == rel_path && e.to != rel_path && rel_filter.matches(&e.relation))
+            .filter(|e| e.from == rel_path && e.to != rel_path && rel_filter.matches_edge(e))
             .collect();
         out.sort_by(|a, b| a.to.cmp(&b.to));
         out
@@ -2565,7 +2645,7 @@ impl CodeGraph {
         let mut out: Vec<&EdgeRecord> = self
             .edges
             .iter()
-            .filter(|e| e.to == rel_path && e.from != rel_path && rel_filter.matches(&e.relation))
+            .filter(|e| e.to == rel_path && e.from != rel_path && rel_filter.matches_edge(e))
             .collect();
         out.sort_by(|a, b| a.from.cmp(&b.from));
         out
@@ -2704,7 +2784,7 @@ impl CodeGraph {
         let mut out_adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         let mut edge_map: BTreeMap<(&str, &str), &EdgeRecord> = BTreeMap::new();
         for edge in &self.edges {
-            if edge.from == edge.to || !rel_filter.matches(&edge.relation) {
+            if edge.from == edge.to || !rel_filter.matches_edge(edge) {
                 continue;
             }
             out_adj
@@ -3076,7 +3156,7 @@ impl CodeGraph {
         let mut boundary_outbound = Vec::new();
 
         for edge in &self.edges {
-            if !rel_filter.matches(&edge.relation) {
+            if !rel_filter.matches_edge(edge) {
                 continue;
             }
             let from_in = slice_set.contains(&edge.from);
@@ -3760,12 +3840,26 @@ impl CodeGraph {
         let effective_depth = max_depth.clamp(1, MAX_DATAFLOW_DEPTH);
         let cg = self.build_call_graph_index();
 
-        // Collect all indirect-call targets so dispatch handlers (e.g. `recv_msg_*`, `input_*`) are seeded.
+        // Collect all indirect-call targets plus Rust/JS router/dispatch handlers and semantic entrypoints.
         let mut dispatch_targets: BTreeSet<usize> = BTreeSet::new();
         for edges in cg.outgoing.values() {
             for e in edges {
                 if e.indirect {
                     dispatch_targets.insert(e.callee_idx);
+                }
+            }
+        }
+        let mut rust_js_dispatch_names: BTreeSet<(&str, &str)> = BTreeSet::new();
+        let mut rust_js_global_dispatch_names: BTreeSet<&str> = BTreeSet::new();
+        let mut rust_js_ep_symbols: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+        for (rel, entry) in &self.file_cache {
+            for h in &entry.rust_js_meta.dispatch_handlers {
+                rust_js_dispatch_names.insert((rel.as_str(), h.as_str()));
+                rust_js_global_dispatch_names.insert(h.as_str());
+            }
+            for ep in &entry.rust_js_meta.entrypoints {
+                if let Some(ref sym) = ep.symbol {
+                    rust_js_ep_symbols.insert((rel.as_str(), sym.as_str()), ep.reason.as_str());
                 }
             }
         }
@@ -3775,20 +3869,37 @@ impl CodeGraph {
         let mut seen_seed_fn: BTreeSet<(usize, &'static str)> = BTreeSet::new();
 
         for (idx, f) in cg.funcs.iter().enumerate() {
-            if is_test_path(&f.file) {
+            if is_test_path(&f.file) || is_cfg_test_guard(f.guard.as_deref()) {
                 continue;
             }
             // 1. Direct network-read source inside the function
             for s in &f.sinks {
-                if s.kind == SinkKind::NetworkRead && seen_seed_fn.insert((idx, "network-read")) {
+                if s.kind == SinkKind::NetworkRead
+                    && !is_cfg_test_guard(s.guard.as_deref())
+                    && seen_seed_fn.insert((idx, "network-read"))
+                {
                     seeds.push((idx, "network-read", s.api.clone(), s.line));
                 }
             }
-            // 2. Indirect dispatch handler (attacker packet/filter handler)
-            if dispatch_targets.contains(&idx) && seen_seed_fn.insert((idx, "dispatch-handler")) {
+            // 2. Indirect dispatch handler (C packet/filter handler, Rust router/fn-ptr handler, JS route/ws/table handler)
+            let is_rust_js_handler = rust_js_dispatch_names
+                .contains(&(f.file.as_str(), f.name.as_str()))
+                || (f.exported && rust_js_global_dispatch_names.contains(f.name.as_str()));
+            if (dispatch_targets.contains(&idx) || is_rust_js_handler)
+                && seen_seed_fn.insert((idx, "dispatch-handler"))
+            {
                 seeds.push((idx, "dispatch-handler", f.name.clone(), f.line));
             }
-            // 3. Explicit binary/fuzzer entrypoint
+            // 3. Explicit binary/fuzzer/FFI/WASM/route entrypoint
+            if let Some(&ep_reason) = rust_js_ep_symbols.get(&(f.file.as_str(), f.name.as_str())) {
+                let kind_label = match ep_reason {
+                    "route" | "route-export" | "serverless-handler" => "dispatch-handler",
+                    _ => "entrypoint",
+                };
+                if seen_seed_fn.insert((idx, kind_label)) {
+                    seeds.push((idx, kind_label, f.name.clone(), f.line));
+                }
+            }
             if matches!(
                 f.name.as_str(),
                 "main" | "wmain" | "dropbear_main" | "LLVMFuzzerTestOneInput"
@@ -3836,6 +3947,15 @@ impl CodeGraph {
                 for cur in &frontier {
                     let cur_fn = cg.funcs[cur.fn_idx];
                     for sink in &cur_fn.sinks {
+                        if is_cfg_test_guard(sink.guard.as_deref()) {
+                            continue;
+                        }
+                        if filter_kind.is_none()
+                            && sink.kind == SinkKind::UnsafeOp
+                            && matches!(sink.api.as_str(), "unsafe" | "unsafe fn" | "extern-ffi")
+                        {
+                            continue;
+                        }
                         let matches_kind = match filter_kind {
                             Some(want) => sink.kind == want,
                             None => sink.kind.is_security_sink(),
@@ -4005,7 +4125,7 @@ impl CodeGraph {
         let mut out_adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         let mut in_adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for edge in &self.edges {
-            if edge.from == edge.to || !rel_filter.matches(&edge.relation) {
+            if edge.from == edge.to || !rel_filter.matches_edge(edge) {
                 continue;
             }
             out_adj
@@ -4104,6 +4224,9 @@ impl CodeGraph {
                 );
                 if let Some(ref g) = e.guard {
                     m.insert("guard".to_string(), JsonVal::from(g.as_str()));
+                }
+                if e.has_calls && e.relation == "imports" {
+                    m.insert("hasCalls".to_string(), JsonVal::from(true));
                 }
                 JsonVal::Obj(m)
             })
@@ -4370,6 +4493,10 @@ impl CodeGraph {
                     .and_then(JsonVal::as_str)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string),
+                has_calls: eobj
+                    .get("hasCalls")
+                    .and_then(JsonVal::as_bool)
+                    .unwrap_or(false),
             });
         }
         edges.sort_by(|a, b| a.from.cmp(&b.from).then_with(|| a.to.cmp(&b.to)));
@@ -5089,7 +5216,260 @@ fn cached_file_entry_to_json(entry: &CachedFileEntry) -> JsonVal {
     if !entry.c_meta.is_empty() {
         m.insert("c_meta".to_string(), c_meta_to_json(&entry.c_meta));
     }
+    if !entry.rust_js_meta.is_empty() {
+        m.insert(
+            "rust_js_meta".to_string(),
+            rust_js_meta_to_json(&entry.rust_js_meta),
+        );
+    }
     JsonVal::Obj(m)
+}
+
+fn rust_js_meta_to_json(meta: &RustJsMetadata) -> JsonVal {
+    let mut m = BTreeMap::new();
+    if let Some(ref g) = meta.file_guard {
+        m.insert("file_guard".to_string(), JsonVal::from(g.as_str()));
+    }
+    if !meta.macros.is_empty() {
+        m.insert(
+            "macros".to_string(),
+            JsonVal::Arr(
+                meta.macros
+                    .iter()
+                    .map(|mc| {
+                        let mut o = BTreeMap::new();
+                        o.insert("name".to_string(), JsonVal::from(mc.name.as_str()));
+                        o.insert("line".to_string(), JsonVal::from(mc.line));
+                        o.insert(
+                            "callees".to_string(),
+                            JsonVal::Arr(
+                                mc.callees.iter().map(|c| JsonVal::from(c.as_str())).collect(),
+                            ),
+                        );
+                        JsonVal::Obj(o)
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    if !meta.trait_impls.is_empty() {
+        m.insert(
+            "trait_impls".to_string(),
+            JsonVal::Arr(
+                meta.trait_impls
+                    .iter()
+                    .map(|ti| {
+                        let mut o = BTreeMap::new();
+                        o.insert("trait".to_string(), JsonVal::from(ti.trait_name.as_str()));
+                        o.insert("type".to_string(), JsonVal::from(ti.target_type.as_str()));
+                        o.insert("method".to_string(), JsonVal::from(ti.method_name.as_str()));
+                        o.insert("line".to_string(), JsonVal::from(ti.line));
+                        JsonVal::Obj(o)
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    if !meta.indirect_bindings.is_empty() {
+        m.insert(
+            "indirect_bindings".to_string(),
+            JsonVal::Arr(
+                meta.indirect_bindings
+                    .iter()
+                    .map(|b| {
+                        let mut o = BTreeMap::new();
+                        o.insert(
+                            "field".to_string(),
+                            JsonVal::from(b.field_or_table.as_str()),
+                        );
+                        o.insert("target".to_string(), JsonVal::from(b.target_fn.as_str()));
+                        o.insert("line".to_string(), JsonVal::from(b.line));
+                        JsonVal::Obj(o)
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    if !meta.indirect_calls.is_empty() {
+        m.insert(
+            "indirect_calls".to_string(),
+            JsonVal::Arr(
+                meta.indirect_calls
+                    .iter()
+                    .map(|c| {
+                        let mut o = BTreeMap::new();
+                        o.insert("caller".to_string(), JsonVal::from(c.caller_fn.as_str()));
+                        o.insert(
+                            "field".to_string(),
+                            JsonVal::from(c.field_or_table.as_str()),
+                        );
+                        o.insert("line".to_string(), JsonVal::from(c.line));
+                        JsonVal::Obj(o)
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    if !meta.dispatch_handlers.is_empty() {
+        m.insert(
+            "dispatch_handlers".to_string(),
+            JsonVal::Arr(
+                meta.dispatch_handlers
+                    .iter()
+                    .map(|h| JsonVal::from(h.as_str()))
+                    .collect(),
+            ),
+        );
+    }
+    if !meta.entrypoints.is_empty() {
+        m.insert(
+            "entrypoints".to_string(),
+            JsonVal::Arr(
+                meta.entrypoints
+                    .iter()
+                    .map(|ep| {
+                        let mut o = BTreeMap::new();
+                        o.insert("reason".to_string(), JsonVal::from(ep.reason.as_str()));
+                        if let Some(ref sym) = ep.symbol {
+                            o.insert("symbol".to_string(), JsonVal::from(sym.as_str()));
+                        }
+                        o.insert("line".to_string(), JsonVal::from(ep.line));
+                        JsonVal::Obj(o)
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    JsonVal::Obj(m)
+}
+
+fn parse_rust_js_meta(val: &JsonVal) -> RustJsMetadata {
+    let Some(obj) = val.as_obj() else {
+        return RustJsMetadata::default();
+    };
+    let file_guard = obj
+        .get("file_guard")
+        .and_then(JsonVal::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let macros = obj
+        .get("macros")
+        .and_then(JsonVal::as_arr)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    let o = v.as_obj()?;
+                    let name = o.get("name")?.as_str()?.to_string();
+                    let line = o.get("line").and_then(JsonVal::as_usize).unwrap_or(0);
+                    let callees = o
+                        .get("callees")
+                        .and_then(JsonVal::as_arr)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(JsonVal::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(MacroCallDef {
+                        name,
+                        line,
+                        callees,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let trait_impls = obj
+        .get("trait_impls")
+        .and_then(JsonVal::as_arr)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    let o = v.as_obj()?;
+                    Some(RustTraitImplMethod {
+                        trait_name: o.get("trait")?.as_str()?.to_string(),
+                        target_type: o.get("type")?.as_str()?.to_string(),
+                        method_name: o.get("method")?.as_str()?.to_string(),
+                        line: o.get("line").and_then(JsonVal::as_usize).unwrap_or(0),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let indirect_bindings = obj
+        .get("indirect_bindings")
+        .and_then(JsonVal::as_arr)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    let o = v.as_obj()?;
+                    Some(FnPtrBinding {
+                        field_or_table: o.get("field")?.as_str()?.to_string(),
+                        target_fn: o.get("target")?.as_str()?.to_string(),
+                        struct_type: None,
+                        field_index: None,
+                        line: o.get("line").and_then(JsonVal::as_usize).unwrap_or(0),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let indirect_calls = obj
+        .get("indirect_calls")
+        .and_then(JsonVal::as_arr)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    let o = v.as_obj()?;
+                    Some(IndirectCallSite {
+                        caller_fn: o.get("caller")?.as_str()?.to_string(),
+                        field_or_table: o.get("field")?.as_str()?.to_string(),
+                        line: o.get("line").and_then(JsonVal::as_usize).unwrap_or(0),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let dispatch_handlers = obj
+        .get("dispatch_handlers")
+        .and_then(JsonVal::as_arr)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(JsonVal::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let entrypoints = obj
+        .get("entrypoints")
+        .and_then(JsonVal::as_arr)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    let o = v.as_obj()?;
+                    Some(SemanticEntrypointTag {
+                        reason: o.get("reason")?.as_str()?.to_string(),
+                        symbol: o
+                            .get("symbol")
+                            .and_then(JsonVal::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                        line: o.get("line").and_then(JsonVal::as_usize).unwrap_or(0),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    RustJsMetadata {
+        file_guard,
+        macros,
+        trait_impls,
+        indirect_bindings,
+        indirect_calls,
+        dispatch_handlers,
+        entrypoints,
+    }
 }
 
 fn c_meta_to_json(meta: &CFileMetadata) -> JsonVal {
@@ -5792,6 +6172,10 @@ fn parse_cached_file_entry(rel_path: &str, val: &JsonVal) -> Option<CachedFileEn
         .get("c_meta")
         .map(parse_c_meta)
         .unwrap_or_default();
+    let rust_js_meta = obj
+        .get("rust_js_meta")
+        .map(parse_rust_js_meta)
+        .unwrap_or_default();
 
     Some(CachedFileEntry {
         mtime_secs,
@@ -5806,6 +6190,7 @@ fn parse_cached_file_entry(rel_path: &str, val: &JsonVal) -> Option<CachedFileEn
         functions,
         sinks,
         c_meta,
+        rust_js_meta,
     })
 }
 
@@ -6110,6 +6495,21 @@ fn is_c_family_lang(lang: Language) -> bool {
     matches!(lang, Language::C | Language::Cpp | Language::ObjC)
 }
 
+fn is_js_like_lang(lang: Language) -> bool {
+    matches!(
+        lang,
+        Language::JavaScript
+            | Language::TypeScript
+            | Language::Vue
+            | Language::Svelte
+            | Language::Astro
+    )
+}
+
+fn is_cfg_test_guard(guard: Option<&str>) -> bool {
+    guard.is_some_and(|g| g.contains("cfg(test)"))
+}
+
 fn is_compat_or_vendor_path(rel_path: &str) -> bool {
     rel_path.starts_with("openbsd-compat/")
         || rel_path.contains("/openbsd-compat/")
@@ -6128,21 +6528,29 @@ fn classify_entrypoint_reason(
     node: &NodeRecord,
     cached: Option<&CachedFileEntry>,
     public_header_idents: &BTreeSet<&str>,
-) -> Option<&'static str> {
+) -> Option<String> {
     if is_entrypoint_path(&node.file) {
-        return Some("path");
+        return Some("path".to_string());
     }
     let Some(entry) = cached else {
         return None;
     };
+
+    // Semantic Rust & JS/TS entrypoints (`package.json`, `Cargo.toml`, FFI/WASM/binding exports,
+    // `fuzz_target!`, `#[tokio::main]`, `#[get]`/`#[post]`, Next.js/SvelteKit/Remix routes,
+    // HTTP servers, CLI shebang).
+    if let Some(ep) = entry.rust_js_meta.entrypoints.first() {
+        return Some(ep.reason.clone());
+    }
+
     let is_c = is_c_family_lang(node.language);
 
     // Explicit program / fuzzer entrypoints across languages (safe on non-C repos too).
     for f in &entry.functions {
         match f.name.as_str() {
-            "LLVMFuzzerTestOneInput" | "FuzzTest" => return Some("fuzzer"),
+            "LLVMFuzzerTestOneInput" | "FuzzTest" => return Some("fuzzer".to_string()),
             "main" | "wmain" | "WinMain" | "DllMain" | "dropbear_main" if is_c => {
-                return Some("main")
+                return Some("main".to_string());
             }
             _ => {}
         }
@@ -6150,8 +6558,10 @@ fn classify_entrypoint_reason(
     if is_c {
         for d in &entry.scanned.definitions {
             match d.name.as_str() {
-                "LLVMFuzzerTestOneInput" | "FuzzTest" => return Some("fuzzer"),
-                "main" | "wmain" | "WinMain" | "DllMain" | "dropbear_main" => return Some("main"),
+                "LLVMFuzzerTestOneInput" | "FuzzTest" => return Some("fuzzer".to_string()),
+                "main" | "wmain" | "WinMain" | "DllMain" | "dropbear_main" => {
+                    return Some("main".to_string());
+                }
                 _ => {}
             }
         }
@@ -6175,7 +6585,7 @@ fn classify_entrypoint_reason(
         .iter()
         .any(|s| s.kind == SinkKind::NetworkRead);
     if has_accept_or_listen && has_net_read {
-        return Some("daemon-loop");
+        return Some("daemon-loop".to_string());
     }
 
     // Public library API implementation file (exports a function declared in an `include/` public header).
@@ -6185,7 +6595,7 @@ fn classify_entrypoint_reason(
             .iter()
             .any(|f| f.exported && public_header_idents.contains(f.name.as_str()));
         if defines_public_api {
-            return Some("library-api");
+            return Some("library-api".to_string());
         }
     }
 
@@ -6378,8 +6788,14 @@ fn synthesize_cross_tu_call_edges(
     let mut c_file_defined_fns: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let mut c_macros: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
 
-    // Rust exported functions indexed by `(file, name)` for cross-crate call resolution.
-    let mut rust_exported_by_name: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    // Rust & JS/TS indexes for direct call marking, re-exports, macros, trait impls, and dispatch tables.
+    let mut rust_file_defined_fns: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut rust_exported_by_name: BTreeMap<&str, Vec<(&str, Option<&str>)>> = BTreeMap::new();
+    let mut rust_macros: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut rust_trait_impls: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+
+    let mut js_file_defined_fns: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut js_exported_by_name: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
 
     for (rel, entry) in file_cache {
         if is_c_family_lang(entry.language) {
@@ -6410,12 +6826,105 @@ fn synthesize_cross_tu_call_edges(
                     }
                 }
             }
-        } else if entry.language == Language::Rust && !is_test_path(rel) {
+        } else if entry.language == Language::Rust {
+            let file_is_test = is_test_path(rel);
+            let def_set = rust_file_defined_fns.entry(rel.as_str()).or_default();
             for f in &entry.functions {
-                rust_exported_by_name
-                    .entry(f.name.as_str())
-                    .or_default()
-                    .push(rel.as_str());
+                def_set.insert(f.name.as_str());
+                if !file_is_test && f.exported && !is_cfg_test_guard(f.guard.as_deref()) {
+                    let g = f
+                        .guard
+                        .as_deref()
+                        .or(entry.rust_js_meta.file_guard.as_deref());
+                    rust_exported_by_name
+                        .entry(f.name.as_str())
+                        .or_default()
+                        .push((rel.as_str(), g));
+                }
+            }
+            if !file_is_test {
+                for mc in &entry.rust_js_meta.macros {
+                    let slot = rust_macros.entry(mc.name.as_str()).or_default();
+                    for c in &mc.callees {
+                        if !slot.contains(&c.as_str()) {
+                            slot.push(c.as_str());
+                        }
+                    }
+                }
+                for ti in &entry.rust_js_meta.trait_impls {
+                    let slot = rust_trait_impls.entry(ti.method_name.as_str()).or_default();
+                    if !slot.contains(&rel.as_str()) {
+                        slot.push(rel.as_str());
+                    }
+                }
+            }
+        } else if is_js_like_lang(entry.language) {
+            let file_is_test = is_test_path(rel);
+            let def_set = js_file_defined_fns.entry(rel.as_str()).or_default();
+            for f in &entry.functions {
+                def_set.insert(f.name.as_str());
+                if !file_is_test && f.exported {
+                    js_exported_by_name
+                        .entry(f.name.as_str())
+                        .or_default()
+                        .push(rel.as_str());
+                }
+            }
+        }
+    }
+
+    // Resolve Rust & JS/TS named dispatch-table bindings globally (while `route:*`/`http:*` stay file-scoped).
+    let mut rust_global_table_bindings: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+    let mut js_global_table_bindings: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+    for (rel, entry) in file_cache {
+        if entry.language == Language::Rust {
+            for b in &entry.rust_js_meta.indirect_bindings {
+                if b.field_or_table.starts_with("route:") || b.field_or_table.starts_with("http:") {
+                    continue;
+                }
+                let targets = resolve_rust_js_handler_files(
+                    rel,
+                    &b.target_fn,
+                    import_outgoing,
+                    &rust_file_defined_fns,
+                    |name| {
+                        rust_exported_by_name
+                            .get(name)
+                            .map(|v| v.iter().map(|&(f, _)| f).collect())
+                            .unwrap_or_default()
+                    },
+                );
+                let slot = rust_global_table_bindings
+                    .entry(b.field_or_table.as_str())
+                    .or_default();
+                for tf in targets {
+                    let pair = (tf, b.target_fn.as_str());
+                    if !slot.contains(&pair) {
+                        slot.push(pair);
+                    }
+                }
+            }
+        } else if is_js_like_lang(entry.language) {
+            for b in &entry.rust_js_meta.indirect_bindings {
+                if b.field_or_table.starts_with("route:") || b.field_or_table.starts_with("http:") {
+                    continue;
+                }
+                let targets = resolve_rust_js_handler_files(
+                    rel,
+                    &b.target_fn,
+                    import_outgoing,
+                    &js_file_defined_fns,
+                    |name| js_exported_by_name.get(name).cloned().unwrap_or_default(),
+                );
+                let slot = js_global_table_bindings
+                    .entry(b.field_or_table.as_str())
+                    .or_default();
+                for tf in targets {
+                    let pair = (tf, b.target_fn.as_str());
+                    if !slot.contains(&pair) {
+                        slot.push(pair);
+                    }
+                }
             }
         }
     }
@@ -6565,31 +7074,32 @@ fn synthesize_cross_tu_call_edges(
                 }
             }
         } else if file.language == Language::Rust {
-            // Cross-crate Rust inline qualified calls (`other_crate::func(...)` without explicit `use`).
+            let local_defs = rust_file_defined_fns.get(file.rel_path.as_str());
+            let direct_imports = import_outgoing.get(&file.rel_path);
+
             for func in &entry.functions {
                 for call in &func.calls {
-                    let (Some(crate_q), leaf) = split_callee_qualifier(&call.callee) else {
+                    let (qual_opt, leaf) = split_callee_qualifier(&call.callee);
+                    if leaf.is_empty() {
                         continue;
-                    };
-                    let crate_root = crate_q.split("::").next().unwrap_or(crate_q);
-                    let Some((mod_root_dir, crate_entry)) =
-                        resolver.rust_workspace_crate(crate_root)
-                    else {
-                        continue;
-                    };
-                    let mut matched_any = false;
-                    if let Some(def_files) = rust_exported_by_name.get(leaf) {
-                        for &df in def_files {
-                            if df == file.rel_path {
+                    }
+
+                    // A. Mark existing `"imports"` edges that carry confirmed Rust function calls
+                    //    (enabling `--relation calls` without changing import edgeCount), and follow
+                    //    1-hop `mod.rs`/`lib.rs` re-exports to the defining file.
+                    let mut matched_imported = false;
+                    if let Some(deps) = direct_imports {
+                        for dep in deps {
+                            if dep == &file.rel_path {
                                 continue;
                             }
-                            let in_crate = mod_root_dir.is_empty()
-                                || df == crate_entry
-                                || path_matches_prefix(df, mod_root_dir);
-                            if in_crate {
-                                matched_any = true;
+                            if rust_file_defined_fns
+                                .get(dep.as_str())
+                                .is_some_and(|s| s.contains(leaf))
+                            {
+                                matched_imported = true;
                                 let slot = synthesized
-                                    .entry((file.rel_path.clone(), df.to_string()))
+                                    .entry((file.rel_path.clone(), dep.clone()))
                                     .or_insert_with(|| {
                                         (false, BTreeSet::new(), BTreeSet::new(), None)
                                     });
@@ -6598,17 +7108,349 @@ fn synthesize_cross_tu_call_edges(
                                 if call.line > 0 {
                                     slot.2.insert(call.line);
                                 }
+                                if slot.3.is_none() {
+                                    slot.3 = func.guard.clone();
+                                }
+                            } else if (dep.ends_with("/lib.rs")
+                                || dep.ends_with("/mod.rs")
+                                || dep == "lib.rs"
+                                || dep == "mod.rs")
+                                && !local_defs.is_some_and(|s| s.contains(leaf))
+                            {
+                                // Check 2-hop re-export through `lib.rs` / `mod.rs`
+                                if let Some(sub_deps) = import_outgoing.get(dep) {
+                                    let sub_hits: Vec<&str> = sub_deps
+                                        .iter()
+                                        .map(String::as_str)
+                                        .filter(|&sf| {
+                                            sf != file.rel_path
+                                                && rust_exported_by_name
+                                                    .get(leaf)
+                                                    .is_some_and(|v| v.iter().any(|&(f, _)| f == sf))
+                                        })
+                                        .collect();
+                                    if !sub_hits.is_empty() && sub_hits.len() <= 4 {
+                                        matched_imported = true;
+                                        for sf in sub_hits {
+                                            let slot = synthesized
+                                                .entry((file.rel_path.clone(), sf.to_string()))
+                                                .or_insert_with(|| {
+                                                    (false, BTreeSet::new(), BTreeSet::new(), None)
+                                                });
+                                            slot.0 = true;
+                                            slot.1.insert(leaf.to_string());
+                                            if call.line > 0 {
+                                                slot.2.insert(call.line);
+                                            }
+                                            if slot.3.is_none() {
+                                                slot.3 = func.guard.clone();
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                    if !matched_any && crate_entry != file.rel_path {
+
+                    // B. Cross-crate Rust inline qualified calls (`other_crate::func(...)` without explicit `use`).
+                    if let Some(crate_q) = qual_opt {
+                        let crate_root = crate_q.split("::").next().unwrap_or(crate_q);
+                        if let Some((mod_root_dir, crate_entry)) =
+                            resolver.rust_workspace_crate(crate_root)
+                        {
+                            let mut matched_any = false;
+                            if let Some(def_files) = rust_exported_by_name.get(leaf) {
+                                for &(df, def_guard) in def_files {
+                                    if df == file.rel_path {
+                                        continue;
+                                    }
+                                    let in_crate = mod_root_dir.is_empty()
+                                        || df == crate_entry
+                                        || path_matches_prefix(df, mod_root_dir);
+                                    if in_crate {
+                                        matched_any = true;
+                                        let slot = synthesized
+                                            .entry((file.rel_path.clone(), df.to_string()))
+                                            .or_insert_with(|| {
+                                                (false, BTreeSet::new(), BTreeSet::new(), None)
+                                            });
+                                        slot.0 = true;
+                                        slot.1.insert(leaf.to_string());
+                                        if call.line > 0 {
+                                            slot.2.insert(call.line);
+                                        }
+                                        if slot.3.is_none() {
+                                            slot.3 = func
+                                                .guard
+                                                .clone()
+                                                .or_else(|| def_guard.map(str::to_string));
+                                        }
+                                    }
+                                }
+                            }
+                            if !matched_any && crate_entry != file.rel_path {
+                                let slot = synthesized
+                                    .entry((file.rel_path.clone(), crate_entry.to_string()))
+                                    .or_insert_with(|| {
+                                        (false, BTreeSet::new(), BTreeSet::new(), None)
+                                    });
+                                slot.0 = true;
+                                slot.1.insert(leaf.to_string());
+                                if call.line > 0 {
+                                    slot.2.insert(call.line);
+                                }
+                                if slot.3.is_none() {
+                                    slot.3 = func.guard.clone();
+                                }
+                            }
+                        }
+                    }
+
+                    // C. Rust `macro_rules!` expansion (`my_macro!(...)` -> callees inside macro body).
+                    if rust_macros.contains_key(leaf) {
+                        for expanded in expand_c_macro_callees(leaf, &rust_macros) {
+                            if local_defs.is_some_and(|s| s.contains(expanded)) {
+                                continue;
+                            }
+                            if let Some(def_files) = rust_exported_by_name.get(expanded) {
+                                let eligible: Vec<(&str, Option<&str>)> = def_files
+                                    .iter()
+                                    .copied()
+                                    .filter(|&(df, _)| df != file.rel_path)
+                                    .collect();
+                                if !eligible.is_empty() && eligible.len() <= 8 {
+                                    for (df, def_guard) in eligible {
+                                        let slot = synthesized
+                                            .entry((file.rel_path.clone(), df.to_string()))
+                                            .or_insert_with(|| {
+                                                (false, BTreeSet::new(), BTreeSet::new(), None)
+                                            });
+                                        slot.0 = true;
+                                        slot.1.insert(expanded.to_string());
+                                        if call.line > 0 {
+                                            slot.2.insert(call.line);
+                                        }
+                                        if slot.3.is_none() {
+                                            slot.3 = func
+                                                .guard
+                                                .clone()
+                                                .or_else(|| def_guard.map(str::to_string));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // D. Rust `impl Trait for Type` dynamic dispatch (method call `x.method(...)`
+                    //    where `method` is a non-ubiquitous trait method implemented in another file).
+                    if !matched_imported
+                        && !local_defs.is_some_and(|s| s.contains(leaf))
+                        && (call.callee.contains('.') || qual_opt.is_none())
+                    {
+                        if let Some(impl_files) = rust_trait_impls.get(leaf) {
+                            let targets: Vec<&str> = impl_files
+                                .iter()
+                                .copied()
+                                .filter(|&tf| tf != file.rel_path)
+                                .collect();
+                            if !targets.is_empty() && targets.len() <= 12 {
+                                for tf in targets {
+                                    let slot = synthesized
+                                        .entry((file.rel_path.clone(), tf.to_string()))
+                                        .or_insert_with(|| {
+                                            (false, BTreeSet::new(), BTreeSet::new(), None)
+                                        });
+                                    slot.1.insert(leaf.to_string());
+                                    if call.line > 0 {
+                                        slot.2.insert(call.line);
+                                    }
+                                    if slot.3.is_none() {
+                                        slot.3 = func.guard.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // E. Rust router registrations (`route:*`) and fn-ptr table indirect calls
+            for b in &entry.rust_js_meta.indirect_bindings {
+                if b.field_or_table.starts_with("route:") || b.field_or_table.starts_with("http:") {
+                    let targets = resolve_rust_js_handler_files(
+                        &file.rel_path,
+                        &b.target_fn,
+                        import_outgoing,
+                        &rust_file_defined_fns,
+                        |name| {
+                            rust_exported_by_name
+                                .get(name)
+                                .map(|v| v.iter().map(|&(f, _)| f).collect())
+                                .unwrap_or_default()
+                        },
+                    );
+                    for tf in targets {
+                        if tf == file.rel_path {
+                            continue;
+                        }
                         let slot = synthesized
-                            .entry((file.rel_path.clone(), crate_entry.to_string()))
+                            .entry((file.rel_path.clone(), tf.to_string()))
                             .or_insert_with(|| (false, BTreeSet::new(), BTreeSet::new(), None));
-                        slot.0 = true;
-                        slot.1.insert(leaf.to_string());
-                        if call.line > 0 {
-                            slot.2.insert(call.line);
+                        slot.1.insert(b.target_fn.clone());
+                        if b.line > 0 {
+                            slot.2.insert(b.line);
+                        }
+                    }
+                }
+            }
+            for ic in &entry.rust_js_meta.indirect_calls {
+                if ic.field_or_table.starts_with("route:") || ic.field_or_table.starts_with("http:")
+                {
+                    continue;
+                }
+                if let Some(targets) = rust_global_table_bindings.get(ic.field_or_table.as_str()) {
+                    for &(tf, tfn) in targets {
+                        if tf == file.rel_path {
+                            continue;
+                        }
+                        let slot = synthesized
+                            .entry((file.rel_path.clone(), tf.to_string()))
+                            .or_insert_with(|| (false, BTreeSet::new(), BTreeSet::new(), None));
+                        slot.1.insert(tfn.to_string());
+                        if ic.line > 0 {
+                            slot.2.insert(ic.line);
+                        }
+                    }
+                }
+            }
+        } else if is_js_like_lang(file.language) {
+            let local_defs = js_file_defined_fns.get(file.rel_path.as_str());
+            let direct_imports = import_outgoing.get(&file.rel_path);
+
+            for func in &entry.functions {
+                for call in &func.calls {
+                    let (_, leaf) = split_callee_qualifier(&call.callee);
+                    if leaf.is_empty() {
+                        continue;
+                    }
+                    if let Some(deps) = direct_imports {
+                        for dep in deps {
+                            if dep == &file.rel_path {
+                                continue;
+                            }
+                            if js_file_defined_fns
+                                .get(dep.as_str())
+                                .is_some_and(|s| s.contains(leaf))
+                            {
+                                let slot = synthesized
+                                    .entry((file.rel_path.clone(), dep.clone()))
+                                    .or_insert_with(|| {
+                                        (false, BTreeSet::new(), BTreeSet::new(), None)
+                                    });
+                                slot.0 = true;
+                                slot.1.insert(leaf.to_string());
+                                if call.line > 0 {
+                                    slot.2.insert(call.line);
+                                }
+                            } else if !local_defs.is_some_and(|s| s.contains(leaf)) {
+                                // Follow 2-hop JS/TS barrel re-export when `dep` re-exports `leaf` or `*`
+                                let dep_is_barrel = file_cache.get(dep).is_some_and(|c| {
+                                    c.scanned.exports.iter().any(|e| e == leaf)
+                                        || c.scanned.imports.iter().any(|imp| {
+                                            imp.symbols.iter().any(|s| s == "*" || s == leaf)
+                                        })
+                                }) || matches!(
+                                    dep.rsplit('/').next(),
+                                    Some(
+                                        "index.ts"
+                                            | "index.tsx"
+                                            | "index.js"
+                                            | "index.jsx"
+                                            | "index.mjs"
+                                            | "index.cjs"
+                                    )
+                                );
+                                if dep_is_barrel {
+                                    if let Some(sub_deps) = import_outgoing.get(dep) {
+                                        let sub_hits: Vec<&str> = sub_deps
+                                            .iter()
+                                            .map(String::as_str)
+                                            .filter(|&sf| {
+                                                sf != file.rel_path
+                                                    && js_file_defined_fns
+                                                        .get(sf)
+                                                        .is_some_and(|s| s.contains(leaf))
+                                            })
+                                            .collect();
+                                        if !sub_hits.is_empty() && sub_hits.len() <= 4 {
+                                            for sf in sub_hits {
+                                                let slot = synthesized
+                                                    .entry((file.rel_path.clone(), sf.to_string()))
+                                                    .or_insert_with(|| {
+                                                        (
+                                                            false,
+                                                            BTreeSet::new(),
+                                                            BTreeSet::new(),
+                                                            None,
+                                                        )
+                                                    });
+                                                slot.0 = true;
+                                                slot.1.insert(leaf.to_string());
+                                                if call.line > 0 {
+                                                    slot.2.insert(call.line);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // JS/TS router / event / http.createServer handler registrations (file-scoped)
+            for b in &entry.rust_js_meta.indirect_bindings {
+                if b.field_or_table.starts_with("route:") || b.field_or_table.starts_with("http:") {
+                    let targets = resolve_rust_js_handler_files(
+                        &file.rel_path,
+                        &b.target_fn,
+                        import_outgoing,
+                        &js_file_defined_fns,
+                        |name| js_exported_by_name.get(name).cloned().unwrap_or_default(),
+                    );
+                    for tf in targets {
+                        if tf == file.rel_path {
+                            continue;
+                        }
+                        let slot = synthesized
+                            .entry((file.rel_path.clone(), tf.to_string()))
+                            .or_insert_with(|| (false, BTreeSet::new(), BTreeSet::new(), None));
+                        slot.1.insert(b.target_fn.clone());
+                        if b.line > 0 {
+                            slot.2.insert(b.line);
+                        }
+                    }
+                }
+            }
+            // JS/TS object dispatch table indirect calls (`handlers[action](...)`)
+            for ic in &entry.rust_js_meta.indirect_calls {
+                if ic.field_or_table.starts_with("route:") || ic.field_or_table.starts_with("http:")
+                {
+                    continue;
+                }
+                if let Some(targets) = js_global_table_bindings.get(ic.field_or_table.as_str()) {
+                    for &(tf, tfn) in targets {
+                        if tf == file.rel_path {
+                            continue;
+                        }
+                        let slot = synthesized
+                            .entry((file.rel_path.clone(), tf.to_string()))
+                            .or_insert_with(|| (false, BTreeSet::new(), BTreeSet::new(), None));
+                        slot.1.insert(tfn.to_string());
+                        if ic.line > 0 {
+                            slot.2.insert(ic.line);
                         }
                     }
                 }
@@ -6631,8 +7473,48 @@ fn synthesize_cross_tu_call_edges(
         .collect()
 }
 
-/// Augment [`CallGraphIndex`] with C function-like macro call expansions and P1-A indirect
-/// function-pointer / dispatch-table / vtable call edges.
+/// Resolve a Rust or JS/TS handler function name referenced inside `caller_file` to its defining
+/// file(s), prioritizing same-file -> directly imported files -> unique global exported definitions.
+fn resolve_rust_js_handler_files<'a, F>(
+    caller_file: &'a str,
+    target_fn: &str,
+    import_outgoing: &'a BTreeMap<String, BTreeSet<String>>,
+    file_defined_fns: &'a BTreeMap<&'a str, BTreeSet<&'a str>>,
+    global_exported: F,
+) -> Vec<&'a str>
+where
+    F: Fn(&str) -> Vec<&'a str>,
+{
+    if file_defined_fns
+        .get(caller_file)
+        .is_some_and(|s| s.contains(target_fn))
+    {
+        return vec![caller_file];
+    }
+    if let Some(deps) = import_outgoing.get(caller_file) {
+        let mut hits = Vec::new();
+        for dep in deps {
+            if file_defined_fns
+                .get(dep.as_str())
+                .is_some_and(|s| s.contains(target_fn))
+            {
+                hits.push(dep.as_str());
+            }
+        }
+        if !hits.is_empty() {
+            return hits;
+        }
+    }
+    let global = global_exported(target_fn);
+    if global.len() <= 4 {
+        global
+    } else {
+        Vec::new()
+    }
+}
+
+/// Augment [`CallGraphIndex`] with C/Rust function-like macro call expansions and P1-A indirect
+/// function-pointer / dispatch-table / vtable / trait / router call edges across C, Rust, and JS/TS.
 fn augment_call_graph_with_c_macros_and_indirect_calls<'a>(
     graph: &'a CodeGraph,
     funcs: &[&'a FunctionSummary],
@@ -6642,8 +7524,11 @@ fn augment_call_graph_with_c_macros_and_indirect_calls<'a>(
     incoming: &mut BTreeMap<usize, Vec<ResolvedCallEdge>>,
 ) {
     let mut c_macros: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut rust_macros: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut rust_trait_impls: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
     let mut any_c = false;
-    for entry in graph.file_cache.values() {
+    let mut any_rust_js = false;
+    for (rel, entry) in &graph.file_cache {
         if is_c_family_lang(entry.language) {
             any_c = true;
             for mc in &entry.c_meta.macros {
@@ -6654,13 +7539,40 @@ fn augment_call_graph_with_c_macros_and_indirect_calls<'a>(
                     }
                 }
             }
+        } else if entry.language == Language::Rust {
+            if !entry.rust_js_meta.is_empty() {
+                any_rust_js = true;
+            }
+            if !is_test_path(rel) {
+                for mc in &entry.rust_js_meta.macros {
+                    let slot = rust_macros.entry(mc.name.as_str()).or_default();
+                    for c in &mc.callees {
+                        if !slot.contains(&c.as_str()) {
+                            slot.push(c.as_str());
+                        }
+                    }
+                }
+                for ti in &entry.rust_js_meta.trait_impls {
+                    let slot = rust_trait_impls.entry(ti.method_name.as_str()).or_default();
+                    let pair = (rel.as_str(), ti.method_name.as_str());
+                    if !slot.contains(&pair) {
+                        slot.push(pair);
+                    }
+                }
+            }
+        } else if is_js_like_lang(entry.language) && !entry.rust_js_meta.is_empty() {
+            any_rust_js = true;
         }
     }
-    if !any_c {
+    if !any_c && !any_rust_js {
         return;
     }
 
-    let indirect_bindings = resolve_c_indirect_bindings(&graph.file_cache, None);
+    let indirect_bindings = if any_c {
+        resolve_c_indirect_bindings(&graph.file_cache, None)
+    } else {
+        BTreeMap::new()
+    };
 
     let add_edge = |outgoing: &mut BTreeMap<usize, Vec<ResolvedCallEdge>>,
                     incoming: &mut BTreeMap<usize, Vec<ResolvedCallEdge>>,
@@ -6691,21 +7603,28 @@ fn augment_call_graph_with_c_macros_and_indirect_calls<'a>(
         incoming.entry(callee_idx).or_default().push(edge);
     };
 
-    // 1. Macro-expanded calls for C/C++ functions
-    if !c_macros.is_empty() {
+    // 1. Macro-expanded calls for C/C++ and Rust functions
+    if !c_macros.is_empty() || !rust_macros.is_empty() {
         for (caller_idx, caller) in funcs.iter().enumerate() {
             let Some(entry) = graph.file_cache.get(&caller.file) else {
                 continue;
             };
-            if !is_c_family_lang(entry.language) {
+            let macros_map = if is_c_family_lang(entry.language) {
+                &c_macros
+            } else if entry.language == Language::Rust {
+                &rust_macros
+            } else {
+                continue;
+            };
+            if macros_map.is_empty() {
                 continue;
             }
             for call in &caller.calls {
                 let (_, leaf) = split_callee_qualifier(&call.callee);
-                if !c_macros.contains_key(leaf) {
+                if !macros_map.contains_key(leaf) {
                     continue;
                 }
-                for expanded in expand_c_macro_callees(leaf, &c_macros) {
+                for expanded in expand_c_macro_callees(leaf, macros_map) {
                     if let Some(intra) = by_file_name.get(&(caller.file.as_str(), expanded)) {
                         for &callee_idx in intra {
                             add_edge(
@@ -6727,6 +7646,7 @@ fn augment_call_graph_with_c_macros_and_indirect_calls<'a>(
                                 funcs[idx].exported
                                     && !is_test_path(&funcs[idx].file)
                                     && !is_compat_or_vendor_path(&funcs[idx].file)
+                                    && !is_cfg_test_guard(funcs[idx].guard.as_deref())
                             })
                             .collect();
                         if !exported_cands.is_empty() && exported_cands.len() <= 8 {
@@ -6749,7 +7669,7 @@ fn augment_call_graph_with_c_macros_and_indirect_calls<'a>(
         }
     }
 
-    // 2. P1-A indirect fn-pointer / dispatch-table / vtable call edges
+    // 2. P1-A indirect fn-pointer / dispatch-table / vtable call edges for C/C++
     if !indirect_bindings.is_empty() {
         for (rel, entry) in &graph.file_cache {
             if !is_c_family_lang(entry.language) || entry.c_meta.indirect_calls.is_empty() {
@@ -6780,6 +7700,143 @@ fn augment_call_graph_with_c_macros_and_indirect_calls<'a>(
                                     FlowConfidence::Heuristic,
                                     true,
                                 );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Rust `impl Trait for Type` dynamic dispatch in CallGraphIndex
+    if !rust_trait_impls.is_empty() {
+        for (caller_idx, caller) in funcs.iter().enumerate() {
+            let Some(entry) = graph.file_cache.get(&caller.file) else {
+                continue;
+            };
+            if entry.language != Language::Rust {
+                continue;
+            }
+            for call in &caller.calls {
+                let (qual_opt, leaf) = split_callee_qualifier(&call.callee);
+                if !(call.callee.contains('.') || qual_opt.is_none()) {
+                    continue;
+                }
+                if by_file_name.contains_key(&(caller.file.as_str(), leaf)) {
+                    continue;
+                }
+                let Some(targets) = rust_trait_impls.get(leaf) else {
+                    continue;
+                };
+                if targets.len() > 12 {
+                    continue;
+                }
+                for &(t_file, t_method) in targets {
+                    if let Some(callee_indices) = by_file_name.get(&(t_file, t_method)) {
+                        for &callee_idx in callee_indices {
+                            add_edge(
+                                outgoing,
+                                incoming,
+                                caller_idx,
+                                callee_idx,
+                                call.line,
+                                call.arg_param_indices.clone(),
+                                FlowConfidence::Heuristic,
+                                true,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Rust & JS/TS indirect dispatch-table and router/event call edges in CallGraphIndex
+    if any_rust_js {
+        // Build global table -> target_fn names for non-route tables, plus file-scoped bindings for `route:`/`http:`.
+        let mut global_tables: BTreeMap<(bool, &str), BTreeSet<&str>> = BTreeMap::new();
+        for entry in graph.file_cache.values() {
+            let is_rust = entry.language == Language::Rust;
+            if !is_rust && !is_js_like_lang(entry.language) {
+                continue;
+            }
+            for b in &entry.rust_js_meta.indirect_bindings {
+                if !b.field_or_table.starts_with("route:") && !b.field_or_table.starts_with("http:")
+                {
+                    global_tables
+                        .entry((is_rust, b.field_or_table.as_str()))
+                        .or_default()
+                        .insert(b.target_fn.as_str());
+                }
+            }
+        }
+
+        for (rel, entry) in &graph.file_cache {
+            let is_rust = entry.language == Language::Rust;
+            if !is_rust && !is_js_like_lang(entry.language) {
+                continue;
+            }
+            for ic in &entry.rust_js_meta.indirect_calls {
+                let Some(caller_indices) =
+                    by_file_name.get(&(rel.as_str(), ic.caller_fn.as_str()))
+                else {
+                    continue;
+                };
+                let mut target_fn_names: Vec<&str> = Vec::new();
+                if ic.field_or_table.starts_with("route:") || ic.field_or_table.starts_with("http:")
+                {
+                    for b in &entry.rust_js_meta.indirect_bindings {
+                        if b.field_or_table == ic.field_or_table {
+                            target_fn_names.push(b.target_fn.as_str());
+                        }
+                    }
+                } else if let Some(names) = global_tables.get(&(is_rust, ic.field_or_table.as_str()))
+                {
+                    target_fn_names.extend(names.iter().copied());
+                }
+
+                for &caller_idx in caller_indices {
+                    for t_fn in &target_fn_names {
+                        if let Some(local_hits) = by_file_name.get(&(rel.as_str(), *t_fn)) {
+                            for &callee_idx in local_hits {
+                                add_edge(
+                                    outgoing,
+                                    incoming,
+                                    caller_idx,
+                                    callee_idx,
+                                    ic.line,
+                                    Vec::new(),
+                                    FlowConfidence::Heuristic,
+                                    true,
+                                );
+                            }
+                        } else if let Some(cands) = by_name.get(*t_fn) {
+                            let matched: Vec<usize> = cands
+                                .iter()
+                                .copied()
+                                .filter(|&idx| {
+                                    funcs[idx].exported
+                                        && !is_test_path(&funcs[idx].file)
+                                        && !is_cfg_test_guard(funcs[idx].guard.as_deref())
+                                        && graph.file_cache.get(&funcs[idx].file).is_some_and(|c| {
+                                            (is_rust && c.language == Language::Rust)
+                                                || (!is_rust && is_js_like_lang(c.language))
+                                        })
+                                })
+                                .collect();
+                            if !matched.is_empty() && matched.len() <= 8 {
+                                for callee_idx in matched {
+                                    add_edge(
+                                        outgoing,
+                                        incoming,
+                                        caller_idx,
+                                        callee_idx,
+                                        ic.line,
+                                        Vec::new(),
+                                        FlowConfidence::Heuristic,
+                                        true,
+                                    );
+                                }
                             }
                         }
                     }
@@ -7354,6 +8411,7 @@ mod tests {
                 symbols: Vec::new(),
                 lines: Vec::new(),
                 guard: None,
+                has_calls: false,
             })
             .collect();
 

@@ -88,8 +88,12 @@ pub fn strip_comments_and_strings(src: &str, style: CommentStyle) -> StrippedSou
 
     let mut i = 0usize;
 
-    // Optional leading shebang `#!...`
-    if len >= 2 && bytes[0] == b'#' && bytes[1] == b'!' {
+    // Optional leading shebang `#!...` (preserve Rust inner attributes `#![...]` on line 1)
+    if len >= 2
+        && bytes[0] == b'#'
+        && bytes[1] == b'!'
+        && !(style == CommentStyle::Rust && bytes.get(2) == Some(&b'['))
+    {
         while i < len && bytes[i] != b'\n' {
             i += 1;
         }

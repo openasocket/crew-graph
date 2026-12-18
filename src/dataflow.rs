@@ -7,12 +7,13 @@ use crate::lang::strip::{
     build_line_starts, is_ident_continue_byte, is_ident_start_byte, is_plain_ident, is_string_tok,
     lex_tokens, line_for_offset, strip_comments_and_strings, CommentStyle, StrippedSource, Token,
 };
+use crate::rust_js_analysis::{compute_js_env_guards, compute_rust_cfg_guards, RustCfgGuards};
 use crate::walk::Language;
 
 /// Maximum characters stored in [`SinkSite::detail`] so cached graphs and JSON responses stay compact.
 const MAX_DETAIL_CHARS: usize = 96;
 
-/// Classification of a concrete storage, state, network, process, memory, allocation, format, or environment boundary.
+/// Classification of a concrete storage, state, network, process, memory, allocation, format, unsafe, eval, XSS, or environment boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SinkKind {
     DiskWrite,
@@ -23,6 +24,9 @@ pub enum SinkKind {
     MemoryCopy,
     Allocation,
     FormatString,
+    UnsafeOp,
+    CodeEval,
+    DomXss,
     NetworkWrite,
     NetworkRead,
     ProcessExec,
@@ -40,6 +44,9 @@ impl SinkKind {
         SinkKind::MemoryCopy,
         SinkKind::Allocation,
         SinkKind::FormatString,
+        SinkKind::UnsafeOp,
+        SinkKind::CodeEval,
+        SinkKind::DomXss,
         SinkKind::NetworkWrite,
         SinkKind::NetworkRead,
         SinkKind::ProcessExec,
@@ -57,6 +64,9 @@ impl SinkKind {
             SinkKind::MemoryCopy => "memory-copy",
             SinkKind::Allocation => "allocation",
             SinkKind::FormatString => "format-string",
+            SinkKind::UnsafeOp => "unsafe-op",
+            SinkKind::CodeEval => "code-eval",
+            SinkKind::DomXss => "dom-xss",
             SinkKind::NetworkWrite => "network-write",
             SinkKind::NetworkRead => "network-read",
             SinkKind::ProcessExec => "process-exec",
@@ -80,6 +90,13 @@ impl SinkKind {
             "format-string" | "format_string" | "formatstring" | "format" | "fmt" => {
                 Some(SinkKind::FormatString)
             }
+            "unsafe-op" | "unsafe_op" | "unsafeop" | "unsafe" | "ffi" => Some(SinkKind::UnsafeOp),
+            "code-eval" | "code_eval" | "codeeval" | "eval" | "code-exec" => {
+                Some(SinkKind::CodeEval)
+            }
+            "dom-xss" | "dom_xss" | "domxss" | "xss" | "html-sink" | "dom-sink" => {
+                Some(SinkKind::DomXss)
+            }
             "network-write" | "network_write" | "networkwrite" => Some(SinkKind::NetworkWrite),
             "network-read" | "network_read" | "networkread" => Some(SinkKind::NetworkRead),
             "process-exec" | "process_exec" | "processexec" => Some(SinkKind::ProcessExec),
@@ -101,7 +118,7 @@ impl SinkKind {
         )
     }
 
-    /// Returns `true` when this boundary mutates state, storage, memory, allocations, format strings, network, or spawns a process.
+    /// Returns `true` when this boundary mutates state, storage, memory, allocations, format strings, unsafe/eval/DOM, network, or spawns a process.
     pub fn is_effect_sink(self) -> bool {
         matches!(
             self,
@@ -111,20 +128,27 @@ impl SinkKind {
                 | SinkKind::MemoryCopy
                 | SinkKind::Allocation
                 | SinkKind::FormatString
+                | SinkKind::UnsafeOp
+                | SinkKind::CodeEval
+                | SinkKind::DomXss
                 | SinkKind::NetworkWrite
                 | SinkKind::ProcessExec
         )
     }
 
-    /// Returns `true` for high-priority C/systems security audit sinks.
+    /// Returns `true` for high-priority security audit sinks across C/C++, Rust, and JS/TS.
     pub fn is_security_sink(self) -> bool {
         matches!(
             self,
             SinkKind::MemoryCopy
                 | SinkKind::Allocation
                 | SinkKind::FormatString
+                | SinkKind::UnsafeOp
+                | SinkKind::CodeEval
+                | SinkKind::DomXss
                 | SinkKind::ProcessExec
                 | SinkKind::DiskWrite
+                | SinkKind::DbWrite
         )
     }
 }
@@ -284,6 +308,20 @@ struct ModuleStateInfo {
     decl_sinks: Vec<SinkSite>,
 }
 
+enum LineGuards {
+    C(PreprocessorGuards),
+    RustJs(RustCfgGuards),
+}
+
+impl LineGuards {
+    fn for_line(&self, line: usize) -> Option<&str> {
+        match self {
+            LineGuards::C(g) => g.for_line(line),
+            LineGuards::RustJs(g) => g.for_line(line),
+        }
+    }
+}
+
 /// Extract [`FunctionSummary`] and [`SinkSite`] records from `src` for `language` without comment false positives.
 pub fn analyze_file_dataflow(rel_path: &str, language: Language, src: &str) -> FileDataflow {
     let sfc_buf;
@@ -311,8 +349,15 @@ pub fn analyze_file_dataflow(rel_path: &str, language: Language, src: &str) -> F
         .collect();
 
     let is_c_family = matches!(language, Language::C | Language::Cpp | Language::ObjC);
-    let pp_guards = if is_c_family {
-        Some(compute_preprocessor_guards(rel_path, effective_src))
+    let line_guards = if is_c_family {
+        Some(LineGuards::C(compute_preprocessor_guards(
+            rel_path,
+            effective_src,
+        )))
+    } else if language == Language::Rust {
+        Some(LineGuards::RustJs(compute_rust_cfg_guards(effective_src)))
+    } else if is_js_like(language) {
+        Some(LineGuards::RustJs(compute_js_env_guards(effective_src)))
     } else {
         None
     };
@@ -354,8 +399,8 @@ pub fn analyze_file_dataflow(rel_path: &str, language: Language, src: &str) -> F
     let sql_sinks = detect_sql_literal_sinks(rel_path, &stripped, &func_index, &all_sinks);
     all_sinks.extend(sql_sinks);
 
-    // Attach C/C++ `#ifdef` guards to all top-level/API/SQL sinks.
-    if let Some(ref guards) = pp_guards {
+    // Attach C `#ifdef`, Rust `#[cfg]`, or JS/TS env branch guards to all top-level/API/SQL sinks.
+    if let Some(ref guards) = line_guards {
         for sink in &mut all_sinks {
             if sink.guard.is_none() {
                 sink.guard = guards.for_line(sink.line).map(str::to_string);
@@ -377,7 +422,7 @@ pub fn analyze_file_dataflow(rel_path: &str, language: Language, src: &str) -> F
     }
 
     // 3. Build per-function summaries (intra-function taint, CallFlow, returns_params, mutates_state,
-    //    VLA sinks, and taint annotation of C security sinks).
+    //    VLA sinks, and taint annotation of security sinks across C, Rust, and JS/TS).
     let mut functions: Vec<FunctionSummary> = Vec::with_capacity(raw_funcs.len());
     let mut annotated_sinks_by_fn: Vec<SinkSite> = Vec::new();
     for (fn_idx, rf) in raw_funcs.iter().enumerate() {
@@ -393,7 +438,7 @@ pub fn analyze_file_dataflow(rel_path: &str, language: Language, src: &str) -> F
             &mod_state.globals,
             &mod_state.candidate_collections,
             &mut fn_api_sinks,
-            pp_guards.as_ref(),
+            line_guards.as_ref(),
         );
         for sink in &summary.sinks {
             all_sinks.push(sink.clone());
@@ -918,6 +963,8 @@ fn extract_brace_functions(
     let delims = build_delim_maps(toks);
     let mut out: Vec<RawFuncSpan> = Vec::new();
     let mut class_body_braces: BTreeSet<usize> = BTreeSet::new();
+    let mut trait_impl_braces: BTreeSet<usize> = BTreeSet::new();
+    let mut exported_class_braces: BTreeSet<usize> = BTreeSet::new();
     let mut active_fn_ends: Vec<usize> = Vec::new();
 
     for (idx, tok) in toks.iter().enumerate() {
@@ -927,9 +974,27 @@ fn extract_brace_functions(
         ) {
             let mut k = idx + 1;
             let limit = (idx + 48).min(toks.len());
+            let mut saw_for = false;
+            let mut angle_depth = 0usize;
             while k < limit {
+                if toks[k].text == "<" {
+                    angle_depth += 1;
+                } else if toks[k].text == ">" {
+                    angle_depth = angle_depth.saturating_sub(1);
+                } else if tok.text == "impl" && angle_depth == 0 && toks[k].text == "for" {
+                    saw_for = true;
+                }
                 if toks[k].text == "{" {
                     class_body_braces.insert(k);
+                    if saw_for {
+                        trait_impl_braces.insert(k);
+                    }
+                    if is_js_like(language)
+                        && tok.text == "class"
+                        && decl_has_js_export_before(toks, idx)
+                    {
+                        exported_class_braces.insert(k);
+                    }
                     break;
                 }
                 if toks[k].text == ";" {
@@ -986,6 +1051,14 @@ fn extract_brace_functions(
                                 if let Some(close_b) = delims.close_brace[open_b] {
                                     let params =
                                         extract_param_names(&toks[p_idx + 1..close_p], language);
+                                    let exported = if language == Language::Rust {
+                                        decl_has_rust_pub_or_export_before(toks, i)
+                                            || enclosing_brace_open[i]
+                                                .is_some_and(|b| trait_impl_braces.contains(&b))
+                                    } else {
+                                        true
+                                    };
+                                    let pushed_idx = out.len();
                                     push_brace_func(
                                         &mut out,
                                         &mut active_fn_ends,
@@ -997,6 +1070,7 @@ fn extract_brace_functions(
                                         open_b,
                                         close_b,
                                     );
+                                    out[pushed_idx].exported = exported;
                                     i = open_b + 1;
                                     continue;
                                 }
@@ -1077,6 +1151,12 @@ fn extract_brace_functions(
                                 if let Some(close_b) = delims.close_brace[open_b] {
                                     let params =
                                         extract_param_names(&toks[p_idx + 1..close_p], language);
+                                    let exported = if is_js_like(language) {
+                                        decl_has_js_export_before(toks, i)
+                                    } else {
+                                        true
+                                    };
+                                    let pushed_idx = out.len();
                                     push_brace_func(
                                         &mut out,
                                         &mut active_fn_ends,
@@ -1088,6 +1168,7 @@ fn extract_brace_functions(
                                         open_b,
                                         close_b,
                                     );
+                                    out[pushed_idx].exported = exported;
                                     i = open_b + 1;
                                     continue;
                                 }
@@ -1169,6 +1250,10 @@ fn extract_brace_functions(
                             line_for_offset(line_starts, toks[end_tok].start).max(start_line);
                         let body_start_byte = toks[body_start].start;
                         let body_end_byte = toks[end_tok].start + toks[end_tok].text.len();
+                        let exported = decl_has_js_export_before(toks, decl_idx)
+                            || (decl_idx >= 2
+                                && toks[decl_idx - 1].text == "."
+                                && matches!(toks[decl_idx - 2].text, "exports" | "module"));
                         out.push(RawFuncSpan {
                             name,
                             line: start_line,
@@ -1179,7 +1264,7 @@ fn extract_brace_functions(
                             body_tok_start: body_start,
                             body_tok_end: body_end,
                             is_expr_body: is_expr,
-                            exported: true,
+                            exported,
                         });
                         active_fn_ends.push(body_end);
                         i = next_cursor;
@@ -1208,6 +1293,9 @@ fn extract_brace_functions(
                                 if let Some(close_b) = delims.close_brace[open_b] {
                                     let params =
                                         extract_param_names(&toks[p_idx + 1..close_p], language);
+                                    let exported = enclosing_brace_open[i]
+                                        .is_some_and(|b| exported_class_braces.contains(&b));
+                                    let pushed_idx = out.len();
                                     push_brace_func(
                                         &mut out,
                                         &mut active_fn_ends,
@@ -1219,6 +1307,7 @@ fn extract_brace_functions(
                                         open_b,
                                         close_b,
                                     );
+                                    out[pushed_idx].exported = exported;
                                     i = open_b + 1;
                                     continue;
                                 }
@@ -1347,8 +1436,134 @@ fn extract_brace_functions(
         i += 1;
     }
 
+    // Reconcile JS/TS bottom-of-file exports (`export { foo, bar }`, `export default foo`,
+    // `module.exports = { foo }`, `module.exports = foo`, `exports.foo = bar`).
+    if is_js_like(language) && !out.is_empty() {
+        let mut exported_names: BTreeSet<&str> = BTreeSet::new();
+        let mut j = 0usize;
+        while j < toks.len() {
+            if toks[j].text == "export" {
+                if toks.get(j + 1).map(|t| t.text) == Some("{") {
+                    if let Some(cb) = delims.close_brace[j + 1] {
+                        for tok in &toks[j + 2..cb] {
+                            if is_var_ident(tok.text, language)
+                                && tok.text != "as"
+                                && tok.text != "default"
+                            {
+                                exported_names.insert(tok.text);
+                            }
+                        }
+                        j = cb + 1;
+                        continue;
+                    }
+                } else if toks.get(j + 1).map(|t| t.text) == Some("default") {
+                    if let Some(nt) = toks.get(j + 2) {
+                        if is_var_ident(nt.text, language) && !is_control_or_non_fn_keyword(nt.text)
+                        {
+                            exported_names.insert(nt.text);
+                        }
+                    }
+                }
+            } else if toks[j].text == "exports"
+                && toks.get(j + 1).map(|t| t.text) == Some("=")
+            {
+                if toks.get(j + 2).map(|t| t.text) == Some("{") {
+                    if let Some(cb) = delims.close_brace[j + 2] {
+                        for tok in &toks[j + 3..cb] {
+                            if is_var_ident(tok.text, language) {
+                                exported_names.insert(tok.text);
+                            }
+                        }
+                        j = cb + 1;
+                        continue;
+                    }
+                } else if let Some(nt) = toks.get(j + 2) {
+                    if is_var_ident(nt.text, language) && !is_control_or_non_fn_keyword(nt.text) {
+                        exported_names.insert(nt.text);
+                    }
+                }
+            } else if toks[j].text == "exports"
+                && toks.get(j + 1).map(|t| t.text) == Some(".")
+                && toks.get(j + 3).map(|t| t.text) == Some("=")
+            {
+                if let Some(nt) = toks.get(j + 4) {
+                    if is_var_ident(nt.text, language) && !is_control_or_non_fn_keyword(nt.text) {
+                        exported_names.insert(nt.text);
+                    }
+                }
+            }
+            j += 1;
+        }
+        if !exported_names.is_empty() {
+            for f in &mut out {
+                if exported_names.contains(f.name.as_str()) {
+                    f.exported = true;
+                }
+            }
+        }
+    }
+
     let _ = delims.brace_depth;
     out
+}
+
+fn decl_has_rust_pub_or_export_before(toks: &[Token<'_>], fn_idx: usize) -> bool {
+    let mut k = fn_idx;
+    let floor = fn_idx.saturating_sub(14);
+    let mut paren_depth = 0usize;
+    while k > floor {
+        k -= 1;
+        let t = toks[k].text;
+        match t {
+            ")" => {
+                paren_depth += 1;
+                continue;
+            }
+            "(" => {
+                paren_depth = paren_depth.saturating_sub(1);
+                continue;
+            }
+            _ if paren_depth > 0 => continue,
+            ";" | "{" | "}" => break,
+            "pub" => return true,
+            "async" | "unsafe" | "const" | "extern" => continue,
+            s if is_string_tok(s) => continue,
+            "]" => {
+                let mut attr_k = k;
+                let attr_floor = k.saturating_sub(10);
+                while attr_k > attr_floor {
+                    attr_k -= 1;
+                    if matches!(
+                        toks[attr_k].text,
+                        "no_mangle" | "export_name" | "wasm_bindgen" | "pyfunction" | "napi"
+                    ) {
+                        return true;
+                    }
+                    if toks[attr_k].text == "[" {
+                        k = attr_k;
+                        break;
+                    }
+                }
+            }
+            "#" => continue,
+            _ => break,
+        }
+    }
+    false
+}
+
+fn decl_has_js_export_before(toks: &[Token<'_>], decl_idx: usize) -> bool {
+    let mut k = decl_idx;
+    let floor = decl_idx.saturating_sub(6);
+    while k > floor {
+        k -= 1;
+        match toks[k].text {
+            "export" => return true,
+            "default" | "async" | "declare" | "abstract" | "const" | "let" | "var" => continue,
+            _ => break,
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1635,6 +1850,34 @@ fn extract_single_param_name(seg: &[Token<'_>], language: Language) -> Option<St
             };
             if lhs.iter().any(|t| t.text == "self") {
                 return Some("self".to_string());
+            }
+            // Handle Rust web-framework / tuple-struct extractor patterns like `Json(payload): Json<T>`
+            if language == Language::Rust && lhs.len() >= 4 {
+                if let Some(open_pos) = lhs.iter().position(|t| t.text == "(") {
+                    if open_pos > 0
+                        && lhs[open_pos - 1]
+                            .text
+                            .as_bytes()
+                            .first()
+                            .is_some_and(|b| b.is_ascii_uppercase())
+                    {
+                        for inner in &lhs[open_pos + 1..] {
+                            if inner.text == ")" {
+                                break;
+                            }
+                            if is_plain_ident(inner.text)
+                                && !matches!(inner.text, "mut" | "ref" | "_")
+                                && inner
+                                    .text
+                                    .as_bytes()
+                                    .first()
+                                    .is_some_and(|b| b.is_ascii_lowercase())
+                            {
+                                return Some(inner.text.to_string());
+                            }
+                        }
+                    }
+                }
             }
             let mut depth = 0usize;
             let mut candidate: Option<&str> = None;
@@ -2608,6 +2851,24 @@ fn detect_api_sinks(
             .any(|l| l.value == "child_process" || l.value == "node:child_process");
     let file_mentions_reqwest =
         language == Language::Rust && toks.iter().any(|t| t.text == "reqwest");
+    let file_mentions_rust_net = language == Language::Rust
+        && toks.iter().any(|t| {
+            matches!(
+                t.text,
+                "TcpStream"
+                    | "TcpListener"
+                    | "UdpSocket"
+                    | "UnixStream"
+                    | "hyper"
+                    | "reqwest"
+                    | "axum"
+                    | "actix_web"
+                    | "tungstenite"
+                    | "rustls"
+            )
+        });
+    let file_mentions_command_ext =
+        language == Language::Rust && toks.iter().any(|t| t.text == "CommandExt");
     let file_has_c_sockets = matches!(language, Language::C | Language::Cpp | Language::ObjC)
         && (toks.iter().any(|t| {
             matches!(
@@ -2720,6 +2981,119 @@ fn detect_api_sinks(
             continue;
         }
 
+        // Rust non-call unsafe boundaries (`unsafe { ... }`, `unsafe fn ...`, `extern "C" { ... }`)
+        if language == Language::Rust {
+            if t == "unsafe" {
+                if next1 == "{" {
+                    push_sink_at(
+                        &mut sinks,
+                        rel_path,
+                        funcs,
+                        line_starts,
+                        toks[i].start,
+                        SinkKind::UnsafeOp,
+                        "unsafe",
+                        FlowConfidence::Direct,
+                        "unsafe { ... }",
+                    );
+                    continue;
+                }
+                if next1 == "fn" || (next1 == "extern" && toks.get(i + 2).is_some()) {
+                    let fn_name = if next1 == "fn" && is_plain_ident(next2) {
+                        next2
+                    } else {
+                        "fn"
+                    };
+                    push_sink_at(
+                        &mut sinks,
+                        rel_path,
+                        funcs,
+                        line_starts,
+                        toks[i].start,
+                        SinkKind::UnsafeOp,
+                        "unsafe fn",
+                        FlowConfidence::Direct,
+                        &format!("unsafe fn {fn_name}"),
+                    );
+                    continue;
+                }
+            }
+            if t == "extern" && prev1 != "crate" {
+                let is_extern_block = next1 == "{"
+                    || (is_string_tok(next1) && next2 == "{");
+                if is_extern_block {
+                    push_sink_at(
+                        &mut sinks,
+                        rel_path,
+                        funcs,
+                        line_starts,
+                        toks[i].start,
+                        SinkKind::UnsafeOp,
+                        "extern-ffi",
+                        FlowConfidence::Direct,
+                        "extern \"C\" { ... }",
+                    );
+                    continue;
+                }
+            }
+        }
+
+        // JS/TS non-call DOM XSS sinks & HTTP request attacker-data sources
+        if is_js_like(language) {
+            if prev1 == "."
+                && matches!(t, "innerHTML" | "outerHTML" | "srcdoc")
+                && ((next1 == "=" && next2 != "=")
+                    || (next1 == "+" && next2 == "="))
+            {
+                let api = format!(".{t}=");
+                push_sink_at(
+                    &mut sinks,
+                    rel_path,
+                    funcs,
+                    line_starts,
+                    toks[i].start,
+                    SinkKind::DomXss,
+                    &api,
+                    FlowConfidence::Direct,
+                    &format!(".{t} = ..."),
+                );
+                continue;
+            }
+            if t == "dangerouslySetInnerHTML" && (next1 == "=" || next1 == ":") {
+                push_sink_at(
+                    &mut sinks,
+                    rel_path,
+                    funcs,
+                    line_starts,
+                    toks[i].start,
+                    SinkKind::DomXss,
+                    "dangerouslySetInnerHTML",
+                    FlowConfidence::Direct,
+                    "dangerouslySetInnerHTML",
+                );
+                continue;
+            }
+            if prev1 == "."
+                && matches!(t, "body" | "query" | "params" | "headers" | "cookies")
+                && matches!(prev2, "req" | "request" | "event")
+                && next1 != "("
+            {
+                let api = format!("{prev2}.{t}");
+                push_sink_at(
+                    &mut sinks,
+                    rel_path,
+                    funcs,
+                    line_starts,
+                    toks[i].start,
+                    SinkKind::NetworkRead,
+                    &api,
+                    FlowConfidence::Direct,
+                    &api,
+                );
+                continue;
+            }
+        }
+
         // Constructor sinks without `(` directly on `t`: `new FileWriter(...)`, `new ProcessBuilder(...)`
         if prev1 == "new"
             && matches!(
@@ -2770,17 +3144,21 @@ fn detect_api_sinks(
 
         // Determine receiver / namespace qualifier immediately before `toks[i]`.
         let qual = extract_call_qualifier(toks, i);
+        let is_new_call = prev1 == "new";
 
         if let Some((kind, api, conf)) = classify_call_sink(
             language,
             qual.as_deref(),
             t,
+            is_new_call,
             arg_toks,
             stripped,
             toks,
             close_p,
             file_mentions_child_process,
             file_mentions_reqwest,
+            file_mentions_rust_net,
+            file_mentions_command_ext,
             file_has_c_sockets,
         ) {
             let detail = format_call_detail(&api, arg_toks, stripped);
@@ -2915,12 +3293,15 @@ fn classify_call_sink(
     language: Language,
     qual: Option<&str>,
     func: &str,
+    is_new_call: bool,
     arg_toks: &[Token<'_>],
     stripped: &StrippedSource,
     all_toks: &[Token<'_>],
     close_p: usize,
     file_mentions_child_process: bool,
     file_mentions_reqwest: bool,
+    file_mentions_rust_net: bool,
+    file_mentions_command_ext: bool,
     file_has_c_sockets: bool,
 ) -> Option<(SinkKind, String, FlowConfidence)> {
     let q_leaf = qual
@@ -3002,6 +3383,201 @@ fn classify_call_sink(
                     "Command::new".to_string(),
                     FlowConfidence::Direct,
                 ));
+            }
+            if (q_leaf == "CommandExt" || file_mentions_command_ext) && func == "exec" {
+                return Some((
+                    SinkKind::ProcessExec,
+                    "CommandExt::exec".to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if q_leaf == "NamedTempFile" && func == "new" {
+                return Some((
+                    SinkKind::DiskWrite,
+                    "NamedTempFile::new".to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+            // Rust unsafe / raw-pointer / unchecked memory operations
+            if matches!(
+                func,
+                "transmute"
+                    | "transmute_copy"
+                    | "from_raw_parts"
+                    | "from_raw_parts_mut"
+                    | "from_utf8_unchecked"
+                    | "from_utf8_unchecked_mut"
+                    | "get_unchecked"
+                    | "get_unchecked_mut"
+                    | "set_len"
+                    | "assume_init"
+                    | "assume_init_ref"
+                    | "assume_init_mut"
+                    | "assume_init_read"
+                    | "read_unaligned"
+                    | "read_volatile"
+                    | "drop_in_place"
+            ) {
+                let api = match qual {
+                    Some(q) if q != "<expr>" => format!("{q}::{func}"),
+                    _ => func.to_string(),
+                };
+                return Some((SinkKind::UnsafeOp, api, FlowConfidence::Direct));
+            }
+            if matches!(
+                (q_leaf, func),
+                ("CStr", "from_ptr")
+                    | ("CString", "from_raw")
+                    | ("Box", "from_raw")
+                    | ("Arc", "from_raw")
+                    | ("Rc", "from_raw")
+                    | ("ptr", "read")
+            ) {
+                return Some((
+                    SinkKind::UnsafeOp,
+                    format!("{q_leaf}::{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            // Rust memory-copy / raw write operations
+            if q_leaf == "ptr"
+                && matches!(
+                    func,
+                    "copy"
+                        | "copy_nonoverlapping"
+                        | "write"
+                        | "write_bytes"
+                        | "write_unaligned"
+                        | "write_volatile"
+                        | "replace"
+                        | "swap"
+                        | "swap_nonoverlapping"
+                )
+            {
+                return Some((
+                    SinkKind::MemoryCopy,
+                    format!("ptr::{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if matches!(
+                func,
+                "copy_nonoverlapping"
+                    | "write_bytes"
+                    | "write_unaligned"
+                    | "write_volatile"
+                    | "copy_from_slice"
+                    | "copy_within"
+                    | "clone_from_slice"
+            ) {
+                return Some((
+                    SinkKind::MemoryCopy,
+                    func.to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+            // Rust allocation / length-driven capacity reservations
+            if matches!(q_leaf, "alloc" | "Global" | "System")
+                && matches!(
+                    func,
+                    "alloc" | "alloc_zeroed" | "realloc" | "allocate" | "allocate_zeroed"
+                )
+            {
+                return Some((
+                    SinkKind::Allocation,
+                    format!("{q_leaf}::{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if matches!(
+                q_leaf,
+                "Vec"
+                    | "String"
+                    | "HashMap"
+                    | "BTreeMap"
+                    | "HashSet"
+                    | "VecDeque"
+                    | "BytesMut"
+                    | "Box"
+            ) && matches!(
+                func,
+                "with_capacity" | "try_with_capacity" | "new_uninit_slice" | "new_zeroed_slice"
+            ) {
+                return Some((
+                    SinkKind::Allocation,
+                    format!("{q_leaf}::{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if qual.is_some()
+                && matches!(
+                    func,
+                    "reserve" | "reserve_exact" | "try_reserve" | "try_reserve_exact"
+                )
+            {
+                return Some((
+                    SinkKind::Allocation,
+                    format!(".{func}"),
+                    FlowConfidence::Heuristic,
+                ));
+            }
+            // Rust socket / network read & write sinks
+            if matches!(q_leaf, "UdpSocket" | "TcpStream" | "TcpListener" | "UnixStream") {
+                match func {
+                    "recv" | "recv_from" | "peek" | "peek_from" | "accept" => {
+                        return Some((
+                            SinkKind::NetworkRead,
+                            format!("{q_leaf}::{func}"),
+                            FlowConfidence::Direct,
+                        ));
+                    }
+                    "send" | "send_to" => {
+                        return Some((
+                            SinkKind::NetworkWrite,
+                            format!("{q_leaf}::{func}"),
+                            FlowConfidence::Direct,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(func, "recv_from" | "peek_from") {
+                return Some((
+                    SinkKind::NetworkRead,
+                    func.to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if matches!(func, "send_to") {
+                return Some((
+                    SinkKind::NetworkWrite,
+                    func.to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if (file_mentions_rust_net || rust_qual_looks_network(qual))
+                && matches!(
+                    func,
+                    "read" | "read_exact" | "read_to_end" | "read_buf" | "recv" | "into_body"
+                        | "to_bytes"
+                )
+                && rust_qual_looks_network(qual)
+            {
+                let api = match qual {
+                    Some(q) if q != "<expr>" => format!("{q}.{func}"),
+                    _ => func.to_string(),
+                };
+                return Some((SinkKind::NetworkRead, api, FlowConfidence::Direct));
+            }
+            if (file_mentions_rust_net || rust_qual_looks_network(qual))
+                && matches!(func, "write_all" | "send")
+                && rust_qual_looks_network(qual)
+            {
+                let api = match qual {
+                    Some(q) if q != "<expr>" => format!("{q}.{func}"),
+                    _ => func.to_string(),
+                };
+                return Some((SinkKind::NetworkWrite, api, FlowConfidence::Direct));
             }
             if q_leaf == "env" && matches!(func, "var" | "var_os" | "vars" | "vars_os" | "args" | "args_os")
             {
@@ -3172,6 +3748,185 @@ fn classify_call_sink(
                 return Some((
                     SinkKind::ProcessExec,
                     func.to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+            // JS/TS modern runtime & library process execution
+            if q_leaf == "Bun" && matches!(func, "spawn" | "spawnSync") {
+                return Some((
+                    SinkKind::ProcessExec,
+                    format!("Bun.{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if q_leaf == "Deno" && func == "Command" {
+                return Some((
+                    SinkKind::ProcessExec,
+                    "Deno.Command".to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if matches!(
+                func,
+                "execa" | "execaSync" | "execaCommand" | "execaCommandSync"
+            ) {
+                return Some((
+                    SinkKind::ProcessExec,
+                    func.to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if matches!(q_leaf, "shell" | "shelljs") && func == "exec" {
+                return Some((
+                    SinkKind::ProcessExec,
+                    format!("{q_leaf}.exec"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            // JS/TS dynamic code evaluation (`eval`, `new Function`, `vm.runIn*`, string-arg `setTimeout`)
+            if func == "eval"
+                && (qual.is_none() || matches!(q_leaf, "window" | "global" | "globalThis"))
+            {
+                return Some((
+                    SinkKind::CodeEval,
+                    "eval".to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if is_new_call && func == "Function" && qual.is_none() {
+                return Some((
+                    SinkKind::CodeEval,
+                    "new Function".to_string(),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if q_leaf == "vm"
+                && matches!(
+                    func,
+                    "runInContext"
+                        | "runInNewContext"
+                        | "runInThisContext"
+                        | "compileFunction"
+                        | "Script"
+                )
+            {
+                return Some((
+                    SinkKind::CodeEval,
+                    format!("vm.{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if matches!(func, "setTimeout" | "setInterval")
+                && (qual.is_none() || matches!(q_leaf, "window" | "global" | "globalThis"))
+            {
+                let args = split_top_level_commas(arg_toks);
+                if let Some(first) = args.first() {
+                    let is_callback_fn = first
+                        .iter()
+                        .any(|tk| tk.text == "function")
+                        || first
+                            .windows(2)
+                            .any(|w| w[0].text == "=" && w[1].text == ">");
+                    let is_string_eval = !is_callback_fn
+                        && first
+                            .iter()
+                            .any(|tk| is_string_tok(tk.text) || tk.text == "+");
+                    if is_string_eval {
+                        return Some((
+                            SinkKind::CodeEval,
+                            func.to_string(),
+                            FlowConfidence::Heuristic,
+                        ));
+                    }
+                }
+            }
+            // JS/TS DOM XSS call sinks
+            if q_leaf == "document" && matches!(func, "write" | "writeln") {
+                return Some((
+                    SinkKind::DomXss,
+                    format!("document.{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if matches!(
+                func,
+                "insertAdjacentHTML" | "createContextualFragment" | "parseFromString"
+            ) {
+                let api = match qual {
+                    Some(q) if q != "<expr>" => format!("{q}.{func}"),
+                    _ => func.to_string(),
+                };
+                return Some((SinkKind::DomXss, api, FlowConfidence::Direct));
+            }
+            // JS/TS Buffer / TypedArray allocation & copy sinks
+            if q_leaf == "Buffer"
+                && matches!(func, "alloc" | "allocUnsafe" | "allocUnsafeSlow")
+            {
+                return Some((
+                    SinkKind::Allocation,
+                    format!("Buffer.{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if is_new_call
+                && qual.is_none()
+                && matches!(
+                    func,
+                    "Uint8Array"
+                        | "Int8Array"
+                        | "Uint16Array"
+                        | "Int16Array"
+                        | "Uint32Array"
+                        | "Int32Array"
+                        | "Float32Array"
+                        | "Float64Array"
+                        | "BigInt64Array"
+                        | "BigUint64Array"
+                        | "ArrayBuffer"
+                        | "SharedArrayBuffer"
+                        | "Buffer"
+                )
+            {
+                return Some((
+                    SinkKind::Allocation,
+                    format!("new {func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if matches!(
+                func,
+                "setUint8"
+                    | "setUint16"
+                    | "setUint32"
+                    | "setInt8"
+                    | "setInt16"
+                    | "setInt32"
+                    | "setFloat32"
+                    | "setFloat64"
+                    | "setBigInt64"
+                    | "setBigUint64"
+            ) && qual.is_some()
+            {
+                return Some((
+                    SinkKind::MemoryCopy,
+                    format!("DataView.{func}"),
+                    FlowConfidence::Direct,
+                ));
+            }
+            if func == "copy" && js_qual_looks_buffer(qual) {
+                return Some((
+                    SinkKind::MemoryCopy,
+                    "Buffer.copy".to_string(),
+                    FlowConfidence::Heuristic,
+                ));
+            }
+            // JS/TS Fetch/Request/Response body reader sources
+            if matches!(q_leaf, "req" | "request" | "res" | "response")
+                && matches!(func, "json" | "text" | "formData" | "arrayBuffer" | "blob")
+            {
+                return Some((
+                    SinkKind::NetworkRead,
+                    format!("{q_leaf}.{func}"),
                     FlowConfidence::Direct,
                 ));
             }
@@ -4181,36 +4936,155 @@ fn is_c_non_literal_format_call(func: &str, arg_toks: &[Token<'_>]) -> bool {
     true
 }
 
-/// Length/size/format/command argument indices that are security-critical for C sinks.
-fn c_sink_critical_arg_indices(api: &str, kind: SinkKind) -> &'static [usize] {
-    match kind {
-        SinkKind::MemoryCopy => match api {
-            "memcpy" | "memmove" | "memset" | "bcopy" | "strncpy" | "strncat" | "stpncpy"
-            | "strlcpy" | "strlcat" | "wcsncpy" | "wcsncat" => &[2],
-            "bzero" | "explicit_bzero" | "snprintf" | "vsnprintf" | "swprintf" => &[1],
-            "strcpy" | "strcat" | "stpcpy" | "wcscpy" | "wcscat" | "sprintf" | "vsprintf" => &[1],
-            "gets" => &[0],
+/// Length/size/format/command/eval/DOM argument indices that are security-critical for C, Rust, and JS/TS sinks.
+fn sink_critical_arg_indices(language: Language, api: &str, kind: SinkKind) -> &'static [usize] {
+    if matches!(language, Language::C | Language::Cpp | Language::ObjC) {
+        return match kind {
+            SinkKind::MemoryCopy => match api {
+                "memcpy" | "memmove" | "memset" | "bcopy" | "strncpy" | "strncat" | "stpncpy"
+                | "strlcpy" | "strlcat" | "wcsncpy" | "wcsncat" => &[2],
+                "bzero" | "explicit_bzero" | "snprintf" | "vsnprintf" | "swprintf" => &[1],
+                "strcpy" | "strcat" | "stpcpy" | "wcscpy" | "wcscat" | "sprintf" | "vsprintf" => {
+                    &[1]
+                }
+                "gets" => &[0],
+                _ => &[],
+            },
+            SinkKind::Allocation => match api {
+                "malloc" | "alloca" | "__builtin_alloca" | "valloc" | "pvalloc" | "strdup"
+                | "vla" => &[0],
+                "calloc" => &[0, 1],
+                "realloc" | "strndup" | "aligned_alloc" => &[1],
+                "reallocarray" => &[1, 2],
+                "posix_memalign" => &[2],
+                _ => &[],
+            },
+            SinkKind::FormatString => match c_format_arg_index(api) {
+                Some(0) => &[0],
+                Some(1) => &[1],
+                Some(2) => &[2],
+                _ => &[],
+            },
+            SinkKind::ProcessExec => &[0, 1],
             _ => &[],
-        },
-        SinkKind::Allocation => match api {
-            "malloc" | "alloca" | "__builtin_alloca" | "valloc" | "pvalloc" | "strdup" | "vla" => {
-                &[0]
-            }
-            "calloc" => &[0, 1],
-            "realloc" | "strndup" | "aligned_alloc" => &[1],
-            "reallocarray" => &[1, 2],
-            "posix_memalign" => &[2],
-            _ => &[],
-        },
-        SinkKind::FormatString => match c_format_arg_index(api) {
-            Some(0) => &[0],
-            Some(1) => &[1],
-            Some(2) => &[2],
-            _ => &[],
-        },
-        SinkKind::ProcessExec => &[0, 1],
-        _ => &[],
+        };
     }
+    if language == Language::Rust {
+        return match kind {
+            SinkKind::UnsafeOp => &[0, 1],
+            SinkKind::MemoryCopy => {
+                if api.contains("copy_nonoverlapping") || api.ends_with("::copy") {
+                    &[1, 2]
+                } else if api.contains("write_bytes") {
+                    &[1, 2]
+                } else {
+                    &[0, 1]
+                }
+            }
+            SinkKind::Allocation => &[0, 1],
+            SinkKind::ProcessExec | SinkKind::DiskWrite => &[0],
+            SinkKind::DbWrite => &[0],
+            _ => &[],
+        };
+    }
+    if is_js_like(language) {
+        return match kind {
+            SinkKind::CodeEval => &[0],
+            SinkKind::DomXss => {
+                if api.contains("insertAdjacentHTML") {
+                    &[1]
+                } else {
+                    &[0]
+                }
+            }
+            SinkKind::ProcessExec => &[0, 1],
+            SinkKind::Allocation | SinkKind::DiskWrite | SinkKind::DbWrite => &[0],
+            SinkKind::MemoryCopy => &[0, 1],
+            _ => &[],
+        };
+    }
+    &[]
+}
+
+fn rust_qual_looks_network(qual: Option<&str>) -> bool {
+    let Some(q) = qual else {
+        return false;
+    };
+    let lower = q.to_ascii_lowercase();
+    lower.contains("sock")
+        || lower.contains("stream")
+        || lower.contains("conn")
+        || lower.contains("tcp")
+        || lower.contains("udp")
+        || lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("http")
+        || lower.contains("req")
+        || lower.contains("body")
+        || lower.contains("client")
+        || lower.contains("peer")
+        || lower.contains("net")
+        || lower.contains("ws")
+        || lower.contains("hyper")
+}
+
+fn js_qual_looks_buffer(qual: Option<&str>) -> bool {
+    let Some(q) = qual else {
+        return false;
+    };
+    let lower = q.to_ascii_lowercase();
+    lower == "buffer"
+        || lower.contains("buf")
+        || lower.contains("bytes")
+        || lower.contains("chunk")
+        || lower.contains("packet")
+        || lower.contains("frame")
+        || lower.contains("payload")
+}
+
+fn is_std_rust_macro(name: &str) -> bool {
+    matches!(
+        name,
+        "println"
+            | "eprintln"
+            | "print"
+            | "eprint"
+            | "format"
+            | "format_args"
+            | "write"
+            | "writeln"
+            | "vec"
+            | "panic"
+            | "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "debug_assert"
+            | "debug_assert_eq"
+            | "debug_assert_ne"
+            | "todo"
+            | "unimplemented"
+            | "unreachable"
+            | "cfg"
+            | "matches"
+            | "include_str"
+            | "include_bytes"
+            | "env"
+            | "option_env"
+            | "concat"
+            | "stringify"
+            | "file"
+            | "line"
+            | "column"
+            | "module_path"
+            | "compile_error"
+            | "dbg"
+            | "info"
+            | "warn"
+            | "error"
+            | "debug"
+            | "trace"
+            | "macro_rules"
+    )
 }
 
 fn format_call_detail(api: &str, arg_toks: &[Token<'_>], stripped: &StrippedSource) -> String {
@@ -4318,13 +5192,14 @@ fn build_function_summary(
     module_globals: &BTreeSet<String>,
     module_candidates: &BTreeSet<String>,
     fn_api_sinks: &mut [SinkSite],
-    pp_guards: Option<&PreprocessorGuards>,
+    line_guards: Option<&LineGuards>,
 ) -> FunctionSummary {
     let body_start = rf.body_tok_start.min(toks.len());
     let body_end = rf.body_tok_end.min(toks.len()).max(body_start);
     let body = &toks[body_start..body_end];
     let body_delims = build_delim_maps(body);
     let is_c_family = matches!(language, Language::C | Language::Cpp | Language::ObjC);
+    let is_taint_lang = is_c_family || language == Language::Rust || is_js_like(language);
 
     // Exclude tokens belonging to nested named functions so inner functions don't pollute outer summaries.
     let nested_spans = func_index.nested_byte_spans_for(fn_idx);
@@ -4348,8 +5223,9 @@ fn build_function_summary(
     let mut source_tainted_vars: BTreeSet<String> = BTreeSet::new();
     let mut local_vars: BTreeSet<String> = BTreeSet::new();
 
-    // Seed local `source_tainted_vars` from direct C/C++ network-read buffer arguments
-    // (e.g. `recv(sock, buf, len, 0)` or `read(sock_fd, buf, len)` -> `buf` is attacker-controlled).
+    // Seed local `source_tainted_vars` from direct network-read buffer arguments:
+    // - C/C++: `recv(sock, buf, len, 0)` / `read(sock_fd, buf, len)` -> `buf`
+    // - Rust: `stream.read(&mut buf)` / `socket.recv(&mut buf)` / `socket.recv_from(&mut buf)` -> `buf`
     if is_c_family {
         for i in 0..body.len() {
             if is_in_nested_fn(body[i].start) {
@@ -4366,6 +5242,38 @@ fn build_function_summary(
                                 if is_plain_ident(tok.text) && !is_control_or_non_fn_keyword(tok.text) {
                                     source_tainted_vars.insert(tok.text.to_string());
                                     break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if language == Language::Rust {
+        for i in 0..body.len() {
+            if is_in_nested_fn(body[i].start) {
+                continue;
+            }
+            let t = body[i].text;
+            if matches!(
+                t,
+                "read" | "read_exact" | "read_to_end" | "read_to_string" | "read_buf" | "recv"
+                    | "recv_from"
+            ) {
+                let qual = extract_call_qualifier(body, i);
+                if matches!(t, "recv_from") || rust_qual_looks_network(qual.as_deref()) {
+                    if let Some(open_p) = find_call_open_paren(body, i) {
+                        if let Some(close_p) = body_delims.close_paren[open_p] {
+                            let args = split_top_level_commas(&body[open_p + 1..close_p]);
+                            if let Some(buf_arg) = args.first() {
+                                for tok in *buf_arg {
+                                    if is_plain_ident(tok.text)
+                                        && !matches!(tok.text, "mut" | "ref")
+                                        && !is_control_or_non_fn_keyword(tok.text)
+                                    {
+                                        source_tainted_vars.insert(tok.text.to_string());
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -4419,8 +5327,8 @@ fn build_function_summary(
                 }
                 let rhs_slice = &body[rhs_start..rhs_end];
                 let rhs_taint = collect_taint_in_slice(rhs_slice, &taint);
-                let rhs_source_tainted = is_c_family
-                    && slice_has_source_taint(rhs_slice, &source_tainted_vars);
+                let rhs_source_tainted = is_taint_lang
+                    && slice_has_source_taint_for_lang(language, rhs_slice, &source_tainted_vars);
                 if !rhs_taint.is_empty() {
                     for v in &lhs_vars {
                         taint
@@ -4477,7 +5385,7 @@ fn build_function_summary(
                             api: format!("{state_target}[]="),
                             confidence: conf,
                             detail: clamp_detail(&format!("{state_target}[...] = ...")),
-                            guard: pp_guards.and_then(|g| g.for_line(line)).map(str::to_string),
+                            guard: line_guards.and_then(|g| g.for_line(line)).map(str::to_string),
                             length_from_param: false,
                             source_tainted: false,
                             tainted_args: Vec::new(),
@@ -4516,7 +5424,7 @@ fn build_function_summary(
                             api: "vla".to_string(),
                             confidence: FlowConfidence::Direct,
                             detail: clamp_detail(&format!("{}[{}]", body[i - 1].text, preview)),
-                            guard: pp_guards.and_then(|g| g.for_line(line)).map(str::to_string),
+                            guard: line_guards.and_then(|g| g.for_line(line)).map(str::to_string),
                             length_from_param: !size_taint.is_empty(),
                             source_tainted: size_src,
                             tainted_args,
@@ -4555,7 +5463,7 @@ fn build_function_summary(
                 api: format!("{state_target}="),
                 confidence: FlowConfidence::Direct,
                 detail: clamp_detail(&format!("{state_target} = ...")),
-                guard: pp_guards.and_then(|g| g.for_line(line)).map(str::to_string),
+                guard: line_guards.and_then(|g| g.for_line(line)).map(str::to_string),
                 length_from_param: false,
                 source_tainted: false,
                 tainted_args: Vec::new(),
@@ -4579,14 +5487,103 @@ fn build_function_summary(
                 api: format!("{t}="),
                 confidence: FlowConfidence::Direct,
                 detail: clamp_detail(&format!("{t} = ...")),
-                guard: pp_guards.and_then(|g| g.for_line(line)).map(str::to_string),
+                guard: line_guards.and_then(|g| g.for_line(line)).map(str::to_string),
                 length_from_param: false,
                 source_tainted: false,
                 tainted_args: Vec::new(),
             });
         }
 
+        // JS/TS DOM XSS property assignment taint annotation (`.innerHTML = rhs`, `dangerouslySetInnerHTML`)
+        if is_js_like(language) && !fn_api_sinks.is_empty() {
+            if matches!(t, "innerHTML" | "outerHTML" | "srcdoc")
+                && i > 0
+                && body[i - 1].text == "."
+                && (body.get(i + 1).map(|x| x.text) == Some("=")
+                    || (body.get(i + 1).map(|x| x.text) == Some("+")
+                        && body.get(i + 2).map(|x| x.text) == Some("=")))
+            {
+                let rhs_start = if body.get(i + 1).map(|x| x.text) == Some("=") {
+                    i + 2
+                } else {
+                    i + 3
+                };
+                if rhs_start < body.len() {
+                    let rhs_end = find_rhs_bound(body, &body_delims, rhs_start, language, line_starts);
+                    let rhs_slice = &body[rhs_start..rhs_end];
+                    let rhs_taint = collect_taint_in_slice(rhs_slice, &taint);
+                    let rhs_src =
+                        slice_has_source_taint_for_lang(language, rhs_slice, &source_tainted_vars);
+                    let api_name = format!(".{t}=");
+                    for sink in fn_api_sinks.iter_mut() {
+                        if sink.line == line && sink.api == api_name {
+                            for &p_idx in &rhs_taint {
+                                if !sink.tainted_args.contains(&(0, p_idx)) {
+                                    sink.tainted_args.push((0, p_idx));
+                                }
+                                sink.length_from_param = true;
+                            }
+                            sink.tainted_args.sort();
+                            if rhs_src {
+                                sink.source_tainted = true;
+                            }
+                        }
+                    }
+                }
+            } else if t == "dangerouslySetInnerHTML" && i + 2 < body.len() {
+                let rhs_end = (i + 16).min(body.len());
+                let rhs_slice = &body[i + 1..rhs_end];
+                let rhs_taint = collect_taint_in_slice(rhs_slice, &taint);
+                let rhs_src =
+                    slice_has_source_taint_for_lang(language, rhs_slice, &source_tainted_vars);
+                for sink in fn_api_sinks.iter_mut() {
+                    if sink.line == line && sink.api == "dangerouslySetInnerHTML" {
+                        for &p_idx in &rhs_taint {
+                            if !sink.tainted_args.contains(&(0, p_idx)) {
+                                sink.tainted_args.push((0, p_idx));
+                            }
+                            sink.length_from_param = true;
+                        }
+                        sink.tainted_args.sort();
+                        if rhs_src {
+                            sink.source_tainted = true;
+                        }
+                    }
+                }
+            }
+        }
+
         if !is_var_ident(t, language) || is_control_or_non_fn_keyword(t) {
+            continue;
+        }
+        // Record Rust user `macro_rules!` invocations (`my_macro!(a, b)`) for macro call expansion.
+        if language == Language::Rust
+            && !is_std_rust_macro(t)
+            && body.get(i + 1).map(|x| x.text) == Some("!")
+            && matches!(body.get(i + 2).map(|x| x.text), Some("(" | "[" | "{"))
+        {
+            let delim_idx = i + 2;
+            let close_opt = match body[delim_idx].text {
+                "(" => body_delims.close_paren[delim_idx],
+                "[" => body_delims.close_bracket[delim_idx],
+                "{" => body_delims.close_brace[delim_idx],
+                _ => None,
+            };
+            let mut pairs = BTreeSet::new();
+            if let Some(close_idx) = close_opt {
+                if close_idx > delim_idx + 1 {
+                    let arg_segments = split_top_level_commas(&body[delim_idx + 1..close_idx]);
+                    for (arg_idx, seg) in arg_segments.iter().enumerate() {
+                        for p_idx in collect_taint_in_slice(seg, &taint) {
+                            pairs.insert((arg_idx, p_idx));
+                        }
+                    }
+                }
+            }
+            call_map
+                .entry((line, t.to_string()))
+                .or_default()
+                .extend(pairs);
             continue;
         }
         let Some(open_p) = find_call_open_paren(body, i) else {
@@ -4616,7 +5613,7 @@ fn build_function_summary(
                     api: api.clone(),
                     confidence: conf,
                     detail: clamp_detail(&format!("{api}(...)")),
-                    guard: pp_guards.and_then(|g| g.for_line(line)).map(str::to_string),
+                    guard: line_guards.and_then(|g| g.for_line(line)).map(str::to_string),
                     length_from_param: false,
                     source_tainted: false,
                     tainted_args: Vec::new(),
@@ -4652,11 +5649,19 @@ fn build_function_summary(
                 pairs.insert((arg_idx, p_idx));
             }
         }
-        // Annotate matching C/C++ sinks at this call site with parameter/source taint metadata.
-        if is_c_family && !fn_api_sinks.is_empty() {
+        // Annotate matching C/C++, Rust, and JS/TS security sinks at this call site with parameter/source taint metadata.
+        if is_taint_lang && !fn_api_sinks.is_empty() {
+            let dot_suffix = format!(".{t}");
+            let colon_suffix = format!("::{t}");
+            let new_name = format!("new {t}");
             for sink in fn_api_sinks.iter_mut() {
-                if sink.line == line && sink.api == t {
-                    let crit = c_sink_critical_arg_indices(&sink.api, sink.kind);
+                if sink.line == line
+                    && (sink.api == t
+                        || sink.api.ends_with(&dot_suffix)
+                        || sink.api.ends_with(&colon_suffix)
+                        || sink.api == new_name)
+                {
+                    let crit = sink_critical_arg_indices(language, &sink.api, sink.kind);
                     for &(arg_idx, p_idx) in &pairs {
                         if !sink.tainted_args.contains(&(arg_idx, p_idx)) {
                             sink.tainted_args.push((arg_idx, p_idx));
@@ -4668,18 +5673,31 @@ fn build_function_summary(
                     sink.tainted_args.sort();
                     for &crit_idx in crit {
                         if let Some(seg) = arg_segments.get(crit_idx) {
-                            if slice_has_source_taint(seg, &source_tainted_vars) {
+                            if slice_has_source_taint_for_lang(
+                                language,
+                                seg,
+                                &source_tainted_vars,
+                            ) {
                                 sink.source_tainted = true;
                             }
                         }
                     }
                     if !sink.source_tainted
-                        && matches!(sink.kind, SinkKind::MemoryCopy | SinkKind::FormatString)
+                        && matches!(
+                            sink.kind,
+                            SinkKind::MemoryCopy
+                                | SinkKind::FormatString
+                                | SinkKind::CodeEval
+                                | SinkKind::DomXss
+                                | SinkKind::ProcessExec
+                                | SinkKind::UnsafeOp
+                                | SinkKind::DbWrite
+                                | SinkKind::DiskWrite
+                        )
                     {
-                        if arg_segments
-                            .iter()
-                            .any(|seg| slice_has_source_taint(seg, &source_tainted_vars))
-                        {
+                        if arg_segments.iter().any(|seg| {
+                            slice_has_source_taint_for_lang(language, seg, &source_tainted_vars)
+                        }) {
                             sink.source_tainted = true;
                         }
                     }
@@ -4781,7 +5799,7 @@ fn build_function_summary(
         returns_params: returns_set.into_iter().collect(),
         mutates_state: mutates_set.into_iter().collect(),
         exported: rf.exported,
-        guard: pp_guards
+        guard: line_guards
             .and_then(|g| g.for_line(rf.line))
             .map(str::to_string),
     }
@@ -4820,6 +5838,74 @@ fn slice_has_source_taint(slice: &[Token<'_>], source_vars: &BTreeSet<String>) -
         if source_vars.contains(tok.text) {
             return true;
         }
+    }
+    false
+}
+
+fn slice_has_source_taint_for_lang(
+    language: Language,
+    slice: &[Token<'_>],
+    source_vars: &BTreeSet<String>,
+) -> bool {
+    if matches!(language, Language::C | Language::Cpp | Language::ObjC) {
+        return slice_has_source_taint(slice, source_vars);
+    }
+    if is_js_like(language) {
+        for (idx, tok) in slice.iter().enumerate() {
+            // `req.body`, `req.query`, `req.params`, `req.headers`, `req.cookies`, `event.body`, `request.json()`
+            if idx >= 2
+                && slice[idx - 1].text == "."
+                && matches!(slice[idx - 2].text, "req" | "request" | "event")
+                && matches!(
+                    tok.text,
+                    "body"
+                        | "query"
+                        | "params"
+                        | "headers"
+                        | "cookies"
+                        | "url"
+                        | "json"
+                        | "text"
+                        | "formData"
+                        | "arrayBuffer"
+                )
+            {
+                return true;
+            }
+            if tok.text == "fetch" && slice.get(idx + 1).map(|t| t.text) == Some("(") {
+                return true;
+            }
+            if idx > 0 && slice[idx - 1].text == "." {
+                continue;
+            }
+            if source_vars.contains(tok.text) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if language == Language::Rust {
+        for (idx, tok) in slice.iter().enumerate() {
+            if matches!(tok.text, "recv_from" | "into_body" | "to_bytes")
+                && slice.get(idx + 1).map(|t| t.text) == Some("(")
+            {
+                return true;
+            }
+            if idx >= 2
+                && slice[idx - 1].text == "."
+                && matches!(tok.text, "recv" | "read_exact" | "read_to_end" | "read_buf")
+                && rust_qual_looks_network(Some(slice[idx - 2].text))
+            {
+                return true;
+            }
+            if idx > 0 && slice[idx - 1].text == "." {
+                continue;
+            }
+            if source_vars.contains(tok.text) {
+                return true;
+            }
+        }
+        return false;
     }
     false
 }
@@ -4975,12 +6061,23 @@ fn match_local_assignment(
         let mut eq_idx = None;
         let limit = (idx + 32).min(body.len());
         let mut saw_colon = false;
+        let mut brace_depth = 0usize;
         while j < limit {
             let cur = body[j].text;
             if cur == ";" {
                 return None;
             }
-            if cur == ":" {
+            if cur == "{" {
+                brace_depth += 1;
+                j += 1;
+                continue;
+            }
+            if cur == "}" {
+                brace_depth = brace_depth.saturating_sub(1);
+                j += 1;
+                continue;
+            }
+            if cur == ":" && brace_depth == 0 {
                 saw_colon = true;
                 j += 1;
                 continue;

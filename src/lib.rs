@@ -7,4 +7,5 @@ pub mod json;
 pub mod lang;
 pub mod matcher;
 pub mod query;
+pub mod rust_js_analysis;
 pub mod walk;
