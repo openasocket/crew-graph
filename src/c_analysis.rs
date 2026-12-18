@@ -74,7 +74,8 @@ impl CompileDatabase {
         };
         let mut all_inc_set: BTreeSet<String> = BTreeSet::new();
         let root_str = resolved_root.to_string_lossy().replace('\\', "/");
-        let root_trim = root_str.trim_end_matches('/');
+        let root_no_verbatim = root_str.strip_prefix("//?/").unwrap_or(&root_str);
+        let root_trim = root_no_verbatim.trim_end_matches('/');
 
         for item in arr {
             let Some(obj) = item.as_obj() else {
@@ -214,12 +215,25 @@ fn parse_define_flag(spec: &str, out: &mut BTreeMap<String, Option<String>>) {
     }
 }
 
+fn is_abs_unified_path(p: &str) -> bool {
+    p.starts_with('/')
+        || (p.len() >= 3
+            && p.as_bytes()[0].is_ascii_alphabetic()
+            && p.as_bytes()[1] == b':'
+            && p.as_bytes()[2] == b'/')
+}
+
+fn strip_verbatim_unified(p: &str) -> String {
+    let u = p.replace('\\', "/");
+    u.strip_prefix("//?/").unwrap_or(&u).to_string()
+}
+
 fn normalize_compile_path(root_trim: &str, dir: &str, raw_file: &str) -> Option<String> {
-    let raw_unified = raw_file.replace('\\', "/");
-    let joined = if raw_unified.starts_with('/') {
+    let raw_unified = strip_verbatim_unified(raw_file);
+    let joined = if is_abs_unified_path(&raw_unified) {
         raw_unified
     } else if !dir.is_empty() {
-        let dir_u = dir.replace('\\', "/");
+        let dir_u = strip_verbatim_unified(dir);
         format!("{}/{}", dir_u.trim_end_matches('/'), raw_unified)
     } else {
         raw_unified
@@ -232,7 +246,7 @@ fn normalize_compile_path(root_trim: &str, dir: &str, raw_file: &str) -> Option<
             return normalize_rel_path(rel).ok();
         }
     }
-    if !joined.starts_with('/') {
+    if !is_abs_unified_path(&joined) {
         return normalize_rel_path(&joined).ok();
     }
     None
@@ -243,11 +257,11 @@ fn normalize_compile_dir(root_trim: &str, dir: &str, raw_inc: &str) -> Option<St
     if clean.is_empty() {
         return None;
     }
-    let raw_unified = clean.replace('\\', "/");
-    let joined = if raw_unified.starts_with('/') {
+    let raw_unified = strip_verbatim_unified(clean);
+    let joined = if is_abs_unified_path(&raw_unified) {
         raw_unified
     } else if !dir.is_empty() {
-        let dir_u = dir.replace('\\', "/");
+        let dir_u = strip_verbatim_unified(dir);
         format!("{}/{}", dir_u.trim_end_matches('/'), raw_unified)
     } else {
         raw_unified
@@ -263,7 +277,7 @@ fn normalize_compile_dir(root_trim: &str, dir: &str, raw_inc: &str) -> Option<St
         }
         return normalize_rel_path(rel).ok();
     }
-    if !joined.starts_with('/') {
+    if !is_abs_unified_path(&joined) {
         if clean == "." {
             return Some(String::new());
         }

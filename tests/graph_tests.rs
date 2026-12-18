@@ -6161,10 +6161,11 @@ fn c_ifdef_guards_and_compile_commands_pruning() {
         Some("!HAVE_SHIM")
     );
 
+    let root_json = root.replace('\\', "/");
     let compdb = format!(
         r#"[
-  {{"directory": "{root}", "file": "src/app.c", "arguments": ["cc", "-DUSE_FAST_PATH", "-Iinclude", "-c", "src/app.c"]}},
-  {{"directory": "{root}", "file": "src/active.c", "arguments": ["cc", "-Iinclude", "-c", "src/active.c"]}}
+  {{"directory": "{root_json}", "file": "src/app.c", "arguments": ["cc", "-DUSE_FAST_PATH", "-Iinclude", "-c", "src/app.c"]}},
+  {{"directory": "{root_json}", "file": "src/active.c", "arguments": ["cc", "-Iinclude", "-c", "src/active.c"]}}
 ]"#
     );
     ws.write("compile_commands.json", &compdb);
